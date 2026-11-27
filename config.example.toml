@@ -1,0 +1,50 @@
+[profile]
+name = "Your Name"
+email = "you@gmail.com"
+phone = ""
+github_user = "your-github-username"
+resume_path = "resume.pdf"
+links = ["https://linkedin.com/in/your-handle/", "https://github.com/your-github-username"]
+summary = "Short 1-2 sentence developer summary tailored to your core stack."
+
+[search]
+titles = ["python developer", "full stack developer", "backend developer", "software engineer", "django developer", "fastapi developer", "react developer", "junior developer", "intern"]
+exclude = ["director", "principal", "unpaid", "sales", "marketing", "recruiter", "counsellor", "telecaller", "accountant", "business development", "hr ", "seo"]
+locations = ["india", "remote", "anywhere", "worldwide", "kochi", "kerala", "trivandrum", "bangalore", "bengaluru", "hyderabad", "pune", "chennai"]
+min_score = 25
+max_experience_years = 3
+
+[sources]
+enabled = ["infopark", "technopark", "cyberpark", "remotive", "remoteok", "arbeitnow", "jobicy", "adzuna"]
+
+[sources.adzuna]
+app_id = ""
+app_key = ""
+country = "in"
+where = ""
+
+[apply]
+max_per_day = 25
+
+[apply.smtp]
+host = "smtp.gmail.com"
+port = 465
+user = "you@gmail.com"
+password_env = "JOBBOT_SMTP_PASSWORD"
+
+[safety]
+verify_mx = true
+dedupe_domain = true
+excluded_domains = []
+min_delay_sec = 2
+max_delay_sec = 5
+autopilot_interval_min = 30
+autopilot_max_per_cycle = 3
+autopilot_min_delay_sec = 25
+autopilot_max_delay_sec = 60
+
+[ai]
+provider = "auto"
+gemini_model = "gemini-flash-lite-latest"
+use_claude = false
+model = "claude-sonnet-5-5"

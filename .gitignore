@@ -1,0 +1,26 @@
+# Virtual environment & Python cache
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Personal config, resume, database & runtime state
+config.toml
+jobs.db
+jobs.db-*
+resume.pdf
+letters/
+applications.csv
+autopilot_state.json
+bounced_emails.json
+github_profile.json
+sent_hashes.json
+
+# Environment secrets & logs
+.env
+.env.*
+*.log
+.DS_Store
+Thumbs.db

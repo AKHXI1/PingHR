@@ -1,0 +1,42 @@
+[
+  {
+    "source": "demo",
+    "ext_id": "demo-1",
+    "title": "Odoo Developer",
+    "company": "Kochi ERP Solutions",
+    "location": "Kochi, Kerala, India",
+    "url": "https://example.com/jobs/odoo-developer",
+    "description": "We are looking for an Odoo Developer with strong Python, PostgreSQL, XML-RPC, JSONRPC, and custom ERP module experience. POS hardware integration is a plus. Apply at careers@kochierp.example.org.",
+    "posted": "2026-11-20"
+  },
+  {
+    "source": "demo",
+    "ext_id": "demo-2",
+    "title": "Python Backend Developer (FastAPI / Django)",
+    "company": "CloudScale India",
+    "location": "Remote - India",
+    "url": "https://example.com/jobs/python-backend",
+    "description": "Build REST API services using Python, FastAPI, Django, PostgreSQL, Redis, Docker, and Git. Experience with microservices and AWS preferred.",
+    "posted": "2026-11-21"
+  },
+  {
+    "source": "demo",
+    "ext_id": "demo-3",
+    "title": "Python Intern",
+    "company": "StartupXYZ",
+    "location": "Bangalore, India",
+    "url": "https://example.com/jobs/intern",
+    "description": "Unpaid Python internship for students.",
+    "posted": "2026-11-22"
+  },
+  {
+    "source": "demo",
+    "ext_id": "demo-4",
+    "title": "Senior Java Architect",
+    "company": "LegacyBank",
+    "location": "London, UK",
+    "url": "https://example.com/jobs/java-uk",
+    "description": "Java, Spring, Oracle, Kubernetes role based onsite in London.",
+    "posted": "2026-11-19"
+  }
+]
