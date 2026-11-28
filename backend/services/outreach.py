@@ -1,0 +1,634 @@
+import email as email_pkg
+import hashlib
+import imaplib
+import json
+import os
+import random
+import re
+import smtplib
+import socket
+import ssl
+import subprocess
+import time
+import urllib.parse
+import urllib.request
+from datetime import date, datetime, timedelta, timezone
+from email.header import decode_header
+from email.message import EmailMessage
+from email.utils import make_msgid, parseaddr, parsedate_to_datetime
+from pathlib import Path
+
+from sqlalchemy.orm import Session
+
+from backend.models import BouncedEmail, JobListing, SentHash, UserJob, UserProfile, utcnow
+from backend.services.matcher import generate_cover_letter, strip_html
+
+try:
+    from zoneinfo import ZoneInfo
+except Exception:
+    ZoneInfo = None
+
+EMAIL_STRICT_RE = re.compile(r"^[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9-.]+$")
+EMAIL_SCAN_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9-.]+")
+
+BLOCKED_PREFIXES = {
+    "noreply", "no-reply", "donotreply", "do-not-reply", "postmaster",
+    "abuse", "mailer-daemon", "root", "webmaster", "privacy", "compliance",
+    "bounce", "spam", "unsubscribe",
+}
+
+BLOCKED_DOMAINS = {
+    "example.com", "example.org", "domain.com", "email.com", "test.com",
+    "sentry.io", "w3.org", "schema.org", "wixpress.com", "cloudflare.com",
+    "gravatar.com", "wordpress.org", "localhost",
+    "infopark.in", "ulcyberpark.com", "technopark.in",
+    "jobicy.com", "remoteok.com", "remoteok.io", "remotive.com", "remotive.io",
+    "indeed.com", "linkedin.com", "glassdoor.com", "monster.com",
+    "ziprecruiter.com", "wellfound.com", "angel.co", "simplyhired.com",
+}
+
+_FREEMAIL_DOMAINS = {
+    "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com",
+    "hotmail.com", "live.com", "icloud.com", "proton.me", "protonmail.com", "zoho.com",
+}
+
+IGNORE_ASSET_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", ".woff", ".ico")
+_MX_CACHE: dict[str, list[str]] = {}
+
+
+def extract_domain(email_or_url: str) -> str:
+    val = (email_or_url or "").strip().lower()
+    if not val:
+        return ""
+    if "@" in val:
+        return val.split("@")[-1].strip().rstrip(".")
+    parsed = urllib.parse.urlparse(val if "://" in val else f"https://{val}")
+    return parsed.netloc.lower().removeprefix("www.").strip()
+
+
+def quarantine_email(db: Session, user_id: int, email_addr: str, reason: str = ""):
+    clean = (email_addr or "").strip().lower().rstrip(".")
+    if not clean or "@" not in clean:
+        return
+    exists = db.query(BouncedEmail).filter(BouncedEmail.user_id == user_id, BouncedEmail.email == clean).first()
+    if not exists:
+        db.add(BouncedEmail(user_id=user_id, email=clean, reason=reason[:250]))
+        db.commit()
+
+
+def get_mx_records(domain: str, timeout: float = 4.0) -> list[str]:
+    clean = (domain or "").strip().lower().rstrip(".")
+    if not clean:
+        return []
+    if clean in _MX_CACHE:
+        return _MX_CACHE[clean]
+    mx_hosts = []
+    try:
+        kwargs = {"capture_output": True, "text": True, "timeout": timeout}
+        if os.name == "nt":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(["nslookup", "-type=mx", clean], **kwargs)
+        out = (res.stdout or "") + "\n" + (res.stderr or "")
+        mx_hosts = [h.rstrip(".") for h in re.findall(r"mail exchanger\s*=\s*([^\s,;]+)", out, re.I) if h.rstrip(".")]
+    except Exception:
+        pass
+    if not mx_hosts:
+        try:
+            infos = socket.getaddrinfo(clean, None)
+            mx_hosts = sorted({info[4][0] for info in infos if info and info[4]})
+        except Exception:
+            mx_hosts = []
+    _MX_CACHE[clean] = mx_hosts
+    return mx_hosts
+
+
+def verify_email_deliverability(
+    db: Session | None,
+    user_id: int | None,
+    email_addr: str,
+    excluded_domains: list[str] | None = None,
+    check_mx: bool = True,
+) -> tuple[bool, str]:
+    clean = (email_addr or "").strip().lower().rstrip(".")
+    if not clean or not EMAIL_STRICT_RE.match(clean):
+        return False, f"Invalid email syntax: {clean or '(empty)'}"
+    if any(clean.endswith(ext) for ext in IGNORE_ASSET_EXTS):
+        return False, "Asset filename matched instead of email"
+
+    user_part, domain = clean.split("@", 1)
+    if db is not None and user_id is not None:
+        bounced = db.query(BouncedEmail).filter(BouncedEmail.user_id == user_id, BouncedEmail.email == clean).first()
+        if bounced:
+            return False, f"Email '{clean}' is quarantined (previous bounce)"
+    if user_part in BLOCKED_PREFIXES or user_part.startswith(("no-reply", "noreply", "donotreply")):
+        return False, f"Blocked unmonitored prefix: {user_part}@"
+    if domain in BLOCKED_DOMAINS:
+        return False, f"Blocked or aggregator domain: {domain}"
+    for exc in (excluded_domains or []):
+        ex = (exc or "").strip().lower()
+        if ex and (ex == domain or domain.endswith("." + ex)):
+            return False, f"Excluded domain in settings: {domain}"
+
+    if check_mx:
+        mx = get_mx_records(domain)
+        if not mx:
+            return False, f"Domain '{domain}' has no active MX/A mail records"
+        return True, f"Deliverable (MX/A: {mx[0]})"
+    return True, "Syntax & blocklist checks passed"
+
+
+def _score_email(email_addr: str) -> int:
+    e = email_addr.lower()
+    if any(k in e for k in ("careers", "career", "jobs", "job", "hiring", "recruit", "talent", "hr")):
+        return 100
+    if any(k in e for k in ("apply", "resume", "cv", "join")):
+        return 90
+    if any(k in e for k in ("team", "people")):
+        return 70
+    if any(k in e for k in ("info", "contact", "hello")):
+        return 45
+    return 25
+
+
+def extract_emails_from_html(raw_html: str) -> list[str]:
+    found = set()
+    for m in re.findall(r"mailto:([^\"'\s>?]+)", raw_html or "", re.I):
+        ok, _ = verify_email_deliverability(None, None, m, check_mx=False)
+        if ok:
+            found.add(m.strip().lower())
+    for m in EMAIL_SCAN_RE.findall(raw_html or ""):
+        ok, _ = verify_email_deliverability(None, None, m, check_mx=False)
+        if ok:
+            found.add(m.strip().lower())
+    return sorted(found, key=_score_email, reverse=True)
+
+
+def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
+    if not base_url:
+        return []
+    url = base_url if base_url.startswith(("http://", "https://")) else f"https://{base_url}"
+    parsed = urllib.parse.urlparse(url)
+    root = f"{parsed.scheme}://{parsed.netloc}"
+    found = set()
+    for path in ("", "/careers", "/jobs", "/contact", "/contact-us", "/join-us"):
+        try:
+            req = urllib.request.Request(urllib.parse.urljoin(root, path), headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                if "text/html" not in (r.headers.get("Content-Type") or "").lower():
+                    continue
+                for e in extract_emails_from_html(r.read().decode("utf-8", "replace")):
+                    found.add(e)
+                if any(_score_email(e) >= 90 for e in found):
+                    break
+        except Exception:
+            continue
+    return sorted(found, key=_score_email, reverse=True)
+
+
+# ----------------------------------------------------------------- timezone radar
+_TZ_INFO_MAP = {
+    "india": ("Asia/Kolkata", 5.5, "India (IST)"),
+    "uae": ("Asia/Dubai", 4.0, "UAE (Dubai)"),
+    "saudi": ("Asia/Riyadh", 3.0, "Saudi (Riyadh)"),
+    "switzerland": ("Europe/Zurich", 1.0, "Europe (CET)"),
+    "uk": ("Europe/London", 0.0, "UK (London)"),
+    "us": ("America/New_York", -5.0, "US (EST)"),
+    "singapore": ("Asia/Singapore", 8.0, "Singapore (SGT)"),
+    "australia": ("Australia/Sydney", 10.0, "Australia (AEST)"),
+    "remote": ("UTC", 0.0, "Remote (UTC)"),
+}
+
+
+def _resolve_tz(location_str: str):
+    low = (location_str or "").lower()
+    key = "remote"
+    if any(k in low for k in ("india", "kochi", "infopark", "trivandrum", "technopark", "kozhikode", "calicut", "cyberpark", "bengaluru", "bangalore", "chennai", "hyderabad", "pune", "mumbai", "delhi")):
+        key = "india"
+    elif any(k in low for k in ("uae", "dubai", "emirates", "abu dhabi", "qatar", "oman", "bahrain", "kuwait")):
+        key = "uae"
+    elif any(k in low for k in ("saudi", "ksa", "riyadh", "jeddah")):
+        key = "saudi"
+    elif any(k in low for k in ("switzerland", "zurich", "geneva", "germany", "berlin", "munich", "austria", "belgium", "netherlands", "france", "europe")):
+        key = "switzerland"
+    elif any(k in low for k in ("united kingdom", "uk", "london", "manchester", "ireland")):
+        key = "uk"
+    elif any(k in low for k in ("united states", "usa", "canada", "austin", "new york", "san francisco")):
+        key = "us"
+    elif "singapore" in low:
+        key = "singapore"
+    elif any(k in low for k in ("australia", "sydney", "melbourne")):
+        key = "australia"
+
+    iana_name, offset_hrs, label = _TZ_INFO_MAP[key]
+    if ZoneInfo is not None:
+        try:
+            return key, ZoneInfo(iana_name), label
+        except Exception:
+            pass
+    return key, timezone(timedelta(hours=offset_hrs), name=iana_name), label
+
+
+def get_region_schedule_info(location_str: str) -> dict:
+    key, tz, label = _resolve_tz(location_str)
+    local_dt = datetime.now(tz)
+    wd = local_dt.weekday()
+    hr = local_dt.hour + local_dt.minute / 60.0
+    is_weekend = (wd in (4, 5)) if key == "saudi" else (wd in (5, 6))
+    is_morning = (not is_weekend) and (8.5 <= hr <= 13.0)
+    is_business = (not is_weekend) and (8.0 <= hr <= 18.0)
+    if is_morning:
+        window, badge, weight = "morning", "Morning Prime", 100
+    elif is_business:
+        window, badge, weight = "business", "Business Hours", 50
+    elif is_weekend:
+        window, badge, weight = "weekend", "Weekend", 10
+    else:
+        window, badge, weight = "night", "After Hours", 20
+    return {
+        "hub": key, "label": label, "local_time": local_dt.strftime("%I:%M %p"),
+        "window": window, "badge": badge, "is_morning": is_morning,
+        "is_business": is_business, "weight": weight,
+    }
+
+
+def get_radar_hubs() -> list[dict]:
+    hubs = [
+        ("India", "Kochi, India"),
+        ("UAE / Dubai", "Dubai, UAE"),
+        ("Saudi Arabia", "Riyadh, Saudi Arabia"),
+        ("Europe (CET)", "Zurich, Switzerland"),
+        ("UK (London)", "London, United Kingdom"),
+        ("Singapore", "Singapore"),
+        ("US (EST)", "New York, United States"),
+    ]
+    out = []
+    for title, loc in hubs:
+        info = get_region_schedule_info(loc)
+        info["title"] = title
+        out.append(info)
+    return out
+
+
+# ----------------------------------------------------------------- SMTP & IMAP
+def _smtp_connect_and_login(profile: UserProfile, secrets_dict: dict):
+    user = (profile.smtp_user or profile.contact_email or "").strip()
+    pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
+    if not (user and pwd):
+        raise RuntimeError("SMTP not configured: save your Email & App Password in Settings & Keys.")
+    host = (profile.smtp_host or "smtp.gmail.com").strip()
+    port = int(profile.smtp_port or 465)
+    try:
+        if port == 587:
+            s = smtplib.SMTP(host, port, timeout=25)
+            s.starttls(context=ssl.create_default_context())
+        else:
+            s = smtplib.SMTP_SSL(host, port, context=ssl.create_default_context(), timeout=25)
+        s.login(user, pwd)
+        return s, user
+    except smtplib.SMTPAuthenticationError as e:
+        raise RuntimeError("SMTP authentication rejected (535). Use a Gmail App Password or valid SMTP credentials.") from e
+    except Exception as e:
+        raise RuntimeError(f"SMTP connection failed ({host}:{port}): {e}") from e
+
+
+def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
+    s, user = _smtp_connect_and_login(profile, secrets_dict)
+    try:
+        s.noop()
+    finally:
+        try:
+            s.quit()
+        except Exception:
+            pass
+    return {"user": user, "host": profile.smtp_host or "smtp.gmail.com"}
+
+
+def _record_sent_hash(db: Session, user_id: int, subject: str, body: str):
+    norm_body = re.sub(r"\s+", " ", (body or "").strip().lower())
+    for hv in (
+        hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:20],
+        hashlib.sha256((subject or "").strip().lower().encode("utf-8")).hexdigest()[:16],
+    ):
+        if not db.query(SentHash).filter(SentHash.user_id == user_id, SentHash.hash_val == hv).first():
+            db.add(SentHash(user_id=user_id, hash_val=hv))
+    db.commit()
+
+
+def applied_today_count(db: Session, user_id: int) -> int:
+    today_start = datetime.combine(date.today(), datetime.min.time())
+    return (
+        db.query(UserJob)
+        .filter(
+            UserJob.user_id == user_id,
+            UserJob.status.in_(["applied", "interview", "offer", "rejected"]),
+            UserJob.applied_at >= today_start,
+        )
+        .count()
+    )
+
+
+def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, recipient: str, job_title: str, letter: str, subject: str | None = None) -> str:
+    resume_path = Path(profile.resume_path) if profile.resume_path else None
+    if not resume_path or not resume_path.exists():
+        raise RuntimeError("No resume file uploaded. Upload your resume in Profile & Resume first.")
+    final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
+    s, smtp_user = _smtp_connect_and_login(profile, secrets_dict)
+    try:
+        msg = EmailMessage()
+        msg_id = make_msgid()
+        msg["Message-ID"] = msg_id
+        msg["From"] = f"{profile.full_name or 'Applicant'} <{smtp_user}>"
+        msg["To"] = recipient.strip()
+        msg["Subject"] = final_subj
+        msg.set_content(letter)
+        subtype = {
+            "pdf": "pdf",
+            "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document",
+        }.get(resume_path.suffix.lstrip(".").lower(), "octet-stream")
+        msg.add_attachment(
+            resume_path.read_bytes(),
+            maintype="application",
+            subtype=subtype,
+            filename=profile.resume_filename or resume_path.name,
+        )
+        s.send_message(msg)
+        _record_sent_hash(db, user_id, final_subj, letter)
+        return msg_id
+    finally:
+        try:
+            s.quit()
+        except Exception:
+            pass
+
+
+def apply_user_jobs_batch(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    user_job_ids: list[int],
+    ignore_limit: bool = False,
+    delay_range: tuple[int, int] | None = None,
+    dedupe_domain: bool = True,
+    verify_mx: bool = True,
+    refresh_content: bool = True,
+) -> dict:
+    excluded_domains = json.loads(profile.excluded_domains_json or "[]")
+    gh = json.loads(profile.github_cache_json or "{}")
+    sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
+
+    # Pre-check SMTP credentials and resume existence before looping
+    if not ((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password")):
+        raise RuntimeError("SMTP not configured: enter your Email & App Password in Settings & Keys.")
+    if not profile.resume_path or not Path(profile.resume_path).exists():
+        raise RuntimeError("Resume file missing: upload your resume in Profile & Resume.")
+
+    applied_rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
+        .all()
+    )
+    sent_domains = {
+        extract_domain(uj.email_override or listing.email)
+        for uj, listing in applied_rows
+        if (uj.email_override or listing.email)
+    }
+
+    max_per_day = profile.max_per_day or 25
+    sent, skipped, errors = [], [], []
+    for idx, ujid in enumerate(user_job_ids):
+        row = (
+            db.query(UserJob, JobListing)
+            .join(JobListing, UserJob.job_id == JobListing.id)
+            .filter(UserJob.id == ujid, UserJob.user_id == user_id)
+            .first()
+        )
+        if not row:
+            skipped.append({"id": ujid, "reason": "not found"})
+            continue
+        uj, listing = row
+        if uj.status == "applied":
+            skipped.append({"id": ujid, "reason": "already applied"})
+            continue
+        if uj.status == "bounced":
+            skipped.append({"id": ujid, "reason": "quarantined bounce"})
+            continue
+        email_addr = (uj.email_override or listing.email or "").strip()
+        if not email_addr:
+            skipped.append({"id": ujid, "reason": "no HR email (apply via URL)"})
+            continue
+        ok_mx, mx_reason = verify_email_deliverability(db, user_id, email_addr, excluded_domains=excluded_domains, check_mx=verify_mx)
+        if not ok_mx:
+            uj.status = "bounced"
+            uj.notes = ((uj.notes or "") + f" [MX-Guard: {mx_reason}]").strip()
+            db.commit()
+            skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
+            continue
+        dom = extract_domain(email_addr)
+        if dedupe_domain and dom and dom in sent_domains:
+            skipped.append({"id": ujid, "reason": f"company domain {dom} already contacted"})
+            continue
+        if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
+            errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
+            break
+
+        matched = json.loads(uj.matched_skills_json or "[]")
+        if refresh_content or not uj.cover_letter:
+            letter, subj, fit_reason = generate_cover_letter(
+                profile, secrets_dict,
+                {"id": uj.id, "title": listing.title, "company": listing.company, "location": listing.location, "description": listing.description, "exp_label": uj.exp_label},
+                matched, gh, sent_hashes=sent_hashes, fresh=True,
+            )
+            uj.cover_letter = letter
+            uj.email_subject = uj.email_subject or subj
+            uj.fit_reason = fit_reason or uj.fit_reason
+        else:
+            letter = uj.cover_letter
+
+        try:
+            msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject)
+            uj.status = "applied"
+            uj.applied_at = utcnow()
+            uj.message_id = msg_id
+            db.commit()
+            if dom:
+                sent_domains.add(dom)
+            sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
+            if idx < len(user_job_ids) - 1:
+                if delay_range and delay_range[1] > 0:
+                    time.sleep(random.uniform(delay_range[0], delay_range[1]))
+                else:
+                    time.sleep(1.5)
+        except smtplib.SMTPRecipientsRefused as e:
+            quarantine_email(db, user_id, email_addr, reason=str(e))
+            uj.status = "bounced"
+            uj.notes = f"SMTP rejected: {e}"
+            db.commit()
+            errors.append({"id": ujid, "error": f"Rejected & quarantined {email_addr}: {e}"})
+        except Exception as e:
+            errors.append({"id": ujid, "error": str(e)})
+            break
+    return {"sent": sent, "skipped": skipped, "errors": errors}
+
+
+def audit_user_mx_queue(db: Session, user_id: int, profile: UserProfile) -> dict:
+    excluded = json.loads(profile.excluded_domains_json or "[]")
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status == "new")
+        .all()
+    )
+    checked, valid, quarantined = 0, 0, []
+    for uj, listing in rows:
+        email_addr = (uj.email_override or listing.email or "").strip()
+        if not email_addr:
+            continue
+        checked += 1
+        ok, reason = verify_email_deliverability(db, user_id, email_addr, excluded_domains=excluded, check_mx=True)
+        if ok:
+            valid += 1
+        else:
+            uj.status = "bounced"
+            uj.notes = f"MX-Guard: {reason}"
+            quarantined.append({"id": uj.id, "company": listing.company, "email": email_addr, "reason": reason})
+    db.commit()
+    return {"checked": checked, "valid": valid, "quarantined": len(quarantined), "items": quarantined}
+
+
+def _decode_mime(val: str) -> str:
+    if not val:
+        return ""
+    parts = []
+    for chunk, enc in decode_header(val):
+        parts.append(chunk.decode(enc or "utf-8", "replace") if isinstance(chunk, bytes) else chunk)
+    return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+def _extract_email_body(msg) -> str:
+    plain, html_parts = [], []
+    parts = msg.walk() if msg.is_multipart() else [msg]
+    for part in parts:
+        if part.get_content_maintype() == "multipart":
+            continue
+        if part.get("Content-Disposition", "").lower().startswith("attachment"):
+            continue
+        payload = part.get_payload(decode=True)
+        if payload is None:
+            continue
+        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        if part.get_content_type() == "text/plain":
+            plain.append(text)
+        elif part.get_content_type() == "text/html":
+            html_parts.append(strip_html(text))
+    return re.sub(r"\s+", " ", "\n".join(plain) if plain else "\n".join(html_parts)).strip()
+
+
+def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, days: int = 30) -> dict:
+    user = (profile.smtp_user or profile.contact_email or "").strip()
+    pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
+    if not (user and pwd):
+        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password in Settings & Keys.")
+    smtp_host = profile.smtp_host or "smtp.gmail.com"
+    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
+    imap_port = int(profile.imap_port or 993)
+
+    tracked = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "rejected", "offer", "bounced"]))
+        .all()
+    )
+    if not tracked:
+        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "matches": []}
+
+    dates = [uj.applied_at.date() for uj, _ in tracked if uj.applied_at]
+    since_date = (min(dates) - timedelta(days=1)) if dates else (date.today() - timedelta(days=days))
+    since_str = since_date.strftime("%d-%b-%Y")
+
+    matches, new_replies, bounces, checked = [], 0, 0, 0
+    with imaplib.IMAP4_SSL(imap_host, imap_port) as mail:
+        mail.login(user, pwd)
+        mail.select("INBOX", readonly=True)
+        status, data = mail.search(None, f'(SINCE "{since_str}")')
+        if status != "OK" or not data or not data[0]:
+            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "matches": []}
+        for num in data[0].split()[-250:]:
+            st, msg_data = mail.fetch(num, "(BODY.PEEK[])")
+            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            checked += 1
+            msg = email_pkg.message_from_bytes(msg_data[0][1])
+            _, sender_email = parseaddr(msg.get("From", ""))
+            if sender_email.lower() == user.lower():
+                continue
+            _, reply_to_email = parseaddr(msg.get("Reply-To", ""))
+            subject = _decode_mime(msg.get("Subject", ""))
+            from_display = _decode_mime(msg.get("From", ""))
+            date_hdr = msg.get("Date", "")
+            try:
+                dt_iso = parsedate_to_datetime(date_hdr).isoformat(timespec="seconds") if date_hdr else ""
+            except Exception:
+                dt_iso = date_hdr
+            body = _extract_email_body(msg)
+            sender_low = sender_email.lower()
+            reply_low = reply_to_email.lower()
+            sender_dom = sender_low.split("@")[-1] if "@" in sender_low else ""
+            reply_dom = reply_low.split("@")[-1] if "@" in reply_low else ""
+            subj_low = subject.lower()
+            refs = f"{msg.get('In-Reply-To', '')} {msg.get('References', '')}".lower()
+            body_low = body.lower()
+            is_bounce = any(k in sender_low for k in ("mailer-daemon", "postmaster")) or "delivery status notification" in subj_low
+
+            best, best_score = None, 0
+            for uj, listing in tracked:
+                sc = 0
+                j_email = (uj.email_override or listing.email or "").strip().lower()
+                j_dom = j_email.split("@")[-1] if "@" in j_email else ""
+                j_mid = (uj.message_id or "").strip().lower()
+                j_title = (listing.title or "").strip().lower()
+                j_comp = (listing.company or "").strip().lower()
+                if j_mid and j_mid in refs:
+                    sc += 100
+                if j_email and (sender_low == j_email or reply_low == j_email):
+                    sc += 50
+                elif j_dom and j_dom not in _FREEMAIL_DOMAINS and j_dom in (sender_dom, reply_dom):
+                    sc += 30
+                elif is_bounce and j_email and j_email in body_low:
+                    sc += 45
+                if j_title and len(j_title) >= 6 and (j_title in subj_low or j_title in body_low[:800]):
+                    sc += 25
+                elif j_comp:
+                    cw = next((w for w in re.findall(r"[a-z0-9]{4,}", j_comp) if w not in ("pvt", "ltd", "private", "limited", "solutions", "technologies", "software")), "")
+                    if cw and (cw in subj_low or cw in body_low[:1000]):
+                        sc += 25 if cw in subj_low else 15
+                if sc >= 25 and sc > best_score:
+                    best_score = sc
+                    best = (uj, listing)
+            if not best:
+                continue
+            uj, listing = best
+            subj_saved = f"[Delivery Notice] {subject}" if is_bounce and not subject.startswith("[Delivery") else subject
+            snippet = body[:500]
+            was_empty = uj.replied_at is None
+            if is_bounce:
+                quarantine_email(db, user_id, uj.email_override or listing.email, reason=subject)
+                if uj.status != "bounced":
+                    uj.status = "bounced"
+                    bounces += 1
+            if uj.reply_date != dt_iso or uj.reply_subject != subj_saved:
+                uj.reply_from = from_display or sender_email
+                uj.reply_subject = subj_saved
+                uj.reply_date = dt_iso
+                uj.reply_snippet = snippet
+                uj.replied_at = utcnow()
+                if was_empty and not is_bounce:
+                    new_replies += 1
+            matches.append({
+                "job_id": uj.id, "title": listing.title, "company": listing.company,
+                "from": uj.reply_from, "subject": subj_saved, "date": dt_iso,
+                "is_bounce": is_bounce, "snippet": snippet[:180],
+            })
+    db.commit()
+    return {"checked": checked, "matched": len(matches), "new_replies": new_replies, "bounces": bounces, "matches": matches}

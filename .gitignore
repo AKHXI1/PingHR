@@ -24,3 +24,8 @@ sent_hashes.json
 *.log
 .DS_Store
 Thumbs.db
+
+# Multi-user runtime data & frontend build
+data/
+frontend/node_modules/
+frontend/dist/

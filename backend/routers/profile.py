@@ -1,0 +1,356 @@
+import json
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from pydantic import BaseModel
+from sqlalchemy.orm import Session
+
+from backend.config import MAX_RESUME_BYTES, UPLOADS_DIR
+from backend.database import get_db
+from backend.models import User, UserProfile, UserSecrets
+from backend.security import decrypt_secret, encrypt_secret, get_current_user
+from backend.services.matcher import (
+    SKILLS,
+    extract_resume_text,
+    find_skills,
+    get_profile_skills,
+    sync_github_profile,
+)
+from backend.services.outreach import test_user_smtp
+from backend.services.scraper import ALL_SOURCES, rescore_user_jobs
+
+router = APIRouter(prefix="/api/profile", tags=["profile"])
+
+
+def _get_or_init_profile(db: Session, user: User) -> UserProfile:
+    prof = db.query(UserProfile).filter(UserProfile.user_id == user.id).first()
+    if not prof:
+        prof = UserProfile(user_id=user.id, full_name=user.full_name, contact_email=user.email, smtp_user=user.email)
+        db.add(prof)
+        db.commit()
+        db.refresh(prof)
+    return prof
+
+
+def _get_or_init_secrets(db: Session, user: User) -> UserSecrets:
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == user.id).first()
+    if not sec:
+        sec = UserSecrets(user_id=user.id)
+        db.add(sec)
+        db.commit()
+        db.refresh(sec)
+    return sec
+
+
+def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
+    gh = json.loads(prof.github_cache_json or '{"username":"","skills":[],"projects":[]}')
+    res_skills = json.loads(prof.resume_skills_json or "[]")
+    custom_skills = json.loads(prof.custom_skills_json or "[]")
+    gh_skills = [sk for sk in (gh.get("skills") or []) if sk in SKILLS or sk in custom_skills]
+    return {
+        "full_name": prof.full_name,
+        "contact_email": prof.contact_email,
+        "phone": prof.phone,
+        "location": prof.location,
+        "headline": prof.headline,
+        "summary": prof.summary,
+        "availability_note": prof.availability_note,
+        "github_user": prof.github_user,
+        "github": gh,
+        "links": json.loads(prof.links_json or "[]"),
+        "custom_skills": custom_skills,
+        "resume_filename": prof.resume_filename,
+        "resume_text": prof.resume_text,
+        "resume_skills": res_skills,
+        "github_skills": gh_skills,
+        "all_skills": get_profile_skills(prof),
+        "search": {
+            "titles": json.loads(prof.search_titles_json or "[]"),
+            "exclude": json.loads(prof.search_exclude_json or "[]"),
+            "locations": json.loads(prof.search_locations_json or "[]"),
+            "min_score": prof.min_score,
+            "max_experience_years": prof.max_experience_years,
+        },
+        "sources": {
+            "enabled": json.loads(prof.enabled_sources_json or "[]"),
+            "ats_boards": json.loads(getattr(prof, "ats_boards_json", "{}") or '{"greenhouse":[],"lever":[],"ashby":[]}'),
+            "adzuna_country": prof.adzuna_country,
+            "adzuna_where": prof.adzuna_where,
+        },
+        "apply": {
+            "max_per_day": prof.max_per_day,
+            "smtp_host": prof.smtp_host,
+            "smtp_port": prof.smtp_port,
+            "smtp_user": prof.smtp_user,
+            "imap_host": prof.imap_host,
+            "imap_port": prof.imap_port,
+        },
+        "ai": {
+            "provider": prof.ai_provider,
+            "gemini_model": prof.gemini_model,
+            "claude_model": prof.claude_model,
+        },
+        "safety": {
+            "verify_mx": prof.verify_mx,
+            "dedupe_domain": prof.dedupe_domain,
+            "excluded_domains": json.loads(prof.excluded_domains_json or "[]"),
+        },
+        "onboarding_completed": prof.onboarding_completed,
+        "keys": {
+            "smtp_password_set": bool(sec.smtp_password_enc),
+            "gemini_key_set": bool(sec.gemini_api_key_enc),
+            "anthropic_key_set": bool(sec.anthropic_api_key_enc),
+            "adzuna_set": bool(sec.adzuna_app_id_enc and sec.adzuna_app_key_enc),
+            "jsearch_key_set": bool(getattr(sec, "jsearch_api_key_enc", "")),
+            "jooble_key_set": bool(getattr(sec, "jooble_api_key_enc", "")),
+        },
+    }
+
+
+@router.get("")
+def get_profile(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = _get_or_init_profile(db, current_user)
+    sec = _get_or_init_secrets(db, current_user)
+    return _serialize_profile(prof, sec)
+
+
+class ProfileUpdateIn(BaseModel):
+    full_name: str | None = None
+    contact_email: str | None = None
+    phone: str | None = None
+    location: str | None = None
+    headline: str | None = None
+    summary: str | None = None
+    availability_note: str | None = None
+    github_user: str | None = None
+    links: list[str] | None = None
+    custom_skills: list[str] | None = None
+    resume_text_override: str | None = None
+    search: dict | None = None
+    sources: dict | None = None
+    apply: dict | None = None
+    ai: dict | None = None
+    safety: dict | None = None
+    onboarding_completed: bool | None = None
+    rescore: bool = False
+
+
+@router.put("")
+def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = _get_or_init_profile(db, current_user)
+    sec = _get_or_init_secrets(db, current_user)
+
+    for field in ("full_name", "contact_email", "phone", "location", "headline", "summary", "availability_note", "github_user"):
+        val = getattr(payload, field)
+        if val is not None:
+            setattr(prof, field, val.strip())
+    if payload.full_name is not None and payload.full_name.strip():
+        current_user.full_name = payload.full_name.strip()
+    if payload.links is not None:
+        prof.links_json = json.dumps([str(x).strip() for x in payload.links if str(x).strip()])
+    if payload.custom_skills is not None:
+        cleaned_custom = [str(s).strip().lower() for s in payload.custom_skills if str(s).strip()]
+        prof.custom_skills_json = json.dumps(cleaned_custom)
+        if prof.resume_text:
+            prof.resume_skills_json = json.dumps(find_skills(prof.resume_text, extra_skills=cleaned_custom))
+    if payload.resume_text_override is not None:
+        prof.resume_text = payload.resume_text_override
+        custom = json.loads(prof.custom_skills_json or "[]")
+        prof.resume_skills_json = json.dumps(find_skills(prof.resume_text, extra_skills=custom))
+        if not prof.resume_filename:
+            prof.resume_filename = "pasted_resume.txt"
+            user_dir = UPLOADS_DIR / str(current_user.id)
+            user_dir.mkdir(parents=True, exist_ok=True)
+            txt_path = user_dir / "pasted_resume.txt"
+            txt_path.write_text(prof.resume_text, encoding="utf-8")
+            prof.resume_path = str(txt_path)
+
+    if payload.search is not None:
+        s = payload.search
+        if "titles" in s:
+            prof.search_titles_json = json.dumps([str(x).strip() for x in s["titles"] if str(x).strip()])
+        if "exclude" in s:
+            prof.search_exclude_json = json.dumps([str(x).strip() for x in s["exclude"] if str(x).strip()])
+        if "locations" in s:
+            prof.search_locations_json = json.dumps([str(x).strip() for x in s["locations"] if str(x).strip()])
+        if "min_score" in s:
+            prof.min_score = max(0, min(100, int(s["min_score"])))
+        if "max_experience_years" in s:
+            prof.max_experience_years = max(0, min(20, int(s["max_experience_years"])))
+
+    if payload.sources is not None:
+        src = payload.sources
+        if "enabled" in src:
+            prof.enabled_sources_json = json.dumps([x for x in src["enabled"] if x in ALL_SOURCES])
+        if "ats_boards" in src and isinstance(src["ats_boards"], dict):
+            boards = {
+                k: [str(x).strip() for x in src["ats_boards"].get(k, []) if str(x).strip()]
+                for k in ("greenhouse", "lever", "ashby", "smartrecruiters", "workday")
+            }
+            prof.ats_boards_json = json.dumps(boards)
+        if "adzuna_country" in src:
+            prof.adzuna_country = str(src["adzuna_country"]).strip() or "in"
+        if "adzuna_where" in src:
+            prof.adzuna_where = str(src["adzuna_where"]).strip()
+
+    if payload.apply is not None:
+        ap = payload.apply
+        if "max_per_day" in ap:
+            prof.max_per_day = max(1, min(100, int(ap["max_per_day"])))
+        if "smtp_host" in ap:
+            prof.smtp_host = str(ap["smtp_host"]).strip() or "smtp.gmail.com"
+        if "smtp_port" in ap:
+            prof.smtp_port = int(ap["smtp_port"])
+        if "smtp_user" in ap:
+            prof.smtp_user = str(ap["smtp_user"]).strip()
+        if "imap_host" in ap:
+            prof.imap_host = str(ap["imap_host"]).strip()
+        if "imap_port" in ap:
+            prof.imap_port = int(ap["imap_port"])
+
+    if payload.ai is not None:
+        ai = payload.ai
+        if "provider" in ai:
+            prof.ai_provider = str(ai["provider"]).strip() or "auto"
+        if "gemini_model" in ai:
+            prof.gemini_model = str(ai["gemini_model"]).strip() or "gemini-flash-lite-latest"
+        if "claude_model" in ai:
+            prof.claude_model = str(ai["claude_model"]).strip() or "claude-sonnet-5-5"
+
+    if payload.safety is not None:
+        sf = payload.safety
+        if "verify_mx" in sf:
+            prof.verify_mx = bool(sf["verify_mx"])
+        if "dedupe_domain" in sf:
+            prof.dedupe_domain = bool(sf["dedupe_domain"])
+        if "excluded_domains" in sf:
+            prof.excluded_domains_json = json.dumps([str(x).strip().lower() for x in sf["excluded_domains"] if str(x).strip()])
+
+    if payload.onboarding_completed is not None:
+        prof.onboarding_completed = bool(payload.onboarding_completed)
+
+    db.commit()
+    db.refresh(prof)
+    rescore_res = rescore_user_jobs(db, current_user.id, prof) if payload.rescore else None
+    return {"ok": True, "profile": _serialize_profile(prof, sec), "rescore": rescore_res}
+
+
+@router.post("/resume")
+async def upload_resume(
+    file: UploadFile = File(...),
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    filename = Path(file.filename or "resume.pdf").name
+    ext = Path(filename).suffix.lower()
+    if ext not in (".pdf", ".docx", ".txt", ".md"):
+        raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .txt, or .md.")
+    raw = await file.read()
+    if len(raw) > MAX_RESUME_BYTES:
+        raise HTTPException(status_code=400, detail="Resume exceeds 8 MB limit.")
+    try:
+        text = extract_resume_text(raw, filename=filename)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"Could not parse resume: {e}")
+
+    user_dir = UPLOADS_DIR / str(current_user.id)
+    user_dir.mkdir(parents=True, exist_ok=True)
+    dest = user_dir / f"resume{ext}"
+    dest.write_bytes(raw)
+
+    prof = _get_or_init_profile(db, current_user)
+    custom = json.loads(prof.custom_skills_json or "[]")
+    res_skills = find_skills(text, extra_skills=custom)
+    prof.resume_filename = filename
+    prof.resume_path = str(dest)
+    prof.resume_text = text
+    prof.resume_skills_json = json.dumps(res_skills)
+    db.commit()
+
+    return {
+        "ok": True,
+        "resume_filename": filename,
+        "resume_skills": res_skills,
+        "all_skills": get_profile_skills(prof),
+        "char_count": len(text),
+    }
+
+
+@router.post("/github-sync")
+def github_sync(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = _get_or_init_profile(db, current_user)
+    if not (prof.github_user or "").strip():
+        raise HTTPException(status_code=400, detail="Set your GitHub username first.")
+    try:
+        gh = sync_github_profile(prof.github_user)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=f"GitHub sync failed: {e}")
+    prof.github_cache_json = json.dumps(gh)
+    db.commit()
+    return {"ok": True, "github": gh, "all_skills": get_profile_skills(prof)}
+
+
+class SecretsIn(BaseModel):
+    smtp_password: str | None = None
+    gemini_key: str | None = None
+    anthropic_key: str | None = None
+    adzuna_app_id: str | None = None
+    adzuna_app_key: str | None = None
+    jsearch_key: str | None = None
+    jooble_key: str | None = None
+    clear_smtp_password: bool = False
+    clear_gemini_key: bool = False
+    clear_anthropic_key: bool = False
+
+
+@router.put("/secrets")
+def update_secrets(payload: SecretsIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    sec = _get_or_init_secrets(db, current_user)
+    if payload.clear_smtp_password:
+        sec.smtp_password_enc = ""
+    elif payload.smtp_password:
+        sec.smtp_password_enc = encrypt_secret(payload.smtp_password.replace(" ", "").strip())
+
+    if payload.clear_gemini_key:
+        sec.gemini_api_key_enc = ""
+    elif payload.gemini_key:
+        sec.gemini_api_key_enc = encrypt_secret(payload.gemini_key)
+
+    if payload.clear_anthropic_key:
+        sec.anthropic_api_key_enc = ""
+    elif payload.anthropic_key:
+        sec.anthropic_api_key_enc = encrypt_secret(payload.anthropic_key)
+
+    if payload.adzuna_app_id is not None:
+        sec.adzuna_app_id_enc = encrypt_secret(payload.adzuna_app_id)
+    if payload.adzuna_app_key is not None:
+        sec.adzuna_app_key_enc = encrypt_secret(payload.adzuna_app_key)
+    if payload.jsearch_key is not None:
+        sec.jsearch_api_key_enc = encrypt_secret(payload.jsearch_key)
+    if payload.jooble_key is not None:
+        sec.jooble_api_key_enc = encrypt_secret(payload.jooble_key)
+
+    db.commit()
+    return {
+        "ok": True,
+        "keys": {
+            "smtp_password_set": bool(sec.smtp_password_enc),
+            "gemini_key_set": bool(sec.gemini_api_key_enc),
+            "anthropic_key_set": bool(sec.anthropic_api_key_enc),
+            "adzuna_set": bool(sec.adzuna_app_id_enc and sec.adzuna_app_key_enc),
+            "jsearch_key_set": bool(getattr(sec, "jsearch_api_key_enc", "")),
+            "jooble_key_set": bool(getattr(sec, "jooble_api_key_enc", "")),
+        },
+    }
+
+
+@router.post("/test-smtp")
+def test_smtp_conn(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = _get_or_init_profile(db, current_user)
+    sec = _get_or_init_secrets(db, current_user)
+    secrets_dict = {"smtp_password": decrypt_secret(sec.smtp_password_enc)}
+    try:
+        res = test_user_smtp(prof, secrets_dict)
+        return {"ok": True, **res}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))

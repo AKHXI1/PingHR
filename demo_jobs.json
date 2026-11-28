@@ -38,5 +38,15 @@
     "url": "https://example.com/jobs/java-uk",
     "description": "Java, Spring, Oracle, Kubernetes role based onsite in London.",
     "posted": "2026-11-19"
+  },
+  {
+    "source": "demo",
+    "ext_id": "demo-5",
+    "title": "Frontend React & TypeScript Developer",
+    "company": "PixelCraft Labs",
+    "location": "Remote - Worldwide",
+    "url": "https://example.com/jobs/react-frontend",
+    "description": "Build modern web apps using React, TypeScript, JavaScript, HTML, CSS, and Node.js REST APIs.",
+    "posted": "2026-11-23"
   }
 ]

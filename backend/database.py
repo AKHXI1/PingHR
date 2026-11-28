@@ -1,0 +1,53 @@
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import declarative_base, sessionmaker
+
+from backend.config import DATABASE_URL
+
+is_sqlite = DATABASE_URL.startswith("sqlite")
+connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+
+engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+
+if is_sqlite:
+    @event.listens_for(engine, "connect")
+    def _set_sqlite_pragmas(dbapi_connection, connection_record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute("PRAGMA synchronous=NORMAL")
+        cursor.close()
+
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+Base = declarative_base()
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+def init_db():
+    import json
+    import backend.models  # noqa: F401
+    from sqlalchemy import inspect, text
+    Base.metadata.create_all(bind=engine)
+    inspector = inspect(engine)
+    if "user_profiles" in inspector.get_table_names():
+        cols = {c["name"] for c in inspector.get_columns("user_profiles")}
+        if "ats_boards_json" not in cols:
+            default_json = json.dumps(backend.models.DEFAULT_ATS_BOARDS)
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE user_profiles ADD COLUMN ats_boards_json TEXT NOT NULL DEFAULT '{}'"))
+                conn.execute(
+                    text("UPDATE user_profiles SET ats_boards_json = :val WHERE ats_boards_json = '{}'"),
+                    {"val": default_json},
+                )
+    if "user_secrets" in inspector.get_table_names():
+        scols = {c["name"] for c in inspector.get_columns("user_secrets")}
+        with engine.begin() as conn:
+            for col in ("jsearch_api_key_enc", "jooble_api_key_enc"):
+                if col not in scols:
+                    conn.execute(text(f"ALTER TABLE user_secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))

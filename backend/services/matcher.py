@@ -1,0 +1,675 @@
+import hashlib
+import json
+import random
+import re
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+
+from backend.models import SentHash, UserProfile
+
+UA = {"User-Agent": "JobPilot/2.0 (multi-user job assistant)"}
+
+_RAW_SKILLS = """python java javascript typescript c c++ c# .net golang go rust php ruby kotlin swift scala sql
+nosql postgresql mysql mongodb redis oracle sqlite django flask fastapi spring spring-boot laravel express node.js
+react angular vue next.js nuxt svelte html css scss sass tailwind bootstrap odoo erp xml xml-rpc rest-api jsonrpc graphql microservices
+docker kubernetes aws azure gcp terraform ansible jenkins ci/cd git github gitlab linux bash shell devops
+selenium playwright pytest junit testing qa machine learning deep learning computer vision opencv pandas numpy tensorflow pytorch scikit-learn
+llm rag langchain openai gemini data engineering etl spark kafka airflow power bi tableau excel android ios flutter react native
+mongoose handlebars websocket websockets mediapipe figma lstm solidity hardhat jupyter chrome extension cybersecurity networking agile scrum jira""".split("\n")
+
+_SKILLS_BASE = [s for line in _RAW_SKILLS for s in line.split(" ") if s]
+_MULTI_WORD = [
+    "rest api", "rest apis", "restful api", "restful apis",
+    "machine learning", "deep learning", "computer vision",
+    "data engineering", "power bi", "react native", "chrome extension",
+    "spring boot",
+]
+for _m in _MULTI_WORD:
+    for _part in _m.split(" "):
+        if _part in _SKILLS_BASE:
+            _SKILLS_BASE.remove(_part)
+    _SKILLS_BASE.append(_m)
+SKILLS = sorted(set(_SKILLS_BASE))
+
+_LANG_SKILL_MAP = {
+    "JavaScript": ["javascript", "node.js"],
+    "TypeScript": ["typescript", "javascript"],
+    "Python": ["python"],
+    "Java": ["java"],
+    "Go": ["golang"],
+    "Rust": ["rust"],
+    "Ruby": ["ruby"],
+    "PHP": ["php"],
+    "C#": ["c#", ".net"],
+    "C++": ["c++"],
+    "C": ["c"],
+    "Kotlin": ["kotlin"],
+    "Swift": ["swift"],
+    "Dart": ["flutter"],
+    "HTML": ["html"],
+    "CSS": ["css"],
+    "SCSS": ["scss"],
+    "Handlebars": ["handlebars"],
+    "Shell": ["bash", "shell"],
+    "Jupyter Notebook": ["jupyter", "python"],
+    "Solidity": ["solidity"],
+}
+
+_SKILL_DISPLAY = {
+    "python": "Python", "django": "Django", "fastapi": "FastAPI", "flask": "Flask",
+    "odoo": "Odoo", "erp": "ERP", "xml": "XML", "xml-rpc": "XML-RPC", "jsonrpc": "JSON-RPC",
+    "javascript": "JavaScript", "typescript": "TypeScript", "node.js": "Node.js",
+    "express": "Express", "react": "React", "react native": "React Native", "angular": "Angular",
+    "vue": "Vue", "next.js": "Next.js", "svelte": "Svelte", "postgresql": "PostgreSQL", "mysql": "MySQL",
+    "mongodb": "MongoDB", "sql": "SQL", "nosql": "NoSQL", "redis": "Redis", "sqlite": "SQLite",
+    "rest api": "REST APIs", "rest apis": "REST APIs", "restful api": "RESTful APIs",
+    "restful apis": "RESTful APIs", "rest-api": "REST APIs", "graphql": "GraphQL",
+    "tensorflow": "TensorFlow", "pytorch": "PyTorch", "opencv": "OpenCV", "mediapipe": "MediaPipe",
+    "scikit-learn": "scikit-learn", "llm": "LLMs", "rag": "RAG", "langchain": "LangChain",
+    "openai": "OpenAI", "gemini": "Gemini", "lstm": "LSTM", "machine learning": "Machine Learning",
+    "deep learning": "Deep Learning", "computer vision": "Computer Vision", "flutter": "Flutter",
+    "android": "Android", "ios": "iOS", "docker": "Docker", "kubernetes": "Kubernetes",
+    "aws": "AWS", "azure": "Azure", "gcp": "GCP", "terraform": "Terraform", "git": "Git",
+    "github": "GitHub", "html": "HTML", "css": "CSS", "tailwind": "Tailwind", "bootstrap": "Bootstrap",
+    "golang": "Go", "rust": "Rust", "java": "Java", "spring": "Spring", "spring boot": "Spring Boot",
+    "c#": "C#", ".net": ".NET", "php": "PHP", "laravel": "Laravel", "chrome extension": "Chrome Extensions",
+}
+
+_LOW_SIGNAL_SKILLS = {"css", "html", "git", "github", "xml", "bootstrap", "figma", "handlebars"}
+
+_STOPWORDS = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "has", "have", "in", "into",
+    "is", "it", "its", "of", "on", "or", "our", "that", "the", "their", "this", "to", "using",
+    "we", "will", "with", "work", "working", "you", "your", "team", "experience", "skills",
+    "developer", "engineer", "software", "solutions", "system", "systems", "development",
+    "application", "applications", "build", "building", "design", "strong", "knowledge",
+}
+
+_JD_THEMES = [
+    ("ERP customization and enterprise integrations", ("odoo", "erp", "qweb", "orm")),
+    ("backend APIs and database performance", ("backend", "api", "apis", "rest", "restful", "fastapi", "django", "spring", "express", "microservice", "microservices")),
+    ("AI/ML pipelines and intelligent automation", ("ai", "ml", "llm", "llms", "rag", "generative", "machine learning", "deep learning", "tensorflow", "pytorch", "computer vision")),
+    ("full-stack web development", ("full stack", "full-stack", "frontend", "react", "next.js", "vue", "angular", "typescript", "javascript", "web")),
+    ("cloud infrastructure, DevOps, and CI/CD", ("docker", "kubernetes", "aws", "azure", "gcp", "terraform", "devops", "ci/cd")),
+    ("data pipelines and SQL/NoSQL optimization", ("postgresql", "sql", "mongodb", "database", "databases", "etl", "spark", "airflow", "data pipeline", "data pipelines")),
+    ("mobile app development", ("flutter", "react native", "android", "ios", "kotlin", "swift")),
+]
+
+_HEADER_RE = re.compile(
+    r"(?:\b(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)[a-z]*\s+20\d{2}\b|"
+    r"\b20\d{2}\s*[–-]\s*(?:20\d{2}|Present)\b|"
+    r"\((?:Major|Mini)\s+Project\)|^(?:CGPA|Percentage):)",
+    re.I,
+)
+
+_TRIVIAL_REPOS = {"python-basics", "intro-html", "github-slideshow", "learning-git", "hello-world"}
+
+
+def http_json(url: str, headers: dict | None = None, timeout: int = 25):
+    req = urllib.request.Request(url, headers={**UA, **(headers or {})})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8", "replace"))
+
+
+def strip_html(s: str) -> str:
+    import html
+    s = re.sub(r"<(script|style).*?</\1>", " ", s or "", flags=re.S | re.I)
+    s = re.sub(r"<[^>]+>", " ", s)
+    return re.sub(r"\s+", " ", html.unescape(s)).strip()
+
+
+def extract_resume_text(path_or_bytes, filename: str = "") -> str:
+    ext = Path(filename or str(path_or_bytes)).suffix.lower()
+    if ext in (".txt", ".md"):
+        if isinstance(path_or_bytes, (bytes, bytearray)):
+            return bytes(path_or_bytes).decode("utf-8", errors="replace")
+        return Path(path_or_bytes).read_text(encoding="utf-8", errors="replace")
+    if ext == ".pdf":
+        from pypdf import PdfReader
+        import io
+        src = io.BytesIO(path_or_bytes) if isinstance(path_or_bytes, (bytes, bytearray)) else str(path_or_bytes)
+        return "\n".join((pg.extract_text() or "") for pg in PdfReader(src).pages)
+    if ext == ".docx":
+        import docx
+        import io
+        src = io.BytesIO(path_or_bytes) if isinstance(path_or_bytes, (bytes, bytearray)) else str(path_or_bytes)
+        return "\n".join(par.text for par in docx.Document(src).paragraphs)
+    raise ValueError("Resume must be .pdf, .docx, .txt, or .md")
+
+
+def skill_pattern(skill: str):
+    return re.compile(r"(?<![\w+#.])" + re.escape(skill) + r"(?![\w+#])", re.I)
+
+
+def find_skills(text: str, extra_skills: list[str] | None = None) -> list[str]:
+    vocab = sorted(set(SKILLS) | {s.strip().lower() for s in (extra_skills or []) if s and s.strip()})
+    return [s for s in vocab if skill_pattern(s).search(text or "")]
+
+
+def get_profile_skills(profile: UserProfile) -> list[str]:
+    resume_skills = _loads_list(profile.resume_skills_json)
+    custom_skills = [s.strip().lower() for s in _loads_list(profile.custom_skills_json) if s and s.strip()]
+    gh = _loads_dict(profile.github_cache_json)
+    gh_skills = [sk for sk in (gh.get("skills") or []) if sk in SKILLS or sk in custom_skills]
+    return sorted(set(resume_skills) | set(gh_skills) | set(custom_skills))
+
+
+def _loads_list(raw: str) -> list:
+    try:
+        val = json.loads(raw or "[]")
+        return val if isinstance(val, list) else []
+    except Exception:
+        return []
+
+
+def _loads_dict(raw: str) -> dict:
+    try:
+        val = json.loads(raw or "{}")
+        return val if isinstance(val, dict) else {}
+    except Exception:
+        return {}
+
+
+def sync_github_profile(github_user: str) -> dict:
+    gh_user = (github_user or "").strip().lstrip("@")
+    if not gh_user:
+        return {"username": "", "synced_at": "", "skills": [], "projects": []}
+    repos = http_json(f"https://api.github.com/users/{urllib.parse.quote(gh_user)}/repos?per_page=100&sort=updated")
+    non_forks = [r for r in repos if not r.get("fork")]
+    forks = [r for r in repos if r.get("fork") and r.get("stargazers_count", 0) >= 0]
+    selected = non_forks if len(non_forks) >= 5 else (non_forks + forks[:5])
+
+    projects = []
+    skill_set = set()
+
+    def _inspect_repo(r):
+        name = r.get("name") or ""
+        if name.lower() == gh_user.lower() or name.lower() in _TRIVIAL_REPOS or name.startswith("skills-"):
+            return None
+        desc = r.get("description") or ""
+        langs = {}
+        files = []
+        try:
+            langs = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/languages", timeout=10)
+        except Exception:
+            pass
+        try:
+            items = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/contents", timeout=10)
+            if isinstance(items, list):
+                files = [c.get("name", "") for c in items]
+        except Exception:
+            pass
+        text_blob = f"{name} {desc} {' '.join(files)} {' '.join(r.get('topics') or [])}"
+        repo_skills = set(find_skills(text_blob))
+        for lang in langs:
+            repo_skills.update(_LANG_SKILL_MAP.get(lang, []))
+        if "package.json" in files:
+            repo_skills.add("node.js")
+        if "Dockerfile" in files or "docker-compose.yml" in files:
+            repo_skills.add("docker")
+        if "go.mod" in files:
+            repo_skills.add("golang")
+        if "Cargo.toml" in files:
+            repo_skills.add("rust")
+        if "requirements.txt" in files or "pyproject.toml" in files:
+            repo_skills.add("python")
+        if "manifest.json" in files and "content.js" in files:
+            repo_skills.update(["chrome extension", "javascript"])
+        if not repo_skills and not desc:
+            return None
+        return {
+            "name": name,
+            "url": r.get("html_url", f"https://github.com/{gh_user}/{name}"),
+            "description": desc,
+            "skills": sorted(repo_skills),
+            "languages": list(langs.keys()),
+            "stars": r.get("stargazers_count", 0),
+        }
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for item in pool.map(_inspect_repo, selected[:20]):
+            if item:
+                projects.append(item)
+                skill_set.update(item["skills"])
+
+    return {
+        "username": gh_user,
+        "synced_at": datetime.now().isoformat(timespec="seconds"),
+        "skills": sorted(skill_set),
+        "projects": projects,
+    }
+
+
+def extract_experience(job: dict) -> tuple[int, str]:
+    title = (job.get("title") or "").lower()
+    desc = re.sub(r"^.*?Company Profile\s+", "", job.get("description") or "", flags=re.S).lower()
+    text = f"{title} {desc[:1200]}"
+    min_yrs = None
+    for m in re.finditer(r"\b(\d{1,2})\s*(?:\+|-\s*\d{1,2}|to\s*\d{1,2})?\s*(?:years?|yrs?)\b", text):
+        y = int(m.group(1))
+        if y <= 20:
+            min_yrs = y if min_yrs is None else min(min_yrs, y)
+    if re.search(r"\b(fresher|freshers|intern|internship|trainee|entry[- ]level|graduate)\b", title):
+        return 0, "Fresher / Intern"
+    if re.search(r"\b(senior|sr\.?|lead|principal|architect|staff|manager)\b", title):
+        yrs = max(min_yrs or 4, 4)
+        return yrs, f"{yrs}+ yrs (Senior/Lead)"
+    if min_yrs is not None:
+        if min_yrs <= 1:
+            return min_yrs, f"{min_yrs}+ yr / Junior"
+        if min_yrs <= 3:
+            return min_yrs, f"{min_yrs}+ yrs (Early/Mid)"
+        return min_yrs, f"{min_yrs}+ yrs (Senior)"
+    if re.search(r"\b(jr\.?|junior|associate)\b", title):
+        return 1, "0-2 yrs (Junior)"
+    return 1, "Unspecified"
+
+
+def score_job(job: dict, skills: list[str], titles: list[str], exclude: list[str], locations: list[str], max_exp: int = 3):
+    title = (job.get("title") or "").lower()
+    text = f"{job.get('title', '')} {job.get('description', '')}"
+    if any(x.lower() in title for x in exclude if x):
+        return None, [], ""
+    loc = (job.get("location") or "").lower()
+    if locations and loc and not any(l.lower() in loc for l in locations if l):
+        return None, [], ""
+    matched = [s for s in skills if skill_pattern(s).search(text)]
+    skill_part = min(1.0, len(matched) / max(1, min(len(skills), 8)))
+    title_part = 1.0 if any(t.lower() in title for t in titles if t) else 0.0
+    exp_yrs, exp_label = extract_experience(job)
+    score = 100 * (0.65 * skill_part + 0.35 * title_part)
+    if exp_yrs <= 2:
+        score = min(100.0, score + 8.0)
+    elif exp_yrs > max_exp:
+        score = max(0.0, score - 25.0)
+    return round(score, 1), matched, exp_label
+
+
+def _jd_clean_text(job: dict) -> str:
+    desc = re.sub(r"^.*?Company Profile\s+", "", job.get("description") or "", flags=re.S)
+    return f"{job.get('title', '')} {desc}"
+
+
+def _fmt_skill(sk: str) -> str:
+    low = (sk or "").strip().lower()
+    return _SKILL_DISPLAY.get(low, sk)
+
+
+def _prioritize_skills(matched: list[str], job: dict) -> list[str]:
+    title_low = (job.get("title") or "").lower()
+    jd_low = _jd_clean_text(job).lower()
+    scored = []
+    seen = set()
+    for sk in matched:
+        low = (sk or "").strip().lower()
+        if not low or low in seen:
+            continue
+        seen.add(low)
+        sc = 0
+        if skill_pattern(low).search(title_low):
+            sc += 50
+        sc += len(skill_pattern(low).findall(jd_low)) * 5
+        if low not in _LOW_SIGNAL_SKILLS:
+            sc += 15
+        scored.append((sc, _fmt_skill(sk)))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [disp for _, disp in scored]
+
+
+def _jd_focus_summary(jd_text: str) -> list[str]:
+    low = jd_text.lower()
+    themes = []
+    for label, keywords in _JD_THEMES:
+        hits = sum(1 for kw in keywords if re.search(r"(?<![\w+#.])" + re.escape(kw) + r"(?![\w+#])", low))
+        if hits:
+            themes.append((hits, label))
+    themes.sort(reverse=True)
+    return [label for _, label in themes[:2]]
+
+
+def _extract_resume_bullets(resume_text: str) -> list[str]:
+    cleaned = re.sub(r"([a-z])-\r?\n([a-z])", r"\1\2", resume_text or "")
+    bullets = []
+    current = ""
+    for raw_line in cleaned.splitlines():
+        line = raw_line.strip()
+        if not line:
+            if current:
+                bullets.append(current)
+                current = ""
+            continue
+        if re.match(r"^[–\-•*]\s+", line):
+            if current:
+                bullets.append(current)
+            current = re.sub(r"^[–\-•*]\s+", "", line).strip()
+        elif current:
+            if current.endswith(".") or line.isupper() or _HEADER_RE.search(line):
+                bullets.append(current)
+                current = ""
+            else:
+                current = f"{current} {line}".strip()
+    if current:
+        bullets.append(current)
+    return [b for b in bullets if len(b.split()) >= 6 and not re.match(r"^(CGPA|Percentage):", b, re.I)]
+
+
+def _relevant_resume_bullets(resume_text: str, jd_text: str, matched_skills: list[str], limit: int = 3) -> list[str]:
+    bullets = _extract_resume_bullets(resume_text)
+    if not bullets:
+        return []
+    jd_tokens = {w for w in re.findall(r"[a-z0-9+#.]{2,}", jd_text.lower()) if w not in _STOPWORDS}
+    scored = []
+    for idx, b in enumerate(bullets):
+        b_tokens = {w for w in re.findall(r"[a-z0-9+#.]{2,}", b.lower()) if w not in _STOPWORDS}
+        skill_hits = sum(3 for s in matched_skills if skill_pattern(s).search(b))
+        word_hits = len(b_tokens & jd_tokens)
+        score = skill_hits + word_hits
+        if score > 0:
+            scored.append((score, -idx, b))
+    scored.sort(reverse=True)
+    return [b for _, _, b in scored[:limit]]
+
+
+def _relevant_github_projects(github_profile: dict | None, jd_text: str, matched_skills: set[str], limit: int = 2) -> list[dict]:
+    projects = [
+        p for p in ((github_profile or {}).get("projects") or [])
+        if p.get("name", "").lower() not in _TRIVIAL_REPOS
+    ]
+    if not projects:
+        return []
+    jd_low = jd_text.lower()
+    scored = []
+    for idx, proj in enumerate(projects):
+        p_skills = proj.get("skills") or []
+        hits = sum(3 for s in p_skills if s in matched_skills or skill_pattern(s).search(jd_low))
+        if hits > 0:
+            scored.append((hits, -idx, proj))
+    scored.sort(reverse=True)
+    return [p for _, _, p in scored[:limit]]
+
+
+def _build_fit_reason(themes: list[str], ranked_skills: list[str], exp_label: str, gh_projects: list[dict]) -> str:
+    parts = []
+    if ranked_skills:
+        parts.append(f"Skills: {', '.join(ranked_skills[:5])}")
+    if themes:
+        parts.append(f"Focus: {themes[0]}")
+    if gh_projects:
+        parts.append(f"GitHub: {', '.join(p['name'] for p in gh_projects[:2])}")
+    if exp_label and exp_label != "Unspecified":
+        parts.append(f"Level: {exp_label}")
+    return " | ".join(parts)
+
+
+def _availability_note(profile: UserProfile, job: dict) -> tuple[str, str, str]:
+    custom = (profile.availability_note or "").strip()
+    loc = (profile.location or "").strip()
+    if custom:
+        return "Dear Hiring Team", custom, "Best regards"
+    if loc:
+        return (
+            "Dear Hiring Team",
+            f"I am currently based in {loc}, available to join promptly, and open to on-site, hybrid, or remote collaboration.",
+            "Best regards",
+        )
+    return (
+        "Dear Hiring Team",
+        "I am available to join promptly and open to remote, hybrid, or on-site opportunities.",
+        "Best regards",
+    )
+
+
+def _build_subject(profile: UserProfile, job: dict, ranked_skills: list[str], gh_projects: list[dict], rng: random.Random, slot=None) -> str:
+    name = (profile.full_name or "Applicant").strip()
+    title = (job.get("title") or "Software Role").strip()
+    company = (job.get("company") or "").strip()
+    top2 = " & ".join(ranked_skills[:2]) if ranked_skills else "Software Engineering"
+    top3 = ", ".join(ranked_skills[:3]) if ranked_skills else "Engineering"
+    proj_name = gh_projects[0]["name"].replace("-", " ") if gh_projects else ""
+
+    patterns = [
+        f"Application for {title} — {name} ({top2})",
+        f"{name} | {title}" + (f" at {company}" if company else ""),
+        f"{top2} Candidate for {title} — {name}",
+        f"{title} Role" + (f" at {company}" if company else "") + f" — {name}",
+        f"{title} Applicant ({top3}) — {name}",
+    ]
+    if proj_name:
+        patterns.append(f"{name} — {title} ({proj_name})")
+    if slot is not None:
+        return patterns[slot % len(patterns)]
+    return rng.choice(patterns)
+
+
+def _template_letter(profile: UserProfile, job: dict, matched: list[str], github_profile: dict | None, variation_seed=None):
+    rng = random.Random(variation_seed if variation_seed is not None else time.time_ns())
+    ranked = _prioritize_skills(matched, job)
+    user_all_skills = [_fmt_skill(s) for s in get_profile_skills(profile)[:5]]
+    skills_str = ", ".join(ranked[:5]) if ranked else (", ".join(user_all_skills) or "software development")
+    top_pair = " & ".join(ranked[:2]) if ranked else (user_all_skills[0] if user_all_skills else "Software Engineering")
+
+    jd_text = _jd_clean_text(job)
+    themes = _jd_focus_summary(jd_text)
+    highlights = _relevant_resume_bullets(profile.resume_text or "", jd_text, [m for m in matched if m], limit=3)
+    gh_projects = _relevant_github_projects(github_profile, jd_text, set(m for m in matched if m), limit=2)
+
+    default_greeting, availability_line, default_signoff = _availability_note(profile, job)
+    co = job.get("company") or "your team"
+    title = job.get("title") or "this role"
+    greeting = rng.choice([
+        f"{default_greeting} at {co},",
+        f"Hi {co} Hiring Team,",
+        f"Hello {co} Recruitment Team,",
+    ])
+    signoff = rng.choice([default_signoff, "Warm regards", "Kind regards", "Sincerely"])
+
+    theme_main = themes[0] if themes else "delivering reliable software systems"
+    theme_pair = f"{themes[0]} and {themes[1]}" if len(themes) >= 2 else theme_main
+
+    picked_highlights = highlights[:2]
+    proj_lines = []
+    for gp in gh_projects:
+        desc_part = f": {gp['description']}" if gp.get("description") else f" ({', '.join(gp.get('skills', [])[:3])})"
+        proj_lines.append(f"{gp['name']}{desc_part} ({gp['url']})")
+
+    headline = (profile.headline or "Software Engineer").strip()
+    summary = (profile.summary or f"I am a {headline} experienced with {skills_str}.").strip()
+    lead_proj = proj_lines[0] if proj_lines else f"my recent work with {skills_str}"
+
+    ctas = [
+        f"My resume is attached for your review. Would you be open to a brief conversation this week about how I can contribute to {co}?",
+        f"I have attached my resume and would welcome the chance to discuss the {title} opening with your team.",
+        f"Please find my resume attached — happy to walk through my relevant projects and background at your convenience.",
+    ]
+    cta = rng.choice(ctas)
+    archetype = (variation_seed % 4) if isinstance(variation_seed, int) else rng.randrange(4)
+
+    if archetype == 0:
+        bullets = [f"- {h}" for h in picked_highlights] + [f"- GitHub: {pl}" for pl in proj_lines]
+        bullets_txt = "\n".join(bullets)
+        body_core = (
+            f"I came across {co}'s opening for {title} and wanted to reach out directly. "
+            f"My experience across {skills_str} aligns well with your focus on {theme_pair}.\n\n"
+            + (f"Relevant highlights:\n{bullets_txt}\n\n" if bullets_txt else f"{summary}\n\n")
+            + f"{availability_line} {cta}"
+        )
+    elif archetype == 1:
+        p2 = (
+            f"Recently, I worked on {theme_main} — including {picked_highlights[0]} "
+            if picked_highlights else f"Recently I've been focusing on {theme_main}. "
+        ) + (f"You can also review {lead_proj}." if proj_lines else "")
+        body_core = (
+            f"As a {headline} working with {skills_str}, I'm excited about the {title} role at {co}.\n\n"
+            f"{p2.strip()}\n\n{availability_line} {cta}"
+        )
+    elif archetype == 2:
+        numbered = "\n".join(f"{i + 1}. {item}" for i, item in enumerate(picked_highlights + [f"Code sample: {pl}" for pl in proj_lines[:1]]))
+        body_core = (
+            f"With {co} hiring for {title}, I wanted to share how my background in {top_pair} supports {theme_main}.\n\n"
+            + (f"{numbered}\n\n" if numbered else f"{summary}\n\n")
+            + f"{availability_line} {cta}"
+        )
+    else:
+        proof = picked_highlights[0] if picked_highlights else summary
+        proj_ref = f" Code on GitHub: {gh_projects[0]['url']}." if gh_projects else ""
+        body_core = (
+            f"Reaching out regarding {title} at {co}. I build solutions using {skills_str} — especially around {theme_main}.\n\n"
+            f"Quick highlight: {proof}{proj_ref}\n\n{availability_line} {cta}"
+        )
+
+    links_list = _loads_list(profile.links_json)
+    links = "\n".join(str(x) for x in links_list if x)
+    sig_parts = [signoff + ",", profile.full_name or "Applicant"]
+    if profile.phone:
+        sig_parts.append(profile.phone)
+    if profile.contact_email:
+        sig_parts.append(profile.contact_email)
+    if links:
+        sig_parts.append(links)
+
+    letter = f"{greeting}\n\n{body_core}\n\n" + "\n".join(sig_parts) + "\n"
+    slot = variation_seed if isinstance(variation_seed, int) else None
+    subject = _build_subject(profile, job, ranked, gh_projects, rng, slot=slot)
+    fit_reason = _build_fit_reason(themes, ranked, job.get("exp_label", ""), gh_projects)
+    return letter, subject, fit_reason
+
+
+def _normalize_letter_formatting(profile: UserProfile, letter: str) -> str:
+    txt = (letter or "").replace("\r\n", "\n").strip()
+    m_greet = re.match(r"^((?:Dear|Hi|Hello)\s+[^,\n]{2,60},)\s+([^\n].+)$", txt, re.S)
+    if m_greet:
+        g, rest = m_greet.group(1), m_greet.group(2).strip()
+        if rest and rest[0].islower():
+            rest = rest[0].upper() + rest[1:]
+        txt = f"{g}\n\n{rest}"
+    name = (profile.full_name or "").strip()
+    email_addr = (profile.contact_email or "").strip()
+    if name and name.lower() not in txt[-220:].lower():
+        txt += f"\n\nBest regards,\n{name}"
+        if email_addr:
+            txt += f"\n{email_addr}"
+    return txt.strip() + "\n"
+
+
+def _ai_prompt(profile: UserProfile, job: dict, github_profile: dict | None) -> str:
+    gh_summary = "\n".join(
+        f"- {p['name']} ({p['url']}): {', '.join(p.get('skills', []))} | {p.get('description', '')}"
+        for p in ((github_profile or {}).get("projects") or [])[:10]
+    )
+    _, avail_note, _ = _availability_note(profile, job)
+    return (
+        f"You are helping {profile.full_name or 'the candidate'} apply for '{job.get('title', '')}' at {job.get('company', '')} ({job.get('location') or 'Global'}).\n"
+        f"Candidate headline: {profile.headline or 'Software Engineer'}\n"
+        f"Availability: {avail_note}\n"
+        f"STRICT RULES:\n"
+        f"1. Format cover_letter with clean double-newline (\\n\\n) paragraph breaks: Greeting, 2-3 short readable paragraphs (or 2 bullets), closing CTA + sign-off.\n"
+        f"2. Cite ONLY real experience, skills, and GitHub repos from RESUME and GITHUB REPOS below. Never invent skills.\n"
+        f"Return STRICT JSON with keys: subject (<=75 chars), fit_reason (<=20 words), cover_letter (120-180 words plain text).\n\n"
+        f"RESUME:\n{(profile.resume_text or profile.summary or '')[:4500]}\n\n"
+        f"GITHUB REPOS:\n{gh_summary[:2500]}\n\n"
+        f"JOB:\n{(job.get('description') or '')[:3500]}"
+    )
+
+
+def _call_gemini(profile: UserProfile, api_key: str, job: dict, github_profile: dict | None):
+    if not api_key:
+        return None
+    primary = profile.gemini_model or "gemini-flash-lite-latest"
+    models = list(dict.fromkeys([primary, "gemini-flash-lite-latest", "gemini-flash-latest"]))
+    body = json.dumps({
+        "contents": [{"parts": [{"text": _ai_prompt(profile, job, github_profile)}]}],
+        "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 700, "temperature": 0.9},
+    }).encode("utf-8")
+    for model in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(api_key)}"
+        req = urllib.request.Request(url, data=body, method="POST", headers={"content-type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                raw_txt = json.loads(r.read().decode("utf-8"))["candidates"][0]["content"]["parts"][0]["text"].strip()
+                m = re.search(r"\{.*\}", raw_txt, re.S)
+                parsed = json.loads(m.group(0) if m else raw_txt)
+                letter = (parsed.get("cover_letter") or "").strip()
+                if letter:
+                    return (
+                        _normalize_letter_formatting(profile, letter),
+                        (parsed.get("subject") or "").strip(),
+                        (parsed.get("fit_reason") or "").strip(),
+                    )
+        except Exception:
+            continue
+    return None
+
+
+def _call_claude(profile: UserProfile, api_key: str, job: dict, github_profile: dict | None):
+    if not api_key:
+        return None
+    body = json.dumps({
+        "model": profile.claude_model or "claude-sonnet-5-5",
+        "max_tokens": 700,
+        "temperature": 0.9,
+        "messages": [{"role": "user", "content": _ai_prompt(profile, job, github_profile)}],
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://api.anthropic.com/v1/messages",
+        data=body,
+        method="POST",
+        headers={"x-api-key": api_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=45) as r:
+            raw_txt = json.loads(r.read().decode("utf-8"))["content"][0]["text"].strip()
+            m = re.search(r"\{.*\}", raw_txt, re.S)
+            if m:
+                parsed = json.loads(m.group(0))
+                letter = (parsed.get("cover_letter") or "").strip()
+                if letter:
+                    return (
+                        _normalize_letter_formatting(profile, letter),
+                        (parsed.get("subject") or "").strip(),
+                        (parsed.get("fit_reason") or "").strip(),
+                    )
+    except Exception:
+        return None
+    return None
+
+
+def generate_cover_letter(
+    profile: UserProfile,
+    secrets_dict: dict,
+    job: dict,
+    matched: list[str],
+    github_profile: dict | None = None,
+    sent_hashes: set[str] | None = None,
+    fresh: bool = False,
+    variation_seed=None,
+    use_ai: bool = True,
+) -> tuple[str, str, str]:
+    provider = (profile.ai_provider or "auto").lower()
+    res = None
+    if use_ai and provider in ("gemini", "auto"):
+        res = _call_gemini(profile, secrets_dict.get("gemini_api_key", ""), job, github_profile)
+    if use_ai and res is None and provider in ("claude", "auto"):
+        res = _call_claude(profile, secrets_dict.get("anthropic_api_key", ""), job, github_profile)
+
+    if res is not None:
+        letter, subject, fit_reason = res
+    else:
+        base_seed = variation_seed if variation_seed is not None else time.time_ns()
+        letter, subject, fit_reason = _template_letter(profile, job, matched, github_profile, variation_seed=base_seed)
+        if fresh and sent_hashes:
+            for attempt in range(1, 10):
+                h_body = hashlib.sha256(re.sub(r"\s+", " ", letter.strip().lower()).encode("utf-8")).hexdigest()[:20]
+                h_subj = hashlib.sha256((subject or "").strip().lower().encode("utf-8")).hexdigest()[:16]
+                if h_body not in sent_hashes and h_subj not in sent_hashes:
+                    break
+                letter, subject, fit_reason = _template_letter(
+                    profile, job, matched, github_profile, variation_seed=base_seed + attempt * 7
+                )
+
+    if not subject:
+        subject = _build_subject(profile, job, _prioritize_skills(matched, job), [], random.Random(time.time_ns()))
+    return letter, subject, fit_reason

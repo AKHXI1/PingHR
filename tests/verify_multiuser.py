@@ -1,0 +1,191 @@
+import http.cookiejar
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+class Client:
+    def __init__(self, base_url: str):
+        self.base_url = base_url
+        self.cj = http.cookiejar.CookieJar()
+        self.opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
+            urllib.request.HTTPCookieProcessor(self.cj),
+        )
+
+    def req(self, method: str, path: str, body=None):
+        data = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {"Content-Type": "application/json"} if body is not None else {}
+        r = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with self.opener.open(r, timeout=15) as resp:
+                raw = resp.read().decode("utf-8")
+                return resp.status, json.loads(raw) if raw.startswith("{") else raw
+        except urllib.error.HTTPError as e:
+            raw = e.read().decode("utf-8", errors="replace")
+            try:
+                return e.code, json.loads(raw)
+            except Exception:
+                return e.code, raw
+
+
+def main():
+    tmp_dir = Path(tempfile.mkdtemp(prefix="jobpilot_test_"))
+    port = _free_port()
+    env = {**os.environ, "JOBPILOT_DATA_DIR": str(tmp_dir), "PYTHONUNBUFFERED": "1"}
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    base = f"http://127.0.0.1:{port}"
+    try:
+        alice = Client(base)
+        last_err = None
+        for _ in range(40):
+            if proc.poll() is not None:
+                out, err = proc.communicate()
+                raise RuntimeError(f"Server exited early ({proc.returncode}):\nSTDOUT:{out}\nSTDERR:{err}")
+            try:
+                st, body = alice.req("GET", "/api/health")
+                if st == 200:
+                    break
+                last_err = f"HTTP {st}: {body}"
+            except Exception as exc:
+                last_err = repr(exc)
+            time.sleep(0.25)
+        else:
+            proc.terminate()
+            out, err = proc.communicate(timeout=5)
+            raise RuntimeError(f"Server failed to start in time ({last_err}).\nSTDOUT:{out}\nSTDERR:{err}")
+
+        # 1. Root serves built React SPA
+        st, html = alice.req("GET", "/")
+        assert st == 200 and "<div id=\"root\">" in html, f"Expected SPA HTML, got {st}"
+
+        # 2. Unauthenticated blocked
+        st, _ = alice.req("GET", "/api/jobs")
+        assert st == 401, f"Expected 401 for unauth /api/jobs, got {st}"
+
+        # 3. Register Alice
+        st, res = alice.req("POST", "/api/auth/register", {
+            "full_name": "Alice Python",
+            "email": "alice@example.com",
+            "password": "password123",
+        })
+        assert st == 200 and res["ok"] is True
+
+        # 4. Update Alice profile + encrypted secrets
+        st, res = alice.req("PUT", "/api/profile", {
+            "headline": "Python & FastAPI Engineer",
+            "location": "Remote",
+            "resume_text_override": "Experienced Python, FastAPI, Django, PostgreSQL, Docker developer building REST APIs.",
+            "search": {"titles": ["python developer", "backend developer"], "locations": ["remote", "india", "kochi"], "min_score": 10},
+            "onboarding_completed": True,
+        })
+        assert st == 200 and "python" in res["profile"]["all_skills"]
+
+        st, sec = alice.req("PUT", "/api/profile/secrets", {"smtp_password": "secret-app-password", "gemini_key": "AIza-test"})
+        assert st == 200 and sec["keys"]["smtp_password_set"] is True and sec["keys"]["gemini_key_set"] is True
+
+        st, prof = alice.req("GET", "/api/profile")
+        assert st == 200 and "secret-app-password" not in json.dumps(prof), "Secret leaked in profile!"
+
+        # 5. Fetch demo jobs as Alice
+        st, f_res = alice.req("POST", "/api/jobs/fetch", {"demo": True})
+        assert st == 200 and f_res["added"] > 0, f"Expected demo jobs added for Alice, got {f_res}"
+
+        st, jobs_a = alice.req("GET", "/api/jobs")
+        assert st == 200 and len(jobs_a["jobs"]) == f_res["added"]
+        for key in ("reply_rate", "source_breakdown", "daily_trend", "autopilot_summary", "recent_replies"):
+            assert key in jobs_a["stats"], f"Missing dashboard stat {key}"
+        assert len(jobs_a["stats"]["daily_trend"]) == 7
+        alice_job_id = jobs_a["jobs"][0]["id"]
+
+        st, detail_a = alice.req("GET", f"/api/jobs/{alice_job_id}")
+        assert st == 200 and "Alice Python" in detail_a["cover_letter"]
+
+        # 5b. ATS resume check (multipart form) for Alice
+        boundary = "----JobPilotBoundary77"
+        ats_body = (
+            f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="job_description"\r\n\r\n'
+            f"Looking for Python, FastAPI, PostgreSQL, Docker, Kubernetes developer.\r\n"
+            f"--{boundary}--\r\n"
+        ).encode("utf-8")
+        ats_req = urllib.request.Request(
+            base + "/api/ats/analyze",
+            data=ats_body,
+            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
+            method="POST",
+        )
+        with alice.opener.open(ats_req, timeout=15) as r:
+            ats_res = json.loads(r.read().decode("utf-8"))
+        assert ats_res["ok"] is True and 0 <= ats_res["report"]["overall_score"] <= 100
+        assert "python" in ats_res["report"]["jd_match"]["matched_keywords"]
+        assert "kubernetes" in ats_res["report"]["jd_match"]["missing_keywords"]
+
+        # 6. Register Bob (isolated second user)
+        bob = Client(base)
+        st, _ = bob.req("POST", "/api/auth/register", {
+            "full_name": "Bob Frontend",
+            "email": "bob@example.com",
+            "password": "password456",
+        })
+        assert st == 200
+
+        # Bob starts isolated: 0 jobs, cannot read Alice's job, secrets false
+        st, jobs_b = bob.req("GET", "/api/jobs")
+        assert st == 200 and len(jobs_b["jobs"]) == 0
+        assert jobs_b["stats"]["smtp_ready"] is False
+        st, forbidden_job = bob.req("GET", f"/api/jobs/{alice_job_id}")
+        assert forbidden_job and st == 404, f"Bob accessed Alice's job: {st}"
+
+        # 7. Bob sets React/JS resume and scores cached catalog dynamically
+        st, _ = bob.req("PUT", "/api/profile", {
+            "headline": "React Frontend Engineer",
+            "resume_text_override": "Frontend developer skilled in React, JavaScript, TypeScript, HTML, CSS, Node.js.",
+            "search": {"titles": ["frontend developer", "react developer", "full stack"], "locations": ["remote", "india", "kochi"], "min_score": 10},
+            "onboarding_completed": True,
+        })
+        st, f_bob = bob.req("POST", "/api/jobs/fetch", {"use_cache_only": True, "demo": True})
+        assert st == 200 and f_bob["added"] > 0
+
+        # 8. Logout Bob -> /api/auth/me returns 401
+        st, _ = bob.req("POST", "/api/auth/logout")
+        assert st == 200
+        st, _ = bob.req("GET", "/api/auth/me")
+        assert st == 401
+
+        print("ALL MULTI-USER VERIFICATION CHECKS PASSED!")
+        print(f"Alice matched {len(jobs_a['jobs'])} job(s); Bob matched {f_bob['added']} job(s) from shared catalog.")
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()
