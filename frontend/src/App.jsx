@@ -76,7 +76,7 @@ export default function App() {
   if (!authChecked) {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', color: 'var(--muted)' }}>
-        Loading JobPilot...
+        Loading PingHR...
       </div>
     )
   }
@@ -131,8 +131,8 @@ export default function App() {
 
       <aside>
         <div className="logo">
-          <h1><Rocket size={20} color="#818cf8" /> JobPilot</h1>
-          <p>Multi-User Career Command</p>
+          <h1><Rocket size={20} color="#818cf8" /> PingHR</h1>
+          <p>Smart HR Outreach &amp; Career Suite</p>
         </div>
 
         <nav>

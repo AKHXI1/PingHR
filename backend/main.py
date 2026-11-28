@@ -19,7 +19,7 @@ async def lifespan(app: FastAPI):
     autopilot_manager.stop_all()
 
 
-app = FastAPI(title="JobPilot Multi-User API", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="PingHR Multi-User API", version="2.0.0", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -38,7 +38,7 @@ app.include_router(ats.router)
 
 @app.get("/api/health")
 def health():
-    return {"ok": True, "service": "jobpilot"}
+    return {"ok": True, "service": "pinghr"}
 
 
 FRONTEND_DIST = ROOT_DIR / "frontend" / "dist"

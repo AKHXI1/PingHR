@@ -30,7 +30,7 @@ export default function AuthPage({ onAuthSuccess }) {
     <div className="auth-wrap">
       <section className="auth-hero">
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--accent-2)', fontWeight: 700 }}>
-          <Rocket size={22} /> JOBPILOT WORKSPACE
+          <Rocket size={22} /> PINGHR WORKSPACE
         </div>
         <h1>Dynamic job discovery & outreach, tailored to every candidate.</h1>
         <p>
@@ -72,7 +72,7 @@ export default function AuthPage({ onAuthSuccess }) {
           <p style={{ margin: '0 0 18px', fontSize: '0.86rem', color: 'var(--muted)' }}>
             {mode === 'login'
               ? 'Sign in to access your job pipeline, drafts, and autopilot.'
-              : 'Set up your personal JobPilot account in seconds.'}
+              : 'Set up your personal PingHR account in seconds.'}
           </p>
 
           {error && <div className="banner err">{error}</div>}

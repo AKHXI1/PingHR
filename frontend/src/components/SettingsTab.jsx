@@ -342,7 +342,7 @@ export default function SettingsTab({ profile, onReloadProfile, onReloadJobs, on
           </div>
           <ol style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: '0.82rem', color: 'var(--muted)', display: 'grid', gap: 4 }}>
             <li>Make sure <strong>2-Step Verification</strong> is turned ON in your Google Account Security settings.</li>
-            <li>Open <strong>App passwords</strong>, enter an app name like <code>JobPilot</code>, and click <strong>Create</strong>.</li>
+            <li>Open <strong>App passwords</strong>, enter an app name like <code>PingHR</code>, and click <strong>Create</strong>.</li>
             <li>Copy the 16-letter password and paste it into <strong>SMTP / Gmail App Password</strong> above.</li>
             <li>Make sure <strong>SMTP / Gmail Sender Address</strong> matches your Gmail address (Host: <code>smtp.gmail.com</code>, Port: <code>465</code>).</li>
             <li>Click <strong>Save Encrypted Keys</strong>, then <strong>Test SMTP Connection</strong>.</li>
@@ -360,7 +360,7 @@ export default function SettingsTab({ profile, onReloadProfile, onReloadJobs, on
             <li>Sign in to <strong>Google AI Studio</strong> and click <strong>Create API key</strong>.</li>
             <li>Copy the generated key (starts with <code>AIza...</code>) and paste it into <strong>Gemini API Key</strong>.</li>
             <li>Click <strong>Save Encrypted Keys</strong>. The sidebar will switch to <strong>Gemini API</strong>.</li>
-            <li>Without an AI key, JobPilot automatically uses the built-in <strong>Smart Resume+JD</strong> matcher at zero cost.</li>
+            <li>Without an AI key, PingHR automatically uses the built-in <strong>Smart Resume+JD</strong> matcher at zero cost.</li>
           </ol>
         </div>
 

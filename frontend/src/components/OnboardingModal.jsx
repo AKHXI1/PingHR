@@ -86,7 +86,7 @@ export default function OnboardingModal({ profile, onComplete, onNotify }) {
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent-2)', fontWeight: 700, marginBottom: 6 }}>
           <Sparkles size={18} /> WELCOME TO YOUR WORKSPACE
         </div>
-        <h2 style={{ margin: '0 0 6px' }}>Personalize JobPilot for your profile</h2>
+        <h2 style={{ margin: '0 0 6px' }}>Personalize PingHR for your profile</h2>
         <p style={{ margin: '0 0 18px', fontSize: '0.88rem', color: 'var(--muted)' }}>
           Upload your resume and target roles so job scoring and cover letters match your exact background.
         </p>

@@ -11,7 +11,7 @@ from pathlib import Path
 
 from backend.models import SentHash, UserProfile
 
-UA = {"User-Agent": "JobPilot/2.0 (multi-user job assistant)"}
+UA = {"User-Agent": "PingHR/2.0 (multi-user job assistant)"}
 
 _RAW_SKILLS = """python java javascript typescript c c++ c# .net golang go rust php ruby kotlin swift scala sql
 nosql postgresql mysql mongodb redis oracle sqlite django flask fastapi spring spring-boot laravel express node.js
