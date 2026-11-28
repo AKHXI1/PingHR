@@ -702,6 +702,9 @@ def apply_user_jobs_batch(
                 continue
             dom = extract_domain(email_addr)
             if dedupe_domain and dom and dom in sent_domains:
+                uj.status = "skip"
+                uj.notes = ((uj.notes or "") + f" [Auto-Skipped: company domain {dom} already contacted]").strip()
+                safe_commit(db)
                 skipped.append({"id": ujid, "reason": f"company domain {dom} already contacted"})
                 continue
             if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:

@@ -4,12 +4,13 @@ import time
 from datetime import datetime, timedelta
 
 from backend.database import SessionLocal, db_write_lock, safe_commit
-from backend.models import JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets
+from backend.models import BouncedEmail, JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, is_user_premium
 from backend.services.outreach import (
     applied_today_count,
     apply_user_jobs_batch,
     check_user_replies,
+    extract_domain,
     get_region_schedule_info,
 )
 from backend.services.scraper import REGION_DEFS, ROLE_PRESETS, fetch_and_score_for_user
@@ -127,6 +128,7 @@ class UserAutopilotWorker:
 
     def stop(self) -> dict:
         with self._lock:
+            was_running = self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
             self._stop_event.set()
             db = SessionLocal()
             try:
@@ -135,7 +137,8 @@ class UserAutopilotWorker:
                 db.commit()
             finally:
                 db.close()
-            self.log("AUTOPILOT", "Paused by user.")
+            if was_running:
+                self.log("AUTOPILOT", "Paused by user.")
             return self.status()
 
     def run_once_async(self, regions=None, role=None, max_per_cycle=None, weekend_policy=None) -> dict:
@@ -260,10 +263,33 @@ class UserAutopilotWorker:
                 .order_by(UserJob.score.desc())
                 .all()
             )
-            candidates = [
-                (uj, listing) for uj, listing in rows
-                if (uj.email_override or listing.email or "").strip()
-            ]
+            bounced_set = {
+                b[0].strip().lower()
+                for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == self.user_id).all()
+                if b[0]
+            }
+            sent_domains = set()
+            if bool(profile.dedupe_domain):
+                applied_rows = (
+                    db.query(UserJob, JobListing)
+                    .join(JobListing, UserJob.job_id == JobListing.id)
+                    .filter(UserJob.user_id == self.user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
+                    .all()
+                )
+                sent_domains = {
+                    extract_domain(au.email_override or al.email)
+                    for au, al in applied_rows
+                    if (au.email_override or al.email)
+                }
+
+            candidates = []
+            for uj, listing in rows:
+                em = (uj.email_override or listing.email or "").strip().lower()
+                if not em or em in bounced_set:
+                    continue
+                if sent_domains and extract_domain(em) in sent_domains:
+                    continue
+                candidates.append((uj, listing))
             if regions:
                 reg_kws = [kw for reg in regions for kw in REGION_DEFS.get(reg, {}).get("keywords", [])]
                 reg_srcs = [src for reg in regions for src in REGION_DEFS.get(reg, {}).get("sources", [])]
@@ -300,9 +326,15 @@ class UserAutopilotWorker:
                 reverse=True,
             )
             picked_ids = []
-            for uj, listing, tz_info in ordered[: min(max_cycle, rem)]:
-                if self._stop_event.is_set():
+            cycle_domains = set()
+            for uj, listing, tz_info in ordered:
+                if len(picked_ids) >= min(max_cycle, rem) or self._stop_event.is_set():
                     break
+                dom = extract_domain(uj.email_override or listing.email or "")
+                if sent_domains and dom and dom in cycle_domains:
+                    continue
+                if dom:
+                    cycle_domains.add(dom)
                 self.log("TARGET", f"[{uj.id}] {listing.title} @ {listing.company} ({tz_info['label']} · {tz_info['badge']})")
                 picked_ids.append(uj.id)
 
