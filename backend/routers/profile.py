@@ -6,7 +6,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.config import MAX_RESUME_BYTES, UPLOADS_DIR
-from backend.database import get_db
+from backend.database import db_write_lock, get_db, safe_commit
 from backend.models import User, UserProfile, UserSecrets
 from backend.security import decrypt_secret, encrypt_secret, get_current_user
 from backend.services.matcher import (
@@ -229,7 +229,8 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
     if payload.onboarding_completed is not None:
         prof.onboarding_completed = bool(payload.onboarding_completed)
 
-    db.commit()
+    with db_write_lock:
+        safe_commit(db)
     db.refresh(prof)
     rescore_res = rescore_user_jobs(db, current_user.id, prof) if payload.rescore else None
     return {"ok": True, "profile": _serialize_profile(prof, sec), "rescore": rescore_res}
@@ -286,7 +287,7 @@ def github_sync(current_user: User = Depends(get_current_user), db: Session = De
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"GitHub sync failed: {e}")
     prof.github_cache_json = json.dumps(gh)
-    db.commit()
+    safe_commit(db)
     return {"ok": True, "github": gh, "all_skills": get_profile_skills(prof)}
 
 
@@ -330,7 +331,7 @@ def update_secrets(payload: SecretsIn, current_user: User = Depends(get_current_
     if payload.jooble_key is not None:
         sec.jooble_api_key_enc = encrypt_secret(payload.jooble_key)
 
-    db.commit()
+    safe_commit(db)
     return {
         "ok": True,
         "keys": {

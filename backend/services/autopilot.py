@@ -3,7 +3,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 
-from backend.database import SessionLocal
+from backend.database import SessionLocal, db_write_lock, safe_commit
 from backend.models import JobListing, UserAutopilotState, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret
 from backend.services.outreach import (
@@ -50,15 +50,18 @@ class UserAutopilotWorker:
         ts = datetime.now().strftime("%H:%M:%S")
         line = f"[{ts}] [{tag}] {msg}"
         with self._lock:
-            db = SessionLocal()
-            try:
-                st = self._ensure_state(db)
-                logs = json.loads(st.logs_json or "[]")
-                logs.append(line)
-                st.logs_json = json.dumps(logs[-80:])
-                db.commit()
-            finally:
-                db.close()
+            with db_write_lock:
+                db = SessionLocal()
+                try:
+                    st = self._ensure_state(db)
+                    logs = json.loads(st.logs_json or "[]")
+                    logs.append(line)
+                    st.logs_json = json.dumps(logs[-80:])
+                    safe_commit(db)
+                except Exception:
+                    pass
+                finally:
+                    db.close()
 
     def status(self) -> dict:
         with self._lock:
@@ -211,7 +214,7 @@ class UserAutopilotWorker:
 
             if not has_smtp:
                 st.last_stats_json = json.dumps(stats)
-                db.commit()
+                safe_commit(db)
                 return stats
 
             # Step 3: Select candidates prioritized by HR timezone
@@ -220,7 +223,7 @@ class UserAutopilotWorker:
             if rem <= 0:
                 self.log("QUOTA", f"Daily quota reached ({max_day}/{max_day}). Holding sends until tomorrow.")
                 st.last_stats_json = json.dumps(stats)
-                db.commit()
+                safe_commit(db)
                 return stats
 
             rows = (
@@ -280,7 +283,7 @@ class UserAutopilotWorker:
                 self.log("QUEUE", "No eligible uncontacted email jobs matching current filters.")
 
             st.last_stats_json = json.dumps(stats)
-            db.commit()
+            safe_commit(db)
             return stats
         finally:
             db.close()

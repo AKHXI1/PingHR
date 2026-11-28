@@ -142,6 +142,11 @@ def extract_resume_text(path_or_bytes, filename: str = "") -> str:
 
 
 def skill_pattern(skill: str):
+    low = (skill or "").strip().lower()
+    if low == "c":
+        return re.compile(r"(?<![\w+#./])C(?![\w+#.])")
+    if low == "go":
+        return re.compile(r"(?<![\w+#.])Go(?![\w+#])")
     return re.compile(r"(?<![\w+#.])" + re.escape(skill) + r"(?![\w+#])", re.I)
 
 

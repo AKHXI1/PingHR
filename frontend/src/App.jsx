@@ -197,7 +197,7 @@ export default function App() {
             <div className="summary-strip">
               <span>Queue: <strong>{stats.new ?? 0}</strong></span>
               <span>Applied: <strong>{stats.applied_total ?? 0}</strong></span>
-              <span>Today: <strong>{stats.applied_today ?? 0}/{stats.max_per_day ?? 25}</strong></span>
+              <span>Today: <strong>{stats.applied_today ?? 0}/{profile?.apply?.max_per_day ?? stats.max_per_day ?? 25}</strong></span>
               <span>Replies: <strong>{stats.replied ?? 0}</strong></span>
               <span>Interviews: <strong>{stats.interview ?? 0}</strong></span>
             </div>

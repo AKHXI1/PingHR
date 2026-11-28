@@ -20,6 +20,7 @@ from pathlib import Path
 
 from sqlalchemy.orm import Session
 
+from backend.database import safe_commit
 from backend.models import BouncedEmail, JobListing, SentHash, UserJob, UserProfile, utcnow
 from backend.services.matcher import generate_cover_letter, strip_html
 
@@ -73,7 +74,7 @@ def quarantine_email(db: Session, user_id: int, email_addr: str, reason: str = "
     exists = db.query(BouncedEmail).filter(BouncedEmail.user_id == user_id, BouncedEmail.email == clean).first()
     if not exists:
         db.add(BouncedEmail(user_id=user_id, email=clean, reason=reason[:250]))
-        db.commit()
+        safe_commit(db)
 
 
 def get_mx_records(domain: str, timeout: float = 4.0) -> list[str]:
@@ -311,7 +312,7 @@ def _record_sent_hash(db: Session, user_id: int, subject: str, body: str):
     ):
         if not db.query(SentHash).filter(SentHash.user_id == user_id, SentHash.hash_val == hv).first():
             db.add(SentHash(user_id=user_id, hash_val=hv))
-    db.commit()
+    safe_commit(db)
 
 
 def applied_today_count(db: Session, user_id: int) -> int:
@@ -422,7 +423,7 @@ def apply_user_jobs_batch(
         if not ok_mx:
             uj.status = "bounced"
             uj.notes = ((uj.notes or "") + f" [MX-Guard: {mx_reason}]").strip()
-            db.commit()
+            safe_commit(db)
             skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
             continue
         dom = extract_domain(email_addr)
@@ -451,7 +452,7 @@ def apply_user_jobs_batch(
             uj.status = "applied"
             uj.applied_at = utcnow()
             uj.message_id = msg_id
-            db.commit()
+            safe_commit(db)
             if dom:
                 sent_domains.add(dom)
             sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
@@ -464,7 +465,7 @@ def apply_user_jobs_batch(
             quarantine_email(db, user_id, email_addr, reason=str(e))
             uj.status = "bounced"
             uj.notes = f"SMTP rejected: {e}"
-            db.commit()
+            safe_commit(db)
             errors.append({"id": ujid, "error": f"Rejected & quarantined {email_addr}: {e}"})
         except Exception as e:
             errors.append({"id": ujid, "error": str(e)})
@@ -493,7 +494,7 @@ def audit_user_mx_queue(db: Session, user_id: int, profile: UserProfile) -> dict
             uj.status = "bounced"
             uj.notes = f"MX-Guard: {reason}"
             quarantined.append({"id": uj.id, "company": listing.company, "email": email_addr, "reason": reason})
-    db.commit()
+    safe_commit(db)
     return {"checked": checked, "valid": valid, "quarantined": len(quarantined), "items": quarantined}
 
 
@@ -630,5 +631,5 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                 "from": uj.reply_from, "subject": subj_saved, "date": dt_iso,
                 "is_bounce": is_bounce, "snippet": snippet[:180],
             })
-    db.commit()
+    safe_commit(db)
     return {"checked": checked, "matched": len(matches), "new_replies": new_replies, "bounces": bounces, "matches": matches}

@@ -2,7 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import get_db, safe_commit
 from backend.models import BouncedEmail, User, UserProfile, UserSecrets
 from backend.security import decrypt_secret, get_current_user
 from backend.services.autopilot import autopilot_manager
@@ -109,5 +109,5 @@ def unquarantine_email(email_addr: str, current_user: User = Depends(get_current
         BouncedEmail.user_id == current_user.id,
         BouncedEmail.email == email_addr.strip().lower(),
     ).delete()
-    db.commit()
+    safe_commit(db)
     return {"ok": True}

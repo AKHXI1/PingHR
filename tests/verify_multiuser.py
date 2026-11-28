@@ -170,6 +170,16 @@ def main():
         st, f_bob = bob.req("POST", "/api/jobs/fetch", {"use_cache_only": True, "demo": True})
         assert st == 200 and f_bob["added"] > 0
 
+        # 7b. Concurrent PUT /api/profile + POST /api/jobs/fetch must not hit SQLite database locked
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            f1 = pool.submit(alice.req, "PUT", "/api/profile", {"apply": {"max_per_day": 50}, "rescore": True})
+            f2 = pool.submit(alice.req, "POST", "/api/jobs/fetch", {"demo": True})
+            f3 = pool.submit(bob.req, "PUT", "/api/profile", {"apply": {"max_per_day": 40}, "rescore": True})
+            for fut in (f1, f2, f3):
+                c_st, _ = fut.result()
+                assert c_st == 200, f"Concurrent SQLite write failed with status {c_st}"
+
         # 8. Logout Bob -> /api/auth/me returns 401
         st, _ = bob.req("POST", "/api/auth/logout")
         assert st == 200

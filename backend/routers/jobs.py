@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from backend.database import get_db
+from backend.database import get_db, safe_commit
 from backend.models import JobListing, SentHash, User, UserJob, UserProfile, UserSecrets, utcnow
 from backend.security import decrypt_secret, get_current_user
 from backend.services.autopilot import autopilot_manager
@@ -263,7 +263,7 @@ def mark_job(user_job_id: int, payload: MarkIn, current_user: User = Depends(get
     uj.status = payload.status
     if payload.status == "applied" and not uj.applied_at:
         uj.applied_at = utcnow()
-    db.commit()
+    safe_commit(db)
     return {"ok": True}
 
 
@@ -281,7 +281,7 @@ def mark_bulk(payload: MarkBulkIn, current_user: User = Depends(get_current_user
         uj.status = payload.status
         if payload.status == "applied" and not uj.applied_at:
             uj.applied_at = utcnow()
-    db.commit()
+    safe_commit(db)
     return {"ok": True, "count": len(rows)}
 
 
@@ -295,7 +295,7 @@ def save_note(user_job_id: int, payload: NoteIn, current_user: User = Depends(ge
     if not uj:
         raise HTTPException(status_code=404, detail="Job not found")
     uj.notes = payload.notes
-    db.commit()
+    safe_commit(db)
     return {"ok": True}
 
 
@@ -315,7 +315,7 @@ def save_letter(user_job_id: int, payload: LetterIn, current_user: User = Depend
         uj.email_subject = payload.subject.strip()
     if payload.email_override is not None:
         uj.email_override = payload.email_override.strip()
-    db.commit()
+    safe_commit(db)
     return {"ok": True}
 
 
@@ -347,7 +347,7 @@ def redraft_letters(payload: RedraftIn, current_user: User = Depends(get_current
         uj.cover_letter = letter
         uj.email_subject = subject
         uj.fit_reason = fit_reason or uj.fit_reason
-    db.commit()
+    safe_commit(db)
     return {"ok": True, "count": len(rows)}
 
 
@@ -375,7 +375,7 @@ def find_email_for_job(user_job_id: int, current_user: User = Depends(get_curren
         uj.email_override = picked
         if not listing.email:
             listing.email = picked
-        db.commit()
+        safe_commit(db)
         return {"ok": True, "email": picked}
     return {"ok": False, "message": "No deliverable HR email found on company website."}
 

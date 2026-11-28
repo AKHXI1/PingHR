@@ -5,7 +5,7 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from backend.config import MAX_RESUME_BYTES, UPLOADS_DIR
-from backend.database import get_db
+from backend.database import get_db, safe_commit
 from backend.models import JobListing, User, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, get_current_user
 from backend.services.ats_checker import analyze_resume_ats, run_ai_ats_review
@@ -63,7 +63,7 @@ async def analyze_ats(
             prof.resume_path = str(dest)
             prof.resume_text = resume_text
             prof.resume_skills_json = json.dumps(find_skills(resume_text, extra_skills=custom_skills))
-            db.commit()
+            safe_commit(db)
     else:
         if not prof or not (prof.resume_text or "").strip():
             raise HTTPException(status_code=400, detail="No saved resume found. Upload a resume file to run the ATS check.")

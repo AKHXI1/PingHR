@@ -8,6 +8,7 @@ from datetime import date, datetime
 from sqlalchemy.orm import Session
 
 from backend.config import ROOT_DIR
+from backend.database import db_write_lock, safe_commit
 from backend.models import JobListing, SentHash, UserJob, UserProfile, utcnow
 from backend.services.matcher import (
     find_skills,
@@ -938,19 +939,26 @@ def fetch_and_score_for_user(
 
     source_stats = {}
     catalog_listings: list[JobListing] = []
+    gh = _loads_dict(profile.github_cache_json)
+    min_score = profile.min_score or 20
+    max_exp = profile.max_experience_years or 3
+    adzuna_country = profile.adzuna_country or "in"
+    adzuna_where = profile.adzuna_where or ""
+    ats_boards = _loads_dict(getattr(profile, "ats_boards_json", "{}") or "{}")
+    # Close any open read transaction before network scraping so SQLite never holds a shared lock
+    db.commit()
+
     if not use_cache_only:
         adzuna_cfg = {
             "app_id": secrets_dict.get("adzuna_app_id", ""),
             "app_key": secrets_dict.get("adzuna_app_key", ""),
-            "country": profile.adzuna_country or "in",
-            "where": profile.adzuna_where or "",
+            "country": adzuna_country,
+            "where": adzuna_where,
         }
         if sel_regions:
             city = next((REGION_DEFS[r].get("adzuna_where") for r in sel_regions if REGION_DEFS[r].get("adzuna_where")), "")
             if city:
                 adzuna_cfg["where"] = city
-
-        ats_boards = _loads_dict(getattr(profile, "ats_boards_json", "{}") or "{}")
 
         def _fetch_one(name):
             try:
@@ -966,12 +974,17 @@ def fetch_and_score_for_user(
             except Exception as exc:
                 return name, [], str(exc)
 
+        fetched_batches = []
         valid_sources = [n for n in enabled if n in SOURCES]
         with ThreadPoolExecutor(max_workers=6) as pool:
             for name, raw_items, err in pool.map(_fetch_one, valid_sources):
                 if err:
                     source_stats[name] = f"error: {err}"
-                    continue
+                else:
+                    fetched_batches.append((name, raw_items))
+
+        with db_write_lock:
+            for name, raw_items in fetched_batches:
                 cnt = 0
                 for item in raw_items:
                     if not item.get("ext_id"):
@@ -980,7 +993,7 @@ def fetch_and_score_for_user(
                     catalog_listings.append(listing)
                     cnt += 1
                 source_stats[name] = cnt
-        db.commit()
+            safe_commit(db)
 
     # Also include existing shared catalog items matching enabled sources so new users get instant matches
     all_listings = (
@@ -997,61 +1010,59 @@ def fetch_and_score_for_user(
     existing_job_ids = {
         r[0] for r in db.query(UserJob.job_id).filter(UserJob.user_id == user_id).all()
     }
-    gh = _loads_dict(profile.github_cache_json)
     sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
-    min_score = profile.min_score or 20
-    max_exp = profile.max_experience_years or 3
 
     added = 0
     new_user_jobs: list[tuple[UserJob, JobListing, list[str]]] = []
-    for listing in by_id.values():
-        if listing.id in existing_job_ids:
-            continue
-        j_dict = {
-            "source": listing.source,
-            "title": listing.title,
-            "company": listing.company,
-            "location": listing.location,
-            "description": listing.description,
-            "email": listing.email,
-        }
-        if sel_regions and "remote" in sel_regions and listing.source in ("remotive", "remoteok", "arbeitnow"):
-            loc_check = region_locs + ["india"]
-        else:
-            loc_check = region_locs
-        sc, matched, exp_label = score_job(j_dict, skills, score_titles, exclude, loc_check, max_exp=max_exp)
-        if sc is None or sc < min_score:
-            continue
-        uj = UserJob(
-            user_id=user_id,
-            job_id=listing.id,
-            score=sc,
-            matched_skills_json=json.dumps(matched),
-            exp_label=exp_label,
-            status="new",
-        )
-        db.add(uj)
-        new_user_jobs.append((uj, listing, matched))
-        added += 1
-    db.commit()
+    with db_write_lock:
+        for listing in by_id.values():
+            if listing.id in existing_job_ids:
+                continue
+            j_dict = {
+                "source": listing.source,
+                "title": listing.title,
+                "company": listing.company,
+                "location": listing.location,
+                "description": listing.description,
+                "email": listing.email,
+            }
+            if sel_regions and "remote" in sel_regions and listing.source in ("remotive", "remoteok", "arbeitnow"):
+                loc_check = region_locs + ["india"]
+            else:
+                loc_check = region_locs
+            sc, matched, exp_label = score_job(j_dict, skills, score_titles, exclude, loc_check, max_exp=max_exp)
+            if sc is None or sc < min_score:
+                continue
+            uj = UserJob(
+                user_id=user_id,
+                job_id=listing.id,
+                score=sc,
+                matched_skills_json=json.dumps(matched),
+                exp_label=exp_label,
+                status="new",
+            )
+            db.add(uj)
+            new_user_jobs.append((uj, listing, matched))
+            added += 1
+        safe_commit(db)
 
-    # Draft fast initial cover letters (AI runs on Redraft or Send so scanning stays fast)
-    for uj, listing, matched in sorted(new_user_jobs, key=lambda x: x[0].score, reverse=True)[:150]:
-        j_dict = {
-            "id": uj.id,
-            "title": listing.title,
-            "company": listing.company,
-            "location": listing.location,
-            "description": listing.description,
-            "exp_label": uj.exp_label,
-        }
-        letter, subject, fit_reason = generate_cover_letter(
-            profile, secrets_dict, j_dict, matched, gh, sent_hashes=sent_hashes, use_ai=False
-        )
-        uj.cover_letter = letter
-        uj.email_subject = subject
-        uj.fit_reason = fit_reason
-    db.commit()
+        # Draft fast initial cover letters (AI runs on Redraft or Send so scanning stays fast)
+        for uj, listing, matched in sorted(new_user_jobs, key=lambda x: x[0].score, reverse=True)[:150]:
+            j_dict = {
+                "id": uj.id,
+                "title": listing.title,
+                "company": listing.company,
+                "location": listing.location,
+                "description": listing.description,
+                "exp_label": uj.exp_label,
+            }
+            letter, subject, fit_reason = generate_cover_letter(
+                profile, secrets_dict, j_dict, matched, gh, sent_hashes=sent_hashes, use_ai=False
+            )
+            uj.cover_letter = letter
+            uj.email_subject = subject
+            uj.fit_reason = fit_reason
+        safe_commit(db)
 
     return {
         "added": added,
@@ -1077,24 +1088,25 @@ def rescore_user_jobs(db: Session, user_id: int, profile: UserProfile) -> dict:
         .all()
     )
     updated, skipped = 0, 0
-    for uj, listing in rows:
-        j_dict = {
-            "title": listing.title,
-            "description": listing.description,
-            "location": listing.location,
-        }
-        sc, matched, exp_label = score_job(j_dict, skills, titles, exclude, locations, max_exp=max_exp)
-        if sc is None or sc < min_score:
-            uj.status = "skip"
-            uj.exp_label = exp_label or "Filtered"
-            skipped += 1
-        else:
-            uj.status = "new"
-            uj.score = sc
-            uj.matched_skills_json = json.dumps(matched)
-            uj.exp_label = exp_label
-            updated += 1
-    db.commit()
+    with db_write_lock:
+        for uj, listing in rows:
+            j_dict = {
+                "title": listing.title,
+                "description": listing.description,
+                "location": listing.location,
+            }
+            sc, matched, exp_label = score_job(j_dict, skills, titles, exclude, locations, max_exp=max_exp)
+            if sc is None or sc < min_score:
+                uj.status = "skip"
+                uj.exp_label = exp_label or "Filtered"
+                skipped += 1
+            else:
+                uj.status = "new"
+                uj.score = sc
+                uj.matched_skills_json = json.dumps(matched)
+                uj.exp_label = exp_label
+                updated += 1
+        safe_commit(db)
     return {"updated": updated, "skipped": skipped, "skills": skills}
 
 

@@ -174,6 +174,10 @@ export default function JobsTab({
       onNotify(res.errors.length ? `${msg} (${res.errors[0].error})` : msg, res.errors.length ? 'warn' : 'ok')
       setSelectedIds([])
       await onReload()
+      if (detail && ids.includes(detail.id)) {
+        const d = await apiFetch(`/api/jobs/${detail.id}`)
+        setDetail(d)
+      }
     } catch (e) {
       onNotify(e.message, 'err')
     } finally {
@@ -216,6 +220,9 @@ export default function JobsTab({
   async function handleMark(id, status) {
     try {
       await apiFetch(`/api/jobs/${id}/mark`, { method: 'POST', body: { status } })
+      if (detail && detail.id === id) {
+        setDetail((prev) => (prev ? { ...prev, status } : prev))
+      }
       await onReload()
     } catch (e) {
       onNotify(e.message, 'err')

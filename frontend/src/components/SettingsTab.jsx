@@ -89,8 +89,7 @@ export default function SettingsTab({ profile, onReloadProfile, onReloadJobs, on
         },
       })
       onNotify(rescore ? 'Settings saved & queued jobs re-scored.' : 'Settings saved.', 'ok')
-      await onReloadProfile()
-      if (rescore) await onReloadJobs()
+      await Promise.all([onReloadProfile(), onReloadJobs()])
     } catch (e) {
       onNotify(e.message, 'err')
     } finally {
