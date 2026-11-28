@@ -304,8 +304,8 @@ def _src_infopark(queries: list[str], exclude: list[str] | None = None, **_):
             url=row["url"], description=desc, posted=row["posted"],
         )
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        return list(pool.map(_detail, filtered[:45]))
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(_detail, filtered[:35]))
 
 
 def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
@@ -355,8 +355,8 @@ def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
             description=desc, posted=item.get("posted_date", ""), email=email_addr,
         )
 
-    with ThreadPoolExecutor(max_workers=10) as pool:
-        return list(pool.map(_detail, candidates[:45]))
+    with ThreadPoolExecutor(max_workers=5) as pool:
+        return list(pool.map(_detail, candidates[:35]))
 
 
 def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
@@ -400,8 +400,8 @@ def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
             url=item["url"], description=desc, posted="",
         )
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, candidates[:40]))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(_detail, candidates[:30]))
 
 
 def _src_weworkremotely(**_):
@@ -534,8 +534,8 @@ def _src_greenhouse(ats_boards: dict | None = None, **_):
         return items
 
     out = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for batch in pool.map(_board, clean_slugs):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_board, clean_slugs[:8]):
             out.extend(batch)
     return out
 
@@ -567,8 +567,8 @@ def _src_lever(ats_boards: dict | None = None, **_):
         return items_out
 
     out = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for batch in pool.map(_board, clean_slugs):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_board, clean_slugs[:8]):
             out.extend(batch)
     return out
 
@@ -598,8 +598,8 @@ def _src_ashby(ats_boards: dict | None = None, **_):
         return items_out
 
     out = []
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        for batch in pool.map(_board, clean_slugs):
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for batch in pool.map(_board, clean_slugs[:8]):
             out.extend(batch)
     return out
 
@@ -867,7 +867,7 @@ def _upsert_listing(db: Session, item: dict) -> JobListing:
     src = _clean_str(item.get("source") or "unknown", 50)
     ext_id = _clean_str(item.get("ext_id"), 255)
     existing = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id).first()
-    desc_clean = _clean_str(item.get("description"), 12000)
+    desc_clean = _clean_str(item.get("description"), 6000)
     raw_email = _clean_str(item.get("email") or find_email_in_text(desc_clean), 255)
     title_val = _clean_str(item.get("title"), 300)
     company_val = _clean_str(item.get("company"), 200)
@@ -1009,45 +1009,46 @@ def fetch_and_score_for_user(
             except Exception as exc:
                 return name, [], str(exc)
 
-        fetched_batches = []
-        valid_sources = [n for n in enabled if n in SOURCES]
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            fut_map = {pool.submit(_fetch_one, name): name for name in valid_sources}
-            try:
-                for fut in as_completed(fut_map, timeout=35):
-                    name, raw_items, err = fut.result()
-                    if err:
-                        source_stats[name] = f"error: {err}"
-                    else:
-                        fetched_batches.append((name, raw_items))
-            except FuturesTimeoutError:
-                for fut, name in fut_map.items():
-                    if not fut.done():
-                        source_stats[name] = "timed_out"
-
         fetched_seen_keys = set()
-        with db_write_lock:
-            for name, raw_items in fetched_batches:
-                cnt = 0
-                for item in raw_items:
-                    raw_ext = _clean_str(item.get("ext_id"), 255)
-                    raw_src = _clean_str(item.get("source") or name or "unknown", 50)
-                    if not raw_ext or (raw_src, raw_ext) in fetched_seen_keys:
-                        continue
-                    fetched_seen_keys.add((raw_src, raw_ext))
-                    listing = _upsert_listing(db, item)
-                    catalog_listings.append(listing)
-                    cnt += 1
-                source_stats[name] = cnt
-            safe_commit(db)
-        fetched_batches.clear()
+        valid_sources = [n for n in enabled if n in SOURCES]
+        pool = ThreadPoolExecutor(max_workers=5)
+        fut_map = {pool.submit(_fetch_one, name): name for name in valid_sources}
+        try:
+            for fut in as_completed(fut_map, timeout=35):
+                name, raw_items, err = fut.result()
+                if err:
+                    source_stats[name] = f"error: {err}"
+                    continue
+                with db_write_lock:
+                    cnt = 0
+                    try:
+                        for item in raw_items:
+                            raw_ext = _clean_str(item.get("ext_id"), 255)
+                            raw_src = _clean_str(item.get("source") or name or "unknown", 50)
+                            if not raw_ext or (raw_src, raw_ext) in fetched_seen_keys:
+                                continue
+                            fetched_seen_keys.add((raw_src, raw_ext))
+                            listing = _upsert_listing(db, item)
+                            catalog_listings.append(listing)
+                            cnt += 1
+                        safe_commit(db)
+                        source_stats[name] = cnt
+                    except Exception as db_exc:
+                        db.rollback()
+                        source_stats[name] = f"db_error: {db_exc}"
+        except FuturesTimeoutError:
+            for fut, name in fut_map.items():
+                if not fut.done():
+                    source_stats[name] = "timed_out"
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     # Also include existing shared catalog items matching enabled sources so new users get instant matches
     all_listings = (
         db.query(JobListing)
         .filter(JobListing.source.in_(enabled if not demo else ["demo"]))
         .order_by(JobListing.id.desc())
-        .limit(800)
+        .limit(600)
         .all()
     )
     by_id = {l.id: l for l in catalog_listings}

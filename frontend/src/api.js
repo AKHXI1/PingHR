@@ -20,14 +20,12 @@ export async function apiFetch(path, options = {}) {
   }
   if (!res.ok) {
     let msg = data?.detail || data?.error || data?.message || `Request failed (${res.status})`
-    if (typeof msg !== 'string') msg = JSON.stringify(msg)
-    const trimmed = msg.trim().toLowerCase()
-    if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
-      msg = res.status >= 502 && res.status <= 504
-        ? `Server temporarily unavailable or request timed out (HTTP ${res.status}). Wait a moment and retry, or select fewer Regions when fetching live jobs.`
-        : `Server returned an HTML error page (HTTP ${res.status}). Check Render logs if it persists.`
+    if (typeof msg === 'string' && msg.trim().toLowerCase().startsWith('<!doctype')) {
+      msg = res.status === 502 || res.status === 504
+        ? `Server busy or timed out (${res.status}). Wait a moment and retry, or filter by 1–2 Regions in Jobs.`
+        : `Server error (${res.status}). Please retry in a moment.`
     }
-    const err = new Error(msg)
+    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg))
     err.status = res.status
     throw err
   }
