@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity, Briefcase, Crown, FileCheck2, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Settings, Sun, UserCheck,
 } from 'lucide-react'
@@ -59,6 +59,19 @@ export default function App() {
     await Promise.all([loadProfile(), loadJobs()])
   }
 
+  const lastRefreshRef = useRef(0)
+
+  async function refreshJobsQuiet() {
+    const now = Date.now()
+    if (now - lastRefreshRef.current < 1500) return
+    lastRefreshRef.current = now
+    try {
+      await loadJobs()
+    } catch {
+      // ignore transient background poll errors
+    }
+  }
+
   useEffect(() => {
     apiFetch('/api/auth/me')
       .then((res) => {
@@ -68,6 +81,29 @@ export default function App() {
       .catch(() => setUser(null))
       .finally(() => setAuthChecked(true))
   }, [])
+
+  const autopilotRunning = Boolean(jobsData?.stats?.autopilot_running)
+
+  useEffect(() => {
+    if (!user) return
+    const onVisible = () => {
+      if (document.visibilityState === 'visible') refreshJobsQuiet()
+    }
+    window.addEventListener('focus', onVisible)
+    document.addEventListener('visibilitychange', onVisible)
+
+    let timer = null
+    if (autopilotRunning) {
+      timer = setInterval(() => {
+        if (document.visibilityState === 'visible') refreshJobsQuiet()
+      }, 8000)
+    }
+    return () => {
+      window.removeEventListener('focus', onVisible)
+      document.removeEventListener('visibilitychange', onVisible)
+      if (timer) clearInterval(timer)
+    }
+  }, [Boolean(user), autopilotRunning])
 
   async function handleAuthSuccess(authedUser) {
     setUser(authedUser)
@@ -166,7 +202,10 @@ export default function App() {
                 key={item.id}
                 type="button"
                 className={`nav-btn ${tab === item.id ? 'active' : ''}`}
-                onClick={() => setTab(item.id)}
+                onClick={() => {
+                  setTab(item.id)
+                  refreshJobsQuiet()
+                }}
               >
                 <span className="nav-btn-left">
                   <Icon size={16} />

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useEffect, useRef, useState } from 'react'
 import { Activity, Crown, Pause, Play, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
 import { apiFetch } from '../api'
 
@@ -11,6 +11,8 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
   const [weekendPolicy, setWeekendPolicy] = useState('smart')
   const [busy, setBusy] = useState(false)
 
+  const prevSnapRef = useRef(null)
+
   async function loadAutopilot() {
     const res = await apiFetch('/api/outreach/autopilot')
     setData(res)
@@ -20,13 +22,25 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
       setApRole(res.autopilot.role || '')
       setApRegions(res.autopilot.regions || [])
       setWeekendPolicy(res.autopilot.weekend_policy || 'smart')
+      prevSnapRef.current = `${res.autopilot.running}|${res.autopilot.sent_today}|${res.autopilot.last_cycle_at}`
     }
   }
 
   useEffect(() => {
     loadAutopilot().catch((e) => onNotify(e.message, 'err'))
     const timer = setInterval(() => {
-      apiFetch('/api/outreach/autopilot').then(setData).catch(() => {})
+      apiFetch('/api/outreach/autopilot')
+        .then((res) => {
+          setData(res)
+          if (res?.autopilot) {
+            const snap = `${res.autopilot.running}|${res.autopilot.sent_today}|${res.autopilot.last_cycle_at}`
+            if (prevSnapRef.current && prevSnapRef.current !== snap) {
+              onReloadJobs?.()
+            }
+            prevSnapRef.current = snap
+          }
+        })
+        .catch(() => {})
     }, 6000)
     return () => clearInterval(timer)
   }, [])
