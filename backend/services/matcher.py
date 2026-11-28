@@ -1,8 +1,10 @@
 import hashlib
 import json
+import os
 import random
 import re
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -179,11 +181,89 @@ def _loads_dict(raw: str) -> dict:
         return {}
 
 
+def _parse_github_repos_html(gh_user: str, html_text: str) -> dict:
+    import lxml.html as lh
+
+    doc = lh.fromstring(html_text)
+    projects = []
+    skill_set = set()
+    li_nodes = doc.xpath("//div[@id='user-repositories-list']//li") or doc.xpath("//li[.//a[contains(@itemprop,'codeRepository')]]")
+    for li in li_nodes:
+        links = [a for a in li.xpath(".//a") if "codeRepository" in (a.get("itemprop") or "")]
+        if not links:
+            continue
+        name = (links[0].text_content() or "").strip()
+        if not name or name.lower() == gh_user.lower() or name.lower() in _TRIVIAL_REPOS or name.startswith("skills-"):
+            continue
+        href = (links[0].get("href") or f"/{gh_user}/{name}").strip()
+        descs = [p.text_content().strip() for p in li.xpath(".//p") if p.get("itemprop") == "description"]
+        desc = descs[0] if descs else ""
+        langs = [s.text_content().strip() for s in li.xpath(".//span") if s.get("itemprop") == "programmingLanguage"]
+        lang = langs[0] if langs else ""
+        topics = [a.text_content().strip() for a in li.xpath(".//a") if "topic-tag" in (a.get("class") or "")]
+        stars_txt = "".join(a.text_content().strip() for a in li.xpath(".//a[contains(@href,'/stargazers')]"))
+        stars = int(re.sub(r"[^\d]", "", stars_txt) or 0)
+
+        text_blob = f"{name} {desc} {lang} {' '.join(topics)}"
+        repo_skills = set(find_skills(text_blob))
+        if lang:
+            repo_skills.update(_LANG_SKILL_MAP.get(lang, []))
+        if not repo_skills and not desc and not lang:
+            continue
+        projects.append({
+            "name": name,
+            "url": f"https://github.com{href}" if href.startswith("/") else href,
+            "description": desc,
+            "skills": sorted(repo_skills),
+            "languages": [lang] if lang else [],
+            "stars": stars,
+        })
+        skill_set.update(repo_skills)
+        if len(projects) >= 20:
+            break
+
+    return {
+        "username": gh_user,
+        "synced_at": datetime.now().isoformat(timespec="seconds"),
+        "skills": sorted(skill_set),
+        "projects": projects,
+    }
+
+
+def _sync_github_html(gh_user: str) -> dict:
+    url = f"https://github.com/{urllib.parse.quote(gh_user)}?tab=repositories"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; PingHR/2.0)"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as r:
+            raw_html = r.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as he:
+        if he.code == 404:
+            raise ValueError(f"GitHub user '{gh_user}' not found.")
+        raise
+    return _parse_github_repos_html(gh_user, raw_html)
+
+
 def sync_github_profile(github_user: str) -> dict:
     gh_user = (github_user or "").strip().lstrip("@")
     if not gh_user:
         return {"username": "", "synced_at": "", "skills": [], "projects": []}
-    repos = http_json(f"https://api.github.com/users/{urllib.parse.quote(gh_user)}/repos?per_page=100&sort=updated")
+
+    gh_token = os.environ.get("GITHUB_TOKEN", "").strip()
+    api_headers = {"Authorization": f"Bearer {gh_token}"} if gh_token else {}
+    try:
+        repos = http_json(
+            f"https://api.github.com/users/{urllib.parse.quote(gh_user)}/repos?per_page=100&sort=updated",
+            headers=api_headers,
+            timeout=15,
+        )
+    except urllib.error.HTTPError as he:
+        if he.code == 404:
+            raise ValueError(f"GitHub user '{gh_user}' not found.")
+        # Rate-limited on shared cloud IP (e.g. Render 403): fall back to public GitHub HTML
+        return _sync_github_html(gh_user)
+    except Exception:
+        return _sync_github_html(gh_user)
+
     non_forks = [r for r in repos if not r.get("fork")]
     forks = [r for r in repos if r.get("fork") and r.get("stargazers_count", 0) >= 0]
     selected = non_forks if len(non_forks) >= 5 else (non_forks + forks[:5])
@@ -196,19 +276,23 @@ def sync_github_profile(github_user: str) -> dict:
         if name.lower() == gh_user.lower() or name.lower() in _TRIVIAL_REPOS or name.startswith("skills-"):
             return None
         desc = r.get("description") or ""
-        langs = {}
+        primary_lang = r.get("language") or ""
+        langs = {primary_lang: 1} if primary_lang else {}
         files = []
-        try:
-            langs = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/languages", timeout=10)
-        except Exception:
-            pass
-        try:
-            items = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/contents", timeout=10)
-            if isinstance(items, list):
-                files = [c.get("name", "") for c in items]
-        except Exception:
-            pass
-        text_blob = f"{name} {desc} {' '.join(files)} {' '.join(r.get('topics') or [])}"
+        # Only make per-repo API fan-out calls when authenticated with GITHUB_TOKEN
+        # so unauthenticated servers never exhaust GitHub's 60 req/hr IP quota.
+        if gh_token:
+            try:
+                langs = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/languages", headers=api_headers, timeout=10)
+            except Exception:
+                pass
+            try:
+                items = http_json(f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(name)}/contents", headers=api_headers, timeout=10)
+                if isinstance(items, list):
+                    files = [c.get("name", "") for c in items]
+            except Exception:
+                pass
+        text_blob = f"{name} {desc} {primary_lang} {' '.join(files)} {' '.join(r.get('topics') or [])}"
         repo_skills = set(find_skills(text_blob))
         for lang in langs:
             repo_skills.update(_LANG_SKILL_MAP.get(lang, []))
@@ -224,7 +308,7 @@ def sync_github_profile(github_user: str) -> dict:
             repo_skills.add("python")
         if "manifest.json" in files and "content.js" in files:
             repo_skills.update(["chrome extension", "javascript"])
-        if not repo_skills and not desc:
+        if not repo_skills and not desc and not primary_lang:
             return None
         return {
             "name": name,
@@ -235,8 +319,15 @@ def sync_github_profile(github_user: str) -> dict:
             "stars": r.get("stargazers_count", 0),
         }
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
-        for item in pool.map(_inspect_repo, selected[:20]):
+    if gh_token:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for item in pool.map(_inspect_repo, selected[:20]):
+                if item:
+                    projects.append(item)
+                    skill_set.update(item["skills"])
+    else:
+        for r in selected[:20]:
+            item = _inspect_repo(r)
             if item:
                 projects.append(item)
                 skill_set.update(item["skills"])

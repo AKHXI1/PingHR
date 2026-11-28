@@ -274,6 +274,22 @@ def main():
         raw_b, fname, ext = _get_resume_attachment(fake_prof)
         assert raw_b.startswith(b"%PDF-1.4") and fname == "alice_cv.pdf" and ext == "pdf"
 
+        # 7f. GitHub HTML fallback parser (immune to 60/hr unauthenticated API rate limit)
+        from backend.services.matcher import _parse_github_repos_html
+        sample_gh_html = """
+        <div id="user-repositories-list"><ul><li>
+          <a itemprop="name codeRepository" href="/alice/fastapi-odoo-bridge">fastapi-odoo-bridge</a>
+          <p itemprop="description">Python FastAPI and PostgreSQL integration for Odoo ERP</p>
+          <span itemprop="programmingLanguage">Python</span>
+          <a class="topic-tag">docker</a>
+          <a href="/alice/fastapi-odoo-bridge/stargazers">12</a>
+        </li></ul></div>
+        """
+        gh_res = _parse_github_repos_html("alice", sample_gh_html)
+        assert gh_res["username"] == "alice" and len(gh_res["projects"]) == 1
+        assert {"python", "fastapi", "postgresql", "odoo", "docker"}.issubset(set(gh_res["skills"]))
+        assert gh_res["projects"][0]["stars"] == 12
+
         # Admin creates a new Premium member directly and suspends Bob
         st, vip = admin.req("POST", "/api/admin/users", {
             "full_name": "VIP User",
