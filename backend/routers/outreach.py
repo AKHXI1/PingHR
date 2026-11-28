@@ -16,6 +16,8 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
+        "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
         "gemini_api_key": decrypt_secret(sec.gemini_api_key_enc),
         "anthropic_api_key": decrypt_secret(sec.anthropic_api_key_enc),
         "adzuna_app_id": decrypt_secret(sec.adzuna_app_id_enc),

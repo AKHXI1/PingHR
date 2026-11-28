@@ -23,6 +23,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [srBoards, setSrBoards] = useState('')
   const [workdayBoards, setWorkdayBoards] = useState('')
   const [maxPerDay, setMaxPerDay] = useState(25)
+  const [emailProvider, setEmailProvider] = useState('auto')
   const [smtpHost, setSmtpHost] = useState('smtp.gmail.com')
   const [smtpPort, setSmtpPort] = useState(465)
   const [smtpUser, setSmtpUser] = useState('')
@@ -31,6 +32,8 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [dedupeDomain, setDedupeDomain] = useState(true)
 
   const [smtpPassword, setSmtpPassword] = useState('')
+  const [brevoKey, setBrevoKey] = useState('')
+  const [resendKey, setResendKey] = useState('')
   const [geminiKey, setGeminiKey] = useState('')
   const [anthropicKey, setAnthropicKey] = useState('')
   const [adzunaId, setAdzunaId] = useState('')
@@ -53,6 +56,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
     setSrBoards((profile.sources?.ats_boards?.smartrecruiters || []).join(', '))
     setWorkdayBoards((profile.sources?.ats_boards?.workday || []).join('\n'))
     setMaxPerDay(profile.apply?.max_per_day ?? 25)
+    setEmailProvider(profile.apply?.email_provider || 'auto')
     setSmtpHost(profile.apply?.smtp_host || 'smtp.gmail.com')
     setSmtpPort(profile.apply?.smtp_port ?? 465)
     setSmtpUser(profile.apply?.smtp_user || '')
@@ -84,7 +88,13 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
               workday: workdayBoards.split('\n').map((s) => s.trim()).filter(Boolean),
             },
           },
-          apply: { max_per_day: Number(maxPerDay), smtp_host: smtpHost, smtp_port: Number(smtpPort), smtp_user: smtpUser },
+          apply: {
+            max_per_day: Number(maxPerDay),
+            email_provider: emailProvider,
+            smtp_host: smtpHost,
+            smtp_port: Number(smtpPort),
+            smtp_user: smtpUser,
+          },
           ai: { provider: aiProvider },
           safety: { verify_mx: verifyMx, dedupe_domain: dedupeDomain },
           rescore,
@@ -107,6 +117,8 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         method: 'PUT',
         body: {
           smtp_password: smtpPassword || null,
+          brevo_key: brevoKey || null,
+          resend_key: resendKey || null,
           gemini_key: geminiKey || null,
           anthropic_key: anthropicKey || null,
           adzuna_app_id: adzunaId || null,
@@ -116,6 +128,8 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         },
       })
       setSmtpPassword('')
+      setBrevoKey('')
+      setResendKey('')
       setGeminiKey('')
       setAnthropicKey('')
       setAdzunaId('')
@@ -261,9 +275,20 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           </div>
         </div>
 
-        <div className="field">
-          <label className="field-label">SMTP / Gmail Sender Address</label>
-          <input className="input" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} />
+        <div className="grid-2">
+          <div className="field">
+            <label className="field-label">Email Delivery Method</label>
+            <select className="input" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
+              <option value="auto">Auto (Brevo/Resend HTTPS → SMTP)</option>
+              <option value="brevo">Brevo HTTPS API (Free 300/day · Render Free)</option>
+              <option value="resend">Resend HTTPS API (Free 100/day · Render Free)</option>
+              <option value="smtp">Direct SMTP (Local / Paid Host)</option>
+            </select>
+          </div>
+          <div className="field">
+            <label className="field-label">Sender Email Address (Gmail / Verified)</label>
+            <input className="input" placeholder="you@gmail.com" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} />
+          </div>
         </div>
 
         <div style={{ display: 'flex', gap: 16, marginBottom: 14, fontSize: '0.86rem' }}>
@@ -289,13 +314,34 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           Encrypted with Fernet on the server and isolated to your account. Leave any field blank to keep its existing value.
         </p>
 
+        <div className="grid-2">
+          <div className="field">
+            <label className="field-label">
+              Brevo API Key (HTTPS · Render Free) {keys.brevo_key_set && <span className="pill high">Configured</span>}
+            </label>
+            <input className="input" type="password" placeholder="xkeysib-..." value={brevoKey} onChange={(e) => setBrevoKey(e.target.value)} />
+            <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
+              Free 300 emails/day over HTTPS port 443 (works on Render Free with your verified Gmail).
+            </div>
+          </div>
+          <div className="field">
+            <label className="field-label">
+              Resend API Key (HTTPS · Render Free) {keys.resend_key_set && <span className="pill high">Configured</span>}
+            </label>
+            <input className="input" type="password" placeholder="re_..." value={resendKey} onChange={(e) => setResendKey(e.target.value)} />
+            <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
+              Optional alternative HTTPS email API (100/day free).
+            </div>
+          </div>
+        </div>
+
         <div className="field">
           <label className="field-label">
             SMTP / Gmail App Password {keys.smtp_password_set && <span className="pill high">Configured</span>}
           </label>
           <input className="input" type="password" placeholder="16-char Gmail App Password" value={smtpPassword} onChange={(e) => setSmtpPassword(e.target.value)} />
           <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 4 }}>
-            Required only for sending emails &amp; checking replies. Use a 16-char App Password, not your normal Gmail password.
+            Used for IMAP reply tracking &amp; direct SMTP (note: Render Free blocks outbound SMTP ports 465/587 — use Brevo/Resend above on Render Free).
           </div>
         </div>
 
@@ -343,7 +389,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             <Save size={14} /> {busy === 'secrets' ? 'Encrypting...' : 'Save Encrypted Keys'}
           </button>
           <button type="button" className="btn" disabled={!!busy} onClick={testSmtp}>
-            <MailCheck size={14} /> {busy === 'test-smtp' ? 'Testing...' : 'Test SMTP Connection'}
+            <MailCheck size={14} /> {busy === 'test-smtp' ? 'Testing...' : 'Test Email Connection'}
           </button>
         </div>
       </form>
@@ -356,7 +402,22 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
       <div className="grid-2">
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>1. Gmail SMTP / IMAP (Email Outreach &amp; Replies)</strong>
+            <strong>1. Brevo Free HTTPS Email (Works on Render Free · 300/day)</strong>
+            <a className="btn sm" href="https://app.brevo.com/settings/keys/api" target="_blank" rel="noreferrer">
+              Open Brevo <ExternalLink size={12} />
+            </a>
+          </div>
+          <ol style={{ margin: '6px 0 0', paddingLeft: 18, fontSize: '0.82rem', color: 'var(--muted)', display: 'grid', gap: 4 }}>
+            <li>Create a free account on <strong>Brevo.com</strong> (no credit card required).</li>
+            <li>Verify your personal Gmail under <strong>Senders &amp; IP → Senders</strong>.</li>
+            <li>Create an API Key under <strong>SMTP &amp; API → API Keys</strong> (<code>xkeysib-...</code>) and paste it into <strong>Brevo API Key</strong> above.</li>
+            <li>Set <strong>Sender Email Address</strong> to that verified Gmail, click <strong>Save Encrypted Keys</strong>, then <strong>Test Email Connection</strong>.</li>
+          </ol>
+        </div>
+
+        <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
+            <strong>2. Gmail SMTP / IMAP (Local PC / Paid Host &amp; Reply Tracking)</strong>
             <a className="btn sm" href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer">
               Open Google <ExternalLink size={12} />
             </a>

@@ -38,6 +38,8 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
+        "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
         "gemini_api_key": decrypt_secret(sec.gemini_api_key_enc),
         "anthropic_api_key": decrypt_secret(sec.anthropic_api_key_enc),
         "adzuna_app_id": decrypt_secret(sec.adzuna_app_id_enc),
@@ -192,7 +194,13 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         "daily_trend": daily_trend,
         "radar": get_radar_hubs(),
         "ai_mode": ai_mode,
-        "smtp_ready": bool(prof and (prof.smtp_user or prof.contact_email) and sec and sec.smtp_password_enc),
+        "smtp_ready": bool(
+            prof and (prof.smtp_user or prof.contact_email) and sec and (
+                sec.smtp_password_enc
+                or getattr(sec, "brevo_api_key_enc", "")
+                or getattr(sec, "resend_api_key_enc", "")
+            )
+        ),
         "has_resume": bool(prof and (prof.resume_text or "").strip()),
         "skills_count": len(get_profile_skills(prof)) if prof else 0,
     }

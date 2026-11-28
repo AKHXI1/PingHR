@@ -19,7 +19,11 @@ export default function DashboardTab({
   const [busy, setBusy] = useState('')
 
   const smtpReady = Boolean(
-    ((profile?.apply?.smtp_user || profile?.contact_email) && profile?.keys?.smtp_password_set) ||
+    ((profile?.apply?.smtp_user || profile?.contact_email) && (
+      profile?.keys?.smtp_password_set ||
+      profile?.keys?.brevo_key_set ||
+      profile?.keys?.resend_key_set
+    )) ||
     stats?.smtp_ready
   )
   const hasResume = Boolean((profile?.resume_text || '').trim()) || Boolean(stats?.has_resume)

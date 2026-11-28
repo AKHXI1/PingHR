@@ -20,6 +20,8 @@ def _get_secrets_dict(secrets: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(secrets.smtp_password_enc),
+        "brevo_api_key": decrypt_secret(getattr(secrets, "brevo_api_key_enc", "")),
+        "resend_api_key": decrypt_secret(getattr(secrets, "resend_api_key_enc", "")),
         "gemini_api_key": decrypt_secret(secrets.gemini_api_key_enc),
         "anthropic_api_key": decrypt_secret(secrets.anthropic_api_key_enc),
         "adzuna_app_id": decrypt_secret(secrets.adzuna_app_id_enc),
@@ -208,10 +210,14 @@ class UserAutopilotWorker:
                 self.log("ERROR", "User profile missing.")
                 return stats
             secrets_dict = _get_secrets_dict(secrets)
-            has_smtp = bool((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password"))
+            has_imap = bool((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password"))
+            has_send = bool(
+                (profile.smtp_user or profile.contact_email)
+                and (secrets_dict.get("smtp_password") or secrets_dict.get("brevo_api_key") or secrets_dict.get("resend_api_key"))
+            )
 
             # Step 1: Replies & bounces
-            if has_smtp:
+            if has_imap:
                 try:
                     rep = check_user_replies(db, self.user_id, profile, secrets_dict)
                     stats["bounces"] = rep.get("bounces", 0)
@@ -219,7 +225,7 @@ class UserAutopilotWorker:
                 except Exception as e:
                     self.log("BOUNCE-GUARD", f"IMAP check skipped: {e}")
             else:
-                self.log("AUTH", "Email App Password not set — scouting only (add SMTP key in Settings to send).")
+                self.log("AUTH", "IMAP App Password not set — skipping inbox reply check.")
 
             # Step 2: Scout jobs
             try:
@@ -229,7 +235,7 @@ class UserAutopilotWorker:
             except Exception as e:
                 self.log("SCOUT", f"Fetch note: {e}")
 
-            if not has_smtp:
+            if not has_send:
                 st.last_stats_json = json.dumps(stats)
                 safe_commit(db)
                 return stats

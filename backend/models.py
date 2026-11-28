@@ -155,6 +155,7 @@ class UserProfile(Base):
     adzuna_where = Column(String(120), default="", nullable=False)
 
     max_per_day = Column(Integer, default=25, nullable=False)
+    email_provider = Column(String(30), default="auto", nullable=False)
     smtp_host = Column(String(150), default="smtp.gmail.com", nullable=False)
     smtp_port = Column(Integer, default=465, nullable=False)
     smtp_user = Column(String(255), default="", nullable=False)
@@ -182,6 +183,8 @@ class UserSecrets(Base):
 
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     smtp_password_enc = Column(Text, default="", nullable=False)
+    brevo_api_key_enc = Column(Text, default="", nullable=False)
+    resend_api_key_enc = Column(Text, default="", nullable=False)
     gemini_api_key_enc = Column(Text, default="", nullable=False)
     anthropic_api_key_enc = Column(Text, default="", nullable=False)
     adzuna_app_id_enc = Column(Text, default="", nullable=False)

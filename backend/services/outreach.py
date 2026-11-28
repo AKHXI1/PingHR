@@ -1,3 +1,4 @@
+import base64
 import email as email_pkg
 import hashlib
 import imaplib
@@ -10,6 +11,7 @@ import socket
 import ssl
 import subprocess
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import date, datetime, timedelta, timezone
@@ -379,10 +381,80 @@ def _smtp_connect_and_login(profile: UserProfile, secrets_dict: dict):
     except smtplib.SMTPAuthenticationError as e:
         raise RuntimeError("SMTP authentication rejected (535). Use a Gmail App Password or valid SMTP credentials.") from e
     except Exception as e:
-        raise RuntimeError(f"SMTP connection failed ({host}:{port}): {e}") from e
+        raise RuntimeError(
+            f"SMTP connection failed ({host}:{port}): {e}. "
+            "If hosted on Render Free, outbound SMTP ports 465/587 are blocked — add a free Brevo or Resend API key in Settings & Keys to send over HTTPS."
+        ) from e
+
+
+def _resolve_email_transport(profile: UserProfile, secrets_dict: dict) -> str:
+    pref = (getattr(profile, "email_provider", "auto") or "auto").strip().lower()
+    has_brevo = bool((secrets_dict.get("brevo_api_key") or "").strip())
+    has_resend = bool((secrets_dict.get("resend_api_key") or "").strip())
+    has_smtp = bool((profile.smtp_user or profile.contact_email) and (secrets_dict.get("smtp_password") or "").strip())
+    if pref == "brevo":
+        return "brevo"
+    if pref == "resend":
+        return "resend"
+    if pref == "smtp":
+        return "smtp"
+    if has_brevo:
+        return "brevo"
+    if has_resend:
+        return "resend"
+    if has_smtp:
+        return "smtp"
+    return "brevo" if has_brevo else "smtp"
+
+
+def has_email_delivery_configured(profile: UserProfile, secrets_dict: dict) -> bool:
+    sender = (profile.smtp_user or profile.contact_email or "").strip()
+    if not sender:
+        return False
+    return bool(
+        (secrets_dict.get("brevo_api_key") or "").strip()
+        or (secrets_dict.get("resend_api_key") or "").strip()
+        or (secrets_dict.get("smtp_password") or "").strip()
+    )
+
+
+def _https_email_request(url: str, headers: dict, payload: dict | None = None, method: str = "POST") -> dict:
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method=method,
+        headers={
+            "User-Agent": "PingHR/2.0",
+            "Accept": "application/json",
+            **({"Content-Type": "application/json"} if payload is not None else {}),
+            **headers,
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            raw = r.read().decode("utf-8", "replace")
+            return json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as he:
+        err_txt = he.read().decode("utf-8", "replace")
+        raise RuntimeError(f"Email API HTTP {he.code}: {err_txt[:240]}") from he
 
 
 def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
+    transport = _resolve_email_transport(profile, secrets_dict)
+    sender = (profile.smtp_user or profile.contact_email or "").strip()
+    if transport == "brevo":
+        key = (secrets_dict.get("brevo_api_key") or "").strip()
+        if not (sender and key):
+            raise RuntimeError("Enter your Sender Email and Brevo API Key in Settings & Keys first.")
+        acct = _https_email_request("https://api.brevo.com/v3/account", {"api-key": key}, method="GET")
+        return {"user": sender, "host": f"Brevo HTTPS API ({acct.get('email') or 'verified'})"}
+    if transport == "resend":
+        key = (secrets_dict.get("resend_api_key") or "").strip()
+        if not (sender and key):
+            raise RuntimeError("Enter your Sender Email and Resend API Key in Settings & Keys first.")
+        _https_email_request("https://api.resend.com/domains", {"Authorization": f"Bearer {key}"}, method="GET")
+        return {"user": sender, "host": "Resend HTTPS API"}
     s, user = _smtp_connect_and_login(profile, secrets_dict)
     try:
         s.noop()
@@ -440,6 +512,48 @@ def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
 def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, recipient: str, job_title: str, letter: str, subject: str | None = None) -> str:
     resume_bytes, attach_name, ext = _get_resume_attachment(profile)
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
+    sender_email = (profile.smtp_user or profile.contact_email or "").strip()
+    sender_name = (profile.full_name or "Applicant").strip()
+    transport = _resolve_email_transport(profile, secrets_dict)
+
+    if transport == "brevo":
+        key = (secrets_dict.get("brevo_api_key") or "").strip()
+        if not (sender_email and key):
+            raise RuntimeError("Brevo not configured: save your Sender Email & Brevo API Key in Settings & Keys.")
+        res = _https_email_request(
+            "https://api.brevo.com/v3/smtp/email",
+            {"api-key": key},
+            payload={
+                "sender": {"name": sender_name, "email": sender_email},
+                "to": [{"email": recipient.strip()}],
+                "replyTo": {"email": sender_email, "name": sender_name},
+                "subject": final_subj,
+                "textContent": letter,
+                "attachment": [{"name": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}],
+            },
+        )
+        _record_sent_hash(db, user_id, final_subj, letter)
+        return str(res.get("messageId") or make_msgid())
+
+    if transport == "resend":
+        key = (secrets_dict.get("resend_api_key") or "").strip()
+        if not (sender_email and key):
+            raise RuntimeError("Resend not configured: save your Sender Email & Resend API Key in Settings & Keys.")
+        res = _https_email_request(
+            "https://api.resend.com/emails",
+            {"Authorization": f"Bearer {key}"},
+            payload={
+                "from": f"{sender_name} <{sender_email}>",
+                "to": [recipient.strip()],
+                "reply_to": sender_email,
+                "subject": final_subj,
+                "text": letter,
+                "attachments": [{"filename": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}],
+            },
+        )
+        _record_sent_hash(db, user_id, final_subj, letter)
+        return str(res.get("id") or make_msgid())
+
     s, smtp_user = _smtp_connect_and_login(profile, secrets_dict)
     try:
         msg = EmailMessage()
@@ -487,9 +601,9 @@ def apply_user_jobs_batch(
     gh = json.loads(profile.github_cache_json or "{}")
     sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
 
-    # Pre-check SMTP credentials and resume existence before looping
-    if not ((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password")):
-        raise RuntimeError("SMTP not configured: enter your Email & App Password in Settings & Keys.")
+    # Pre-check email credentials (Brevo/Resend HTTPS or SMTP) and resume existence before looping
+    if not has_email_delivery_configured(profile, secrets_dict):
+        raise RuntimeError("Email sending not configured: save a Brevo/Resend API Key (for Render Free) or Gmail App Password in Settings & Keys.")
     _get_resume_attachment(profile)
 
     applied_rows = (
