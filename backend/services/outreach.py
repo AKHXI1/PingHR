@@ -373,6 +373,8 @@ def apply_user_jobs_batch(
     dedupe_domain: bool = True,
     verify_mx: bool = True,
     refresh_content: bool = True,
+    max_per_day_override: int | None = None,
+    allow_ai: bool = True,
 ) -> dict:
     excluded_domains = json.loads(profile.excluded_domains_json or "[]")
     gh = json.loads(profile.github_cache_json or "{}")
@@ -396,7 +398,7 @@ def apply_user_jobs_batch(
         if (uj.email_override or listing.email)
     }
 
-    max_per_day = profile.max_per_day or 25
+    max_per_day = max_per_day_override if max_per_day_override is not None else (profile.max_per_day or 25)
     sent, skipped, errors = [], [], []
     for idx, ujid in enumerate(user_job_ids):
         row = (
@@ -439,7 +441,7 @@ def apply_user_jobs_batch(
             letter, subj, fit_reason = generate_cover_letter(
                 profile, secrets_dict,
                 {"id": uj.id, "title": listing.title, "company": listing.company, "location": listing.location, "description": listing.description, "exp_label": uj.exp_label},
-                matched, gh, sent_hashes=sent_hashes, fresh=True,
+                matched, gh, sent_hashes=sent_hashes, fresh=True, use_ai=allow_ai,
             )
             uj.cover_letter = letter
             uj.email_subject = uj.email_subject or subj

@@ -6,15 +6,17 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.config import FRONTEND_ORIGINS, ROOT_DIR
+from backend.config import ADMIN_PASSWORD_GENERATED, ADMIN_USERNAME, DATA_DIR, FRONTEND_ORIGINS, ROOT_DIR
 from backend.database import init_db
-from backend.routers import ats, auth, jobs, outreach, profile
+from backend.routers import admin, ats, auth, feedback, jobs, outreach, profile
 from backend.services.autopilot import autopilot_manager
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    if ADMIN_PASSWORD_GENERATED:
+        print(f"[PingHR] Separate Admin Panel at /admin (username: {ADMIN_USERNAME}; password written to {DATA_DIR / '.admin_password'})")
     yield
     autopilot_manager.stop_all()
 
@@ -34,6 +36,8 @@ app.include_router(profile.router)
 app.include_router(jobs.router)
 app.include_router(outreach.router)
 app.include_router(ats.router)
+app.include_router(feedback.router)
+app.include_router(admin.router)
 
 
 @app.get("/api/health")

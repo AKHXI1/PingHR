@@ -4,8 +4,8 @@ import time
 from datetime import datetime, timedelta
 
 from backend.database import SessionLocal, db_write_lock, safe_commit
-from backend.models import JobListing, UserAutopilotState, UserJob, UserProfile, UserSecrets
-from backend.security import decrypt_secret
+from backend.models import JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets
+from backend.security import decrypt_secret, is_user_premium
 from backend.services.outreach import (
     applied_today_count,
     apply_user_jobs_batch,
@@ -185,6 +185,11 @@ class UserAutopilotWorker:
             max_cycle = int(st.max_per_cycle or 3)
             db.commit()
 
+            user_row = db.query(User).filter(User.id == self.user_id).first()
+            if not user_row or not getattr(user_row, "is_active", True) or not is_user_premium(user_row):
+                self.log("PREMIUM", "Autopilot paused — active Premium membership required.")
+                self._stop_event.set()
+                return stats
             profile = db.query(UserProfile).filter(UserProfile.user_id == self.user_id).first()
             secrets = db.query(UserSecrets).filter(UserSecrets.user_id == self.user_id).first()
             if not profile:

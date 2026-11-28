@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { Activity, Pause, Play, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
+import { Activity, Crown, Pause, Play, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
 import { apiFetch } from '../api'
 
-export default function AutopilotTab({ regions, roles, onNotify, onReloadJobs }) {
+export default function AutopilotTab({ regions, roles, isPremium = false, onRequestPremium, onNotify, onReloadJobs }) {
   const [data, setData] = useState(null)
   const [intervalMin, setIntervalMin] = useState(30)
   const [maxCycle, setMaxCycle] = useState(3)
@@ -125,18 +125,25 @@ export default function AutopilotTab({ regions, roles, onNotify, onReloadJobs })
             </div>
           </div>
 
+          {!isPremium && (
+            <div className="banner warn" style={{ marginBottom: 12 }}>
+              <span><Crown size={14} style={{ verticalAlign: 'text-bottom', marginRight: 6 }} />24/7 Autopilot is a <strong>Premium</strong> feature.</span>
+              <button type="button" className="btn sm amber" onClick={() => onRequestPremium?.()}>Request Premium</button>
+            </div>
+          )}
+
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
             {!ap.running ? (
-              <button type="button" className="btn green" disabled={busy} onClick={() => control('start')}>
-                <Play size={14} /> Start Autopilot
+              <button type="button" className="btn green" disabled={busy || !isPremium} onClick={() => control('start')}>
+                <Play size={14} /> Start Autopilot {!isPremium && '(PRO)'}
               </button>
             ) : (
               <button type="button" className="btn amber" disabled={busy} onClick={() => control('stop')}>
                 <Pause size={14} /> Pause Autopilot
               </button>
             )}
-            <button type="button" className="btn primary" disabled={busy} onClick={() => control('run_once')}>
-              <Zap size={14} /> Run 1 Cycle Now
+            <button type="button" className="btn primary" disabled={busy || !isPremium} onClick={() => control('run_once')}>
+              <Zap size={14} /> Run 1 Cycle Now {!isPremium && '(PRO)'}
             </button>
             <button type="button" className="btn" disabled={busy} onClick={auditMx}>
               <ShieldCheck size={14} /> Audit Queue MX

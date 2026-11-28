@@ -69,3 +69,14 @@ def init_db():
             for col in ("jsearch_api_key_enc", "jooble_api_key_enc"):
                 if col not in scols:
                     conn.execute(text(f"ALTER TABLE user_secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))
+    if "users" in inspector.get_table_names():
+        ucols = {c["name"] for c in inspector.get_columns("users")}
+        with engine.begin() as conn:
+            if "plan" not in ucols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN plan VARCHAR(20) NOT NULL DEFAULT 'free'"))
+            if "premium_expires_at" not in ucols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN premium_expires_at DATETIME NULL"))
+            if "is_active" not in ucols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+            if "admin_note" not in ucols:
+                conn.execute(text("ALTER TABLE users ADD COLUMN admin_note TEXT NOT NULL DEFAULT ''"))

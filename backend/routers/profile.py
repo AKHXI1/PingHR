@@ -5,10 +5,10 @@ from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
-from backend.config import MAX_RESUME_BYTES, UPLOADS_DIR
+from backend.config import MAX_RESUME_BYTES, PREMIUM_SOURCES, UPLOADS_DIR
 from backend.database import db_write_lock, get_db, safe_commit
 from backend.models import User, UserProfile, UserSecrets
-from backend.security import decrypt_secret, encrypt_secret, get_current_user
+from backend.security import decrypt_secret, effective_daily_cap, encrypt_secret, get_current_user, is_user_premium
 from backend.services.matcher import (
     SKILLS,
     extract_resume_text,
@@ -181,7 +181,10 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
     if payload.sources is not None:
         src = payload.sources
         if "enabled" in src:
-            prof.enabled_sources_json = json.dumps([x for x in src["enabled"] if x in ALL_SOURCES])
+            chosen = [x for x in src["enabled"] if x in ALL_SOURCES]
+            if not is_user_premium(current_user):
+                chosen = [x for x in chosen if x not in PREMIUM_SOURCES]
+            prof.enabled_sources_json = json.dumps(chosen)
         if "ats_boards" in src and isinstance(src["ats_boards"], dict):
             boards = {
                 k: [str(x).strip() for x in src["ats_boards"].get(k, []) if str(x).strip()]
@@ -196,7 +199,7 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
     if payload.apply is not None:
         ap = payload.apply
         if "max_per_day" in ap:
-            prof.max_per_day = max(1, min(100, int(ap["max_per_day"])))
+            prof.max_per_day = effective_daily_cap(current_user, ap["max_per_day"])
         if "smtp_host" in ap:
             prof.smtp_host = str(ap["smtp_host"]).strip() or "smtp.gmail.com"
         if "smtp_port" in ap:

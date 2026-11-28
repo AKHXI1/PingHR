@@ -8,7 +8,9 @@ const ALL_SOURCES = [
   'infopark', 'technopark', 'cyberpark', 'adzuna', 'jsearch', 'jooble', 'partners',
 ]
 
-export default function SettingsTab({ profile, onReloadProfile, onReloadJobs, onNotify }) {
+const PREMIUM_SOURCES = new Set(['workday', 'smartrecruiters', 'greenhouse', 'lever', 'ashby'])
+
+export default function SettingsTab({ profile, isPremium = false, onRequestPremium, onReloadProfile, onReloadJobs, onNotify }) {
   const [titles, setTitles] = useState('')
   const [exclude, setExclude] = useState('')
   const [locations, setLocations] = useState('')
@@ -173,24 +175,43 @@ export default function SettingsTab({ profile, onReloadProfile, onReloadJobs, on
             <input className="input" type="number" min={0} max={20} value={maxExp} onChange={(e) => setMaxExp(e.target.value)} />
           </div>
           <div className="field">
-            <label className="field-label">Daily Send Cap</label>
-            <input className="input" type="number" min={1} max={100} value={maxPerDay} onChange={(e) => setMaxPerDay(e.target.value)} />
+            <label className="field-label">Daily Send Cap ({isPremium ? 'max 100' : 'Free max 5'})</label>
+            <input
+              className="input"
+              type="number"
+              min={1}
+              max={isPremium ? 100 : 5}
+              value={isPremium ? maxPerDay : Math.min(5, Number(maxPerDay || 5))}
+              onChange={(e) => setMaxPerDay(e.target.value)}
+            />
           </div>
         </div>
 
         <div className="field">
-          <label className="field-label">Enabled Job Sources</label>
+          <label className="field-label">
+            Enabled Job Sources {!isPremium && <span style={{ color: 'var(--amber)' }}>(MNC Portals require PRO)</span>}
+          </label>
           <div className="chip-grid">
-            {ALL_SOURCES.map((s) => (
-              <button
-                key={s}
-                type="button"
-                className={`chip-btn ${sources.includes(s) ? 'active' : ''}`}
-                onClick={() => setSources((p) => p.includes(s) ? p.filter((x) => x !== s) : [...p, s])}
-              >
-                {s}
-              </button>
-            ))}
+            {ALL_SOURCES.map((s) => {
+              const locked = !isPremium && PREMIUM_SOURCES.has(s)
+              return (
+                <button
+                  key={s}
+                  type="button"
+                  className={`chip-btn ${sources.includes(s) && !locked ? 'active' : ''}`}
+                  onClick={() => {
+                    if (locked) {
+                      onNotify(`Direct MNC portal '${s}' is a Premium feature.`, 'warn')
+                      onRequestPremium?.()
+                      return
+                    }
+                    setSources((p) => p.includes(s) ? p.filter((x) => x !== s) : [...p, s])
+                  }}
+                >
+                  {s}{locked ? ' 🔒' : ''}
+                </button>
+              )
+            })}
           </div>
         </div>
 

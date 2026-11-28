@@ -530,3 +530,10 @@ body.light .banner.warn { color: #92400e; }
   border-radius: 9px;
   padding: 10px 12px;
 }
+
+.pill.pro {
+  background: linear-gradient(135deg, rgba(245,158,11,0.22), rgba(99,102,241,0.22));
+  color: #fcd34d;
+  border-color: rgba(245,158,11,0.5);
+}
+body.light .pill.pro { color: #92400e; }

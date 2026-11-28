@@ -4,7 +4,7 @@ import {
 } from 'lucide-react'
 import { apiFetch } from '../api'
 
-export default function AtsTab({ profile, jobs, onReloadAll, onNotify, onScoreChange }) {
+export default function AtsTab({ profile, jobs, isPremium = false, onRequestPremium, onReloadAll, onNotify, onScoreChange }) {
   const [draftFile, setDraftFile] = useState(null)
   const [setAsActive, setSetAsActive] = useState(false)
   const [selectedJobId, setSelectedJobId] = useState('')
@@ -84,11 +84,11 @@ export default function AtsTab({ profile, jobs, onReloadAll, onNotify, onScoreCh
             <button
               type="button"
               className="btn"
-              disabled={!!busy || !hasAiKey}
-              onClick={() => runAnalyze(true)}
-              title={hasAiKey ? 'Run ATS audit + AI bullet rewrites' : 'Add Gemini or Claude key in Settings & Keys first'}
+              disabled={!!busy || (isPremium && !hasAiKey)}
+              onClick={() => (isPremium ? runAnalyze(true) : onRequestPremium?.())}
+              title={!isPremium ? 'Premium feature — Request Premium access' : (hasAiKey ? 'Run ATS audit + AI bullet rewrites' : 'Add Gemini or Claude key in Settings & Keys first')}
             >
-              <Sparkles size={14} /> {busy === 'ai' ? 'Analyzing...' : 'AI Deep Review & Rewrites'}
+              <Sparkles size={14} /> {busy === 'ai' ? 'Analyzing...' : `AI Deep Review & Rewrites${!isPremium ? ' (PRO)' : ''}`}
             </button>
           </div>
         </div>

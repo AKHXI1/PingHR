@@ -9,6 +9,8 @@ export default function JobsTab({
   jobs,
   regions,
   roles,
+  isPremium = false,
+  onRequestPremium,
   onReload,
   onNotify,
   initialJobId = null,
@@ -328,8 +330,20 @@ export default function JobsTab({
         <div className="banner warn">
           <span><strong>{selectedIds.length}</strong> job(s) selected</span>
           <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="btn sm green" disabled={!!busy} onClick={() => handleSend(selectedIds, true)}>
-              <Send size={13} /> Send Selected
+            <button
+              type="button"
+              className="btn sm green"
+              disabled={!!busy}
+              onClick={() => {
+                if (!isPremium && selectedIds.length > 1) {
+                  onNotify('Bulk send is a Premium feature (Free allows 1 email at a time).', 'warn')
+                  onRequestPremium?.()
+                  return
+                }
+                handleSend(selectedIds, true)
+              }}
+            >
+              <Send size={13} /> Send Selected {(!isPremium && selectedIds.length > 1) ? '(PRO)' : ''}
             </button>
             <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleRedraft(selectedIds)}>
               <Wand2 size={13} /> Redraft

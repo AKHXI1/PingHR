@@ -1,23 +1,30 @@
 import React, { useEffect, useState } from 'react'
 import {
-  Activity, Briefcase, FileCheck2, Kanban, LayoutDashboard, LogOut, Moon, Rocket, Settings, Sun, UserCheck,
+  Activity, Briefcase, Crown, FileCheck2, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Rocket, Settings, Sun, UserCheck,
 } from 'lucide-react'
 import { apiFetch } from './api'
 import AuthPage from './components/AuthPage'
+import AdminPage from './components/AdminPage'
 import OnboardingModal from './components/OnboardingModal'
 import DashboardTab from './components/DashboardTab'
 import JobsTab from './components/JobsTab'
 import PipelineTab from './components/PipelineTab'
 import AutopilotTab from './components/AutopilotTab'
 import AtsTab from './components/AtsTab'
+import FeedbackTab from './components/FeedbackTab'
 import ProfileTab from './components/ProfileTab'
 import SettingsTab from './components/SettingsTab'
 
 export default function App() {
+  if (typeof window !== 'undefined' && window.location.pathname.startsWith('/admin')) {
+    return <AdminPage />
+  }
+
   const [user, setUser] = useState(null)
   const [authChecked, setAuthChecked] = useState(false)
   const [tab, setTab] = useState('dashboard')
   const [jobIntent, setJobIntent] = useState({ jobId: null, statusFilter: null })
+  const [feedbackCatIntent, setFeedbackCatIntent] = useState(null)
   const [atsScore, setAtsScore] = useState(null)
   const [light, setLight] = useState(() => localStorage.getItem('jobpilot_theme') === 'light')
   const [banner, setBanner] = useState(null)
@@ -92,19 +99,30 @@ export default function App() {
   ) || Boolean(stats.smtp_ready)
   const hasResume = Boolean((profile?.resume_text || '').trim()) || Boolean(stats.has_resume)
   const skillsCount = profile?.all_skills?.length ?? stats.skills_count ?? 0
-  const aiMode = profile?.keys?.gemini_key_set
-    ? 'Gemini API'
-    : (profile?.keys?.anthropic_key_set ? 'Claude API' : (stats.ai_mode || 'Smart Resume+JD'))
+  const isPremium = Boolean(user?.is_premium || stats.is_premium)
+  const effectiveMaxPerDay = isPremium
+    ? (profile?.apply?.max_per_day ?? stats.max_per_day ?? 25)
+    : Math.min(5, profile?.apply?.max_per_day ?? stats.max_per_day ?? 5)
+
+  const aiMode = isPremium
+    ? (profile?.keys?.gemini_key_set ? 'Gemini API' : (profile?.keys?.anthropic_key_set ? 'Claude API' : (stats.ai_mode || 'Smart Resume+JD')))
+    : 'Smart Resume+JD'
 
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
     { id: 'jobs', label: 'Jobs & Outreach', icon: Briefcase, badge: stats.new ?? 0 },
     { id: 'pipeline', label: 'Pipeline', icon: Kanban, badge: stats.applied_total ?? 0 },
-    { id: 'autopilot', label: 'Autopilot & Radar', icon: Activity, badge: stats.autopilot_running ? 'ON' : 'OFF' },
+    { id: 'autopilot', label: 'Autopilot & Radar', icon: Activity, badge: isPremium ? (stats.autopilot_running ? 'ON' : 'OFF') : 'PRO' },
     { id: 'ats', label: 'Resume ATS Check', icon: FileCheck2, badge: atsScore !== null ? `${atsScore}%` : 'Check' },
+    { id: 'feedback', label: 'Feedback', icon: MessageSquareHeart },
     { id: 'profile', label: 'Profile & Resume', icon: UserCheck, badge: skillsCount },
     { id: 'settings', label: 'Settings & Keys', icon: Settings },
   ]
+
+  function requestPremium() {
+    setFeedbackCatIntent('premium_request')
+    setTab('feedback')
+  }
 
   function openJobFromDashboard(jobId) {
     setJobIntent({ jobId, statusFilter: null })
@@ -176,8 +194,18 @@ export default function App() {
 
           <div className="user-chip">
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontWeight: 700, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {user.full_name}
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                <span style={{ fontWeight: 700, color: 'var(--text)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                  {user.full_name}
+                </span>
+                <span
+                  className={`pill ${isPremium ? 'pro' : ''}`}
+                  style={{ cursor: isPremium ? 'default' : 'pointer', padding: '1px 6px', fontSize: '0.68rem' }}
+                  onClick={() => { if (!isPremium) requestPremium() }}
+                  title={isPremium ? 'Premium Member' : 'Free Plan — Click to request Premium'}
+                >
+                  {isPremium ? <><Crown size={10} /> PRO</> : 'FREE'}
+                </span>
               </div>
               <div style={{ fontSize: '0.72rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
                 {user.email}
@@ -197,7 +225,7 @@ export default function App() {
             <div className="summary-strip">
               <span>Queue: <strong>{stats.new ?? 0}</strong></span>
               <span>Applied: <strong>{stats.applied_total ?? 0}</strong></span>
-              <span>Today: <strong>{stats.applied_today ?? 0}/{profile?.apply?.max_per_day ?? stats.max_per_day ?? 25}</strong></span>
+              <span>Today: <strong>{stats.applied_today ?? 0}/{effectiveMaxPerDay}</strong></span>
               <span>Replies: <strong>{stats.replied ?? 0}</strong></span>
               <span>Interviews: <strong>{stats.interview ?? 0}</strong></span>
             </div>
@@ -235,6 +263,8 @@ export default function App() {
             jobs={jobsData.jobs}
             regions={jobsData.regions}
             roles={jobsData.roles}
+            isPremium={isPremium}
+            onRequestPremium={requestPremium}
             onReload={loadJobs}
             onNotify={notify}
             initialJobId={jobIntent.jobId}
@@ -249,6 +279,8 @@ export default function App() {
           <AutopilotTab
             regions={jobsData.regions}
             roles={jobsData.roles}
+            isPremium={isPremium}
+            onRequestPremium={requestPremium}
             onReloadJobs={loadJobs}
             onNotify={notify}
           />
@@ -257,9 +289,19 @@ export default function App() {
           <AtsTab
             profile={profile}
             jobs={jobsData.jobs}
+            isPremium={isPremium}
+            onRequestPremium={requestPremium}
             onReloadAll={loadAll}
             onNotify={notify}
             onScoreChange={setAtsScore}
+          />
+        )}
+        {tab === 'feedback' && (
+          <FeedbackTab
+            user={user}
+            initialCategory={feedbackCatIntent}
+            onConsumeCategory={() => setFeedbackCatIntent(null)}
+            onNotify={notify}
           />
         )}
         {tab === 'profile' && (
@@ -273,6 +315,8 @@ export default function App() {
         {tab === 'settings' && (
           <SettingsTab
             profile={profile}
+            isPremium={isPremium}
+            onRequestPremium={requestPremium}
             onReloadProfile={loadProfile}
             onReloadJobs={loadJobs}
             onNotify={notify}

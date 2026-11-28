@@ -48,7 +48,13 @@ class Client:
 def main():
     tmp_dir = Path(tempfile.mkdtemp(prefix="jobpilot_test_"))
     port = _free_port()
-    env = {**os.environ, "JOBPILOT_DATA_DIR": str(tmp_dir), "PYTHONUNBUFFERED": "1"}
+    env = {
+        **os.environ,
+        "JOBPILOT_DATA_DIR": str(tmp_dir),
+        "ADMIN_USERNAME": "superadmin",
+        "ADMIN_PASSWORD": "TestAdminPassword123!",
+        "PYTHONUNBUFFERED": "1",
+    }
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(ROOT),
@@ -180,10 +186,77 @@ def main():
                 c_st, _ = fut.result()
                 assert c_st == 200, f"Concurrent SQLite write failed with status {c_st}"
 
-        # 8. Logout Bob -> /api/auth/me returns 401
-        st, _ = bob.req("POST", "/api/auth/logout")
+        # 7c. Free plan feature gating + Feedback + Separate Admin Panel
+        st, _ = alice.req("POST", "/api/outreach/autopilot", {"action": "start"})
+        assert st == 403, f"Expected 403 for free autopilot, got {st}"
+        st, _ = alice.req("POST", "/api/outreach/apply-batch", {"ids": [1, 2]})
+        assert st == 403, f"Expected 403 for free bulk send, got {st}"
+        st, alice_jobs_free = alice.req("GET", "/api/jobs")
+        assert alice_jobs_free["stats"]["max_per_day"] <= 5
+        assert alice_jobs_free["stats"]["is_premium"] is False
+
+        # Alice submits customer feedback requesting Premium
+        st, fb_res = alice.req("POST", "/api/feedback", {
+            "category": "premium_request",
+            "rating": 5,
+            "subject": "Please upgrade me",
+            "message": "Love PingHR, would like Premium autopilot!",
+        })
+        assert st == 200 and fb_res["item"]["status"] == "new"
+        fb_id = fb_res["item"]["id"]
+
+        # Separate Admin Panel checks
+        admin = Client(base)
+        st, _ = admin.req("GET", "/api/admin/overview")
+        assert st == 401
+        st, _ = admin.req("POST", "/api/admin/login", {"username": "superadmin", "password": "wrong"})
+        assert st == 401
+        st, adm_login = admin.req("POST", "/api/admin/login", {"username": "superadmin", "password": "TestAdminPassword123!"})
+        assert st == 200 and adm_login["ok"] is True
+
+        st, ov = admin.req("GET", "/api/admin/overview")
+        assert st == 200 and ov["total_users"] == 2 and ov["open_feedback"] == 1
+
+        st, users_res = admin.req("GET", "/api/admin/users")
+        alice_u = next(u for u in users_res["users"] if u["email"] == "alice@example.com")
+        bob_u = next(u for u in users_res["users"] if u["email"] == "bob@example.com")
+
+        # Admin upgrades Alice to Premium and replies to feedback
+        st, upd = admin.req("PUT", f"/api/admin/users/{alice_u['id']}", {"plan": "premium", "admin_note": "VIP"})
+        assert st == 200 and upd["user"]["is_premium"] is True
+        st, _ = admin.req("PUT", f"/api/admin/feedback/{fb_id}", {"status": "resolved", "admin_reply": "Upgraded!"})
+        assert st == 200
+
+        # Alice now has Premium & sees admin reply
+        st, me_a = alice.req("GET", "/api/auth/me")
+        assert st == 200 and me_a["user"]["is_premium"] is True
+        st, my_fb = alice.req("GET", "/api/feedback")
+        assert my_fb["items"][0]["admin_reply"] == "Upgraded!"
+        st, prof_prem = alice.req("PUT", "/api/profile", {"apply": {"max_per_day": 50}, "sources": {"enabled": ["remotive", "workday", "greenhouse"]}})
+        assert st == 200 and prof_prem["profile"]["apply"]["max_per_day"] == 50
+        assert "workday" in prof_prem["profile"]["sources"]["enabled"]
+
+        # Admin creates a new Premium member directly and suspends Bob
+        st, vip = admin.req("POST", "/api/admin/users", {
+            "full_name": "VIP User",
+            "email": "vip@example.com",
+            "password": "vippassword123",
+            "plan": "premium",
+        })
+        assert st == 200 and vip["user"]["is_premium"] is True
+        st, _ = admin.req("PUT", f"/api/admin/users/{bob_u['id']}", {"is_active": False})
         assert st == 200
         st, _ = bob.req("GET", "/api/auth/me")
+        assert st == 403
+
+        # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
+        st, _ = alice.req("POST", "/api/auth/logout")
+        assert st == 200
+        st, _ = alice.req("GET", "/api/auth/me")
+        assert st == 401
+        st, _ = admin.req("POST", "/api/admin/logout")
+        assert st == 200
+        st, _ = admin.req("GET", "/api/admin/me")
         assert st == 401
 
         print("ALL MULTI-USER VERIFICATION CHECKS PASSED!")

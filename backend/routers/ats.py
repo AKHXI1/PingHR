@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from backend.config import MAX_RESUME_BYTES, UPLOADS_DIR
 from backend.database import get_db, safe_commit
 from backend.models import JobListing, User, UserJob, UserProfile, UserSecrets
-from backend.security import decrypt_secret, get_current_user
+from backend.security import decrypt_secret, get_current_user, is_user_premium
 from backend.services.ats_checker import analyze_resume_ats, run_ai_ats_review
 from backend.services.matcher import extract_resume_text, find_skills
 
@@ -33,6 +33,12 @@ async def analyze_ats(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
+    if include_ai and not is_user_premium(current_user):
+        raise HTTPException(
+            status_code=403,
+            detail="AI Deep Review & Bullet Rewrites are Premium features. Request Premium access in the Feedback tab!",
+        )
+
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
     custom_skills = json.loads(prof.custom_skills_json or "[]") if prof else []

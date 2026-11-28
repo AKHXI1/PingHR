@@ -7,7 +7,7 @@ from datetime import date, datetime
 
 from sqlalchemy.orm import Session
 
-from backend.config import ROOT_DIR
+from backend.config import PREMIUM_SOURCES, ROOT_DIR
 from backend.database import db_write_lock, safe_commit
 from backend.models import JobListing, SentHash, UserJob, UserProfile, utcnow
 from backend.services.matcher import (
@@ -901,6 +901,7 @@ def fetch_and_score_for_user(
     role: str = "",
     use_cache_only: bool = False,
     demo: bool = False,
+    allow_premium_sources: bool = True,
 ) -> dict:
     skills = get_profile_skills(profile)
     if not skills:
@@ -936,6 +937,9 @@ def fetch_and_score_for_user(
     else:
         enabled = configured_enabled
         region_locs = locations
+
+    if not demo and not allow_premium_sources:
+        enabled = [s for s in enabled if s not in PREMIUM_SOURCES]
 
     source_stats = {}
     catalog_listings: list[JobListing] = []

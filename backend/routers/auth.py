@@ -2,14 +2,15 @@ from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from backend.config import COOKIE_SECURE, SESSION_COOKIE_NAME, SESSION_TTL_DAYS
-from backend.database import get_db
+from backend.config import COOKIE_SECURE, FREE_DAILY_CAP, PREMIUM_DAILY_CAP, SESSION_COOKIE_NAME, SESSION_TTL_DAYS
+from backend.database import get_db, safe_commit
 from backend.models import User, UserAutopilotState, UserProfile, UserSecrets
 from backend.security import (
     create_session,
     delete_session,
     get_current_user,
     hash_password,
+    is_user_premium,
     verify_password,
 )
 
@@ -41,10 +42,15 @@ def _set_session_cookie(response: Response, raw_token: str) -> None:
 
 def _user_payload(user: User) -> dict:
     prof = user.profile
+    premium = is_user_premium(user)
     return {
         "id": user.id,
         "email": user.email,
         "full_name": user.full_name,
+        "plan": "premium" if premium else "free",
+        "is_premium": premium,
+        "premium_expires_at": user.premium_expires_at.isoformat(timespec="seconds") if user.premium_expires_at else None,
+        "max_daily_cap": PREMIUM_DAILY_CAP if premium else FREE_DAILY_CAP,
         "onboarding_completed": bool(prof.onboarding_completed) if prof else False,
         "has_resume": bool(prof and (prof.resume_text or "").strip()),
         "resume_filename": prof.resume_filename if prof else "",
@@ -89,6 +95,8 @@ def login(payload: LoginIn, response: Response, db: Session = Depends(get_db)):
     user = db.query(User).filter(User.email == clean_email).first()
     if not user or not verify_password(payload.password, user.password_hash):
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+    if not getattr(user, "is_active", True):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been suspended. Contact admin.")
 
     token = create_session(db, user.id)
     _set_session_cookie(response, token)

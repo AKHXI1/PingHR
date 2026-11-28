@@ -93,6 +93,10 @@ class User(Base):
     email = Column(String(255), unique=True, nullable=False, index=True)
     password_hash = Column(String(255), nullable=False)
     full_name = Column(String(150), nullable=False)
+    plan = Column(String(20), default="free", nullable=False)
+    premium_expires_at = Column(DateTime, nullable=True)
+    is_active = Column(Boolean, default=True, nullable=False)
+    admin_note = Column(Text, default="", nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
     profile = relationship("UserProfile", back_populates="user", uselist=False, cascade="all, delete-orphan")
@@ -100,6 +104,7 @@ class User(Base):
     autopilot = relationship("UserAutopilotState", back_populates="user", uselist=False, cascade="all, delete-orphan")
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
     user_jobs = relationship("UserJob", back_populates="user", cascade="all, delete-orphan")
+    feedbacks = relationship("Feedback", back_populates="user", cascade="all, delete-orphan")
 
 
 class UserSession(Base):
@@ -270,3 +275,20 @@ class SentHash(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     hash_val = Column(String(64), nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class Feedback(Base):
+    __tablename__ = "feedbacks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    category = Column(String(40), default="general", nullable=False)
+    rating = Column(Integer, default=5, nullable=False)
+    subject = Column(String(200), default="", nullable=False)
+    message = Column(Text, nullable=False)
+    status = Column(String(30), default="new", nullable=False, index=True)
+    admin_reply = Column(Text, default="", nullable=False)
+    replied_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, default=utcnow, nullable=False)
+
+    user = relationship("User", back_populates="feedbacks")

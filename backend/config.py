@@ -1,4 +1,5 @@
 import os
+import secrets
 from pathlib import Path
 from cryptography.fernet import Fernet
 
@@ -14,8 +15,31 @@ DATABASE_URL = os.environ.get(
 )
 
 SESSION_COOKIE_NAME = "jobpilot_session"
+ADMIN_SESSION_COOKIE_NAME = "pinghr_admin_session"
 SESSION_TTL_DAYS = 14
 MAX_RESUME_BYTES = 8 * 1024 * 1024  # 8 MB
+
+FREE_DAILY_CAP = 5
+PREMIUM_DAILY_CAP = 100
+PREMIUM_SOURCES = ("workday", "smartrecruiters", "greenhouse", "lever", "ashby")
+
+
+def _load_or_create_admin_password() -> tuple[str, bool]:
+    env_pwd = os.environ.get("ADMIN_PASSWORD", "").strip()
+    if env_pwd:
+        return env_pwd, False
+    pwd_file = DATA_DIR / ".admin_password"
+    if pwd_file.exists():
+        raw = pwd_file.read_text(encoding="utf-8").strip()
+        if raw:
+            return raw, False
+    generated = secrets.token_urlsafe(12)
+    pwd_file.write_text(generated, encoding="utf-8")
+    return generated, True
+
+
+ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
+ADMIN_PASSWORD, ADMIN_PASSWORD_GENERATED = _load_or_create_admin_password()
 
 
 def _load_or_create_fernet_key() -> bytes:

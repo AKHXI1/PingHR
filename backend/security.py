@@ -7,8 +7,16 @@ from cryptography.fernet import Fernet, InvalidToken
 from fastapi import Cookie, Depends, HTTPException, status
 from sqlalchemy.orm import Session
 
-from backend.config import FERNET_KEY, SESSION_COOKIE_NAME, SESSION_TTL_DAYS
-from backend.database import get_db
+from backend.config import (
+    ADMIN_SESSION_COOKIE_NAME,
+    ADMIN_USERNAME,
+    FERNET_KEY,
+    FREE_DAILY_CAP,
+    PREMIUM_DAILY_CAP,
+    SESSION_COOKIE_NAME,
+    SESSION_TTL_DAYS,
+)
+from backend.database import get_db, safe_commit
 from backend.models import User, UserSession
 
 _FERNET = Fernet(FERNET_KEY)
@@ -96,4 +104,55 @@ def get_current_user(
     user = db.query(User).filter(User.id == sess.user_id).first()
     if not user:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="User not found")
+    if not getattr(user, "is_active", True):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been suspended. Contact support.")
     return user
+
+
+# ----------------------------------------------------------------- plan & admin auth
+def is_user_premium(user: User) -> bool:
+    if not user or getattr(user, "plan", "free") != "premium":
+        return False
+    exp = getattr(user, "premium_expires_at", None)
+    if exp is not None and exp < utcnow():
+        return False
+    return True
+
+
+def effective_daily_cap(user: User, requested_cap: int | None = None) -> int:
+    limit = PREMIUM_DAILY_CAP if is_user_premium(user) else FREE_DAILY_CAP
+    if requested_cap is None:
+        return limit
+    return max(1, min(limit, int(requested_cap)))
+
+
+def create_admin_token(username: str = ADMIN_USERNAME) -> str:
+    exp_ts = int((utcnow() + timedelta(days=7)).timestamp())
+    msg = f"{username}:{exp_ts}".encode("utf-8")
+    sig = hmac.new(FERNET_KEY, msg, hashlib.sha256).hexdigest()
+    return f"{username}:{exp_ts}:{sig}"
+
+
+def verify_admin_token(token: str | None) -> str | None:
+    if not token:
+        return None
+    try:
+        username, exp_s, sig = token.split(":", 2)
+        if int(exp_s) < int(utcnow().timestamp()):
+            return None
+        msg = f"{username}:{exp_s}".encode("utf-8")
+        expected = hmac.new(FERNET_KEY, msg, hashlib.sha256).hexdigest()
+        if hmac.compare_digest(sig, expected):
+            return username
+    except Exception:
+        return None
+    return None
+
+
+def get_current_admin(
+    admin_token: str | None = Cookie(default=None, alias=ADMIN_SESSION_COOKIE_NAME),
+) -> str:
+    username = verify_admin_token(admin_token)
+    if not username:
+        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Admin authentication required")
+    return username

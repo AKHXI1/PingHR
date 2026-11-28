@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from backend.database import get_db, safe_commit
 from backend.models import JobListing, SentHash, User, UserJob, UserProfile, UserSecrets, utcnow
-from backend.security import decrypt_secret, get_current_user
+from backend.security import decrypt_secret, effective_daily_cap, get_current_user, is_user_premium
 from backend.services.autopilot import autopilot_manager
 from backend.services.matcher import generate_cover_letter, get_profile_skills
 from backend.services.outreach import (
@@ -103,7 +103,11 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
 
     gemini_set = bool(sec and sec.gemini_api_key_enc)
     claude_set = bool(sec and sec.anthropic_api_key_enc)
-    ai_mode = "Gemini API" if gemini_set else ("Claude API" if claude_set else "Smart Resume+JD")
+    premium = is_user_premium(current_user)
+    ai_mode = (
+        "Gemini API" if (premium and gemini_set)
+        else ("Claude API" if (premium and claude_set) else "Smart Resume+JD")
+    )
 
     replied_cnt = sum(1 for j in jobs if j["replied_at"])
     reply_rate = round((replied_cnt / len(applied_rows)) * 100, 1) if applied_rows else 0.0
@@ -147,7 +151,8 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         "new": sum(1 for j in jobs if j["status"] == "new"),
         "applied_total": len(applied_rows),
         "applied_today": applied_today_count(db, current_user.id),
-        "max_per_day": prof.max_per_day if prof else 25,
+        "max_per_day": effective_daily_cap(current_user, prof.max_per_day if prof else None),
+        "is_premium": premium,
         "replied": replied_cnt,
         "reply_rate": reply_rate,
         "waiting": sum(1 for j in applied_rows if not j["replied_at"]),
@@ -237,6 +242,7 @@ def fetch_jobs(payload: FetchIn, current_user: User = Depends(get_current_user),
             db, current_user.id, prof, _secrets_dict(sec),
             regions=payload.regions, role=payload.role,
             use_cache_only=payload.use_cache_only, demo=payload.demo,
+            allow_premium_sources=is_user_premium(current_user),
         )
         return {"ok": True, **res}
     except Exception as e:
@@ -342,7 +348,7 @@ def redraft_letters(payload: RedraftIn, current_user: User = Depends(get_current
         letter, subject, fit_reason = generate_cover_letter(
             prof, secrets_dict,
             {"id": uj.id, "title": listing.title, "company": listing.company, "location": listing.location, "description": listing.description, "exp_label": uj.exp_label},
-            matched, gh, sent_hashes=sent_hashes, fresh=True,
+            matched, gh, sent_hashes=sent_hashes, fresh=True, use_ai=is_user_premium(current_user),
         )
         uj.cover_letter = letter
         uj.email_subject = subject
