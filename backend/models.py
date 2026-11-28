@@ -183,6 +183,7 @@ class UserSecrets(Base):
 
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     smtp_password_enc = Column(Text, default="", nullable=False)
+    gmail_bridge_url_enc = Column(Text, default="", nullable=False)
     brevo_api_key_enc = Column(Text, default="", nullable=False)
     resend_api_key_enc = Column(Text, default="", nullable=False)
     gemini_api_key_enc = Column(Text, default="", nullable=False)

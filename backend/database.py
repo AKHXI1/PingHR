@@ -75,7 +75,7 @@ def init_db():
     if "user_secrets" in inspector.get_table_names():
         scols = {c["name"] for c in inspector.get_columns("user_secrets")}
         with engine.begin() as conn:
-            for col in ("jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc", "resend_api_key_enc"):
+            for col in ("jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc", "resend_api_key_enc", "gmail_bridge_url_enc"):
                 if col not in scols:
                     conn.execute(text(f"ALTER TABLE user_secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))
     if "users" in inspector.get_table_names():

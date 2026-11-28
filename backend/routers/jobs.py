@@ -38,6 +38,7 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "gmail_bridge_url": decrypt_secret(getattr(sec, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
         "gemini_api_key": decrypt_secret(sec.gemini_api_key_enc),
@@ -195,10 +196,15 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         "radar": get_radar_hubs(),
         "ai_mode": ai_mode,
         "smtp_ready": bool(
-            prof and (prof.smtp_user or prof.contact_email) and sec and (
-                sec.smtp_password_enc
-                or getattr(sec, "brevo_api_key_enc", "")
-                or getattr(sec, "resend_api_key_enc", "")
+            sec and (
+                getattr(sec, "gmail_bridge_url_enc", "")
+                or (
+                    prof and (prof.smtp_user or prof.contact_email) and (
+                        sec.smtp_password_enc
+                        or getattr(sec, "brevo_api_key_enc", "")
+                        or getattr(sec, "resend_api_key_enc", "")
+                    )
+                )
             )
         ),
         "has_resume": bool(prof and (prof.resume_text or "").strip()),

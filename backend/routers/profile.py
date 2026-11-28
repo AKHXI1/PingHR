@@ -99,6 +99,7 @@ def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
         "onboarding_completed": prof.onboarding_completed,
         "keys": {
             "smtp_password_set": bool(sec.smtp_password_enc),
+            "gmail_bridge_set": bool(getattr(sec, "gmail_bridge_url_enc", "")),
             "brevo_key_set": bool(getattr(sec, "brevo_api_key_enc", "")),
             "resend_key_set": bool(getattr(sec, "resend_api_key_enc", "")),
             "gemini_key_set": bool(sec.gemini_api_key_enc),
@@ -206,7 +207,7 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
             prof.max_per_day = effective_daily_cap(current_user, ap["max_per_day"])
         if "email_provider" in ap:
             ep = str(ap["email_provider"]).strip().lower()
-            if ep in ("auto", "brevo", "resend", "smtp"):
+            if ep in ("auto", "gmail_bridge", "brevo", "resend", "smtp"):
                 prof.email_provider = ep
         if "smtp_host" in ap:
             prof.smtp_host = str(ap["smtp_host"]).strip() or "smtp.gmail.com"
@@ -305,6 +306,7 @@ def github_sync(current_user: User = Depends(get_current_user), db: Session = De
 
 class SecretsIn(BaseModel):
     smtp_password: str | None = None
+    gmail_bridge_url: str | None = None
     brevo_key: str | None = None
     resend_key: str | None = None
     gemini_key: str | None = None
@@ -314,6 +316,7 @@ class SecretsIn(BaseModel):
     jsearch_key: str | None = None
     jooble_key: str | None = None
     clear_smtp_password: bool = False
+    clear_gmail_bridge_url: bool = False
     clear_brevo_key: bool = False
     clear_resend_key: bool = False
     clear_gemini_key: bool = False
@@ -327,6 +330,11 @@ def update_secrets(payload: SecretsIn, current_user: User = Depends(get_current_
         sec.smtp_password_enc = ""
     elif payload.smtp_password:
         sec.smtp_password_enc = encrypt_secret(payload.smtp_password.replace(" ", "").strip())
+
+    if payload.clear_gmail_bridge_url:
+        sec.gmail_bridge_url_enc = ""
+    elif payload.gmail_bridge_url:
+        sec.gmail_bridge_url_enc = encrypt_secret(payload.gmail_bridge_url.strip())
 
     if payload.clear_brevo_key:
         sec.brevo_api_key_enc = ""
@@ -362,6 +370,7 @@ def update_secrets(payload: SecretsIn, current_user: User = Depends(get_current_
         "ok": True,
         "keys": {
             "smtp_password_set": bool(sec.smtp_password_enc),
+            "gmail_bridge_set": bool(getattr(sec, "gmail_bridge_url_enc", "")),
             "brevo_key_set": bool(getattr(sec, "brevo_api_key_enc", "")),
             "resend_key_set": bool(getattr(sec, "resend_api_key_enc", "")),
             "gemini_key_set": bool(sec.gemini_api_key_enc),
@@ -379,6 +388,7 @@ def test_smtp_conn(current_user: User = Depends(get_current_user), db: Session =
     sec = _get_or_init_secrets(db, current_user)
     secrets_dict = {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "gmail_bridge_url": decrypt_secret(getattr(sec, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
     }

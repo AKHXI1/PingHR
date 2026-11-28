@@ -20,6 +20,7 @@ def _get_secrets_dict(secrets: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(secrets.smtp_password_enc),
+        "gmail_bridge_url": decrypt_secret(getattr(secrets, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(secrets, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(secrets, "resend_api_key_enc", "")),
         "gemini_api_key": decrypt_secret(secrets.gemini_api_key_enc),
@@ -212,8 +213,11 @@ class UserAutopilotWorker:
             secrets_dict = _get_secrets_dict(secrets)
             has_imap = bool((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password"))
             has_send = bool(
-                (profile.smtp_user or profile.contact_email)
-                and (secrets_dict.get("smtp_password") or secrets_dict.get("brevo_api_key") or secrets_dict.get("resend_api_key"))
+                secrets_dict.get("gmail_bridge_url")
+                or (
+                    (profile.smtp_user or profile.contact_email)
+                    and (secrets_dict.get("smtp_password") or secrets_dict.get("brevo_api_key") or secrets_dict.get("resend_api_key"))
+                )
             )
 
             # Step 1: Replies & bounces

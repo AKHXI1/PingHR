@@ -389,25 +389,26 @@ def _smtp_connect_and_login(profile: UserProfile, secrets_dict: dict):
 
 def _resolve_email_transport(profile: UserProfile, secrets_dict: dict) -> str:
     pref = (getattr(profile, "email_provider", "auto") or "auto").strip().lower()
+    has_bridge = bool((secrets_dict.get("gmail_bridge_url") or "").strip())
     has_brevo = bool((secrets_dict.get("brevo_api_key") or "").strip())
     has_resend = bool((secrets_dict.get("resend_api_key") or "").strip())
     has_smtp = bool((profile.smtp_user or profile.contact_email) and (secrets_dict.get("smtp_password") or "").strip())
-    if pref == "brevo":
-        return "brevo"
-    if pref == "resend":
-        return "resend"
-    if pref == "smtp":
-        return "smtp"
+    if pref in ("gmail_bridge", "brevo", "resend", "smtp"):
+        return pref
+    if has_bridge:
+        return "gmail_bridge"
     if has_brevo:
         return "brevo"
     if has_resend:
         return "resend"
     if has_smtp:
         return "smtp"
-    return "brevo" if has_brevo else "smtp"
+    return "smtp"
 
 
 def has_email_delivery_configured(profile: UserProfile, secrets_dict: dict) -> bool:
+    if (secrets_dict.get("gmail_bridge_url") or "").strip():
+        return True
     sender = (profile.smtp_user or profile.contact_email or "").strip()
     if not sender:
         return False
@@ -443,6 +444,14 @@ def _https_email_request(url: str, headers: dict, payload: dict | None = None, m
 def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
     transport = _resolve_email_transport(profile, secrets_dict)
     sender = (profile.smtp_user or profile.contact_email or "").strip()
+    if transport == "gmail_bridge":
+        bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
+        if not bridge_url.startswith("https://"):
+            raise RuntimeError("Enter a valid Google Apps Script Web App URL (https://script.google.com/...) in Settings & Keys.")
+        res = _https_email_request(bridge_url, {}, payload={"action": "ping"})
+        if not res.get("ok"):
+            raise RuntimeError(f"Gmail Apps Script returned error: {res}")
+        return {"user": res.get("email") or sender or "Gmail Apps Script", "host": "Google Apps Script HTTPS (Free)"}
     if transport == "brevo":
         key = (secrets_dict.get("brevo_api_key") or "").strip()
         if not (sender and key):
@@ -515,6 +524,34 @@ def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dic
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
     sender_name = (profile.full_name or "Applicant").strip()
     transport = _resolve_email_transport(profile, secrets_dict)
+
+    if transport == "gmail_bridge":
+        bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
+        if not bridge_url.startswith("https://"):
+            raise RuntimeError("Gmail Apps Script URL missing or invalid. Save it in Settings & Keys first.")
+        mime_type = {
+            "pdf": "application/pdf",
+            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "txt": "text/plain",
+        }.get(ext, "application/octet-stream")
+        res = _https_email_request(
+            bridge_url,
+            {},
+            payload={
+                "action": "send",
+                "to": recipient.strip(),
+                "subject": final_subj,
+                "body": letter,
+                "sender_name": sender_name,
+                "attachment_name": attach_name,
+                "attachment_mime": mime_type,
+                "attachment_b64": base64.b64encode(resume_bytes).decode("ascii"),
+            },
+        )
+        if not res.get("ok"):
+            raise RuntimeError(f"Gmail Apps Script error: {res}")
+        _record_sent_hash(db, user_id, final_subj, letter)
+        return make_msgid()
 
     if transport == "brevo":
         key = (secrets_dict.get("brevo_api_key") or "").strip()

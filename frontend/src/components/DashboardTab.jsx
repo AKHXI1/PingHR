@@ -19,6 +19,7 @@ export default function DashboardTab({
   const [busy, setBusy] = useState('')
 
   const smtpReady = Boolean(
+    profile?.keys?.gmail_bridge_set ||
     ((profile?.apply?.smtp_user || profile?.contact_email) && (
       profile?.keys?.smtp_password_set ||
       profile?.keys?.brevo_key_set ||

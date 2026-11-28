@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { ExternalLink, HelpCircle, KeyRound, MailCheck, Save, Sliders } from 'lucide-react'
+import { Copy, ExternalLink, HelpCircle, KeyRound, MailCheck, Save, Sliders } from 'lucide-react'
 import { apiFetch } from '../api'
 
 const ALL_SOURCES = [
@@ -9,6 +9,22 @@ const ALL_SOURCES = [
 ]
 
 const PREMIUM_SOURCES = new Set(['workday', 'smartrecruiters', 'greenhouse', 'lever', 'ashby'])
+
+const APPS_SCRIPT_SNIPPET = `function doPost(e) {
+  var data = JSON.parse(e.postData.contents);
+  if (data.action === 'ping') {
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail() }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
+  var opts = { name: data.sender_name || 'Applicant' };
+  if (data.attachment_b64 && data.attachment_name) {
+    var bytes = Utilities.base64Decode(data.attachment_b64);
+    opts.attachments = [Utilities.newBlob(bytes, data.attachment_mime || 'application/pdf', data.attachment_name)];
+  }
+  GmailApp.sendEmail(data.to, data.subject, data.body, opts);
+  return ContentService.createTextOutput(JSON.stringify({ ok: true }))
+    .setMimeType(ContentService.MimeType.JSON);
+}`
 
 export default function SettingsTab({ profile, isPremium = false, onRequestPremium, onReloadProfile, onReloadJobs, onNotify }) {
   const [titles, setTitles] = useState('')
@@ -32,6 +48,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [dedupeDomain, setDedupeDomain] = useState(true)
 
   const [smtpPassword, setSmtpPassword] = useState('')
+  const [gmailBridgeUrl, setGmailBridgeUrl] = useState('')
   const [brevoKey, setBrevoKey] = useState('')
   const [resendKey, setResendKey] = useState('')
   const [geminiKey, setGeminiKey] = useState('')
@@ -117,6 +134,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         method: 'PUT',
         body: {
           smtp_password: smtpPassword || null,
+          gmail_bridge_url: gmailBridgeUrl || null,
           brevo_key: brevoKey || null,
           resend_key: resendKey || null,
           gemini_key: geminiKey || null,
@@ -128,6 +146,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         },
       })
       setSmtpPassword('')
+      setGmailBridgeUrl('')
       setBrevoKey('')
       setResendKey('')
       setGeminiKey('')
@@ -279,7 +298,8 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           <div className="field">
             <label className="field-label">Email Delivery Method</label>
             <select className="input" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
-              <option value="auto">Auto (Brevo/Resend HTTPS → SMTP)</option>
+              <option value="auto">Auto (Gmail Bridge / Brevo / Resend → SMTP)</option>
+              <option value="gmail_bridge">Gmail Apps Script (₹0 Forever · Render Free)</option>
               <option value="brevo">Brevo HTTPS API (Free 300/day · Render Free)</option>
               <option value="resend">Resend HTTPS API (Free 100/day · Render Free)</option>
               <option value="smtp">Direct SMTP (Local / Paid Host)</option>
@@ -314,10 +334,20 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           Encrypted with Fernet on the server and isolated to your account. Leave any field blank to keep its existing value.
         </p>
 
+        <div className="field">
+          <label className="field-label">
+            Google Apps Script Web App URL (₹0 Free Gmail HTTPS) {keys.gmail_bridge_set && <span className="pill high">Configured</span>}
+          </label>
+          <input className="input" type="password" placeholder="https://script.google.com/macros/s/.../exec" value={gmailBridgeUrl} onChange={(e) => setGmailBridgeUrl(e.target.value)} />
+          <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
+            <strong>100% Free forever (no Brevo/Resend needed):</strong> sends straight from your own Gmail over HTTPS on Render Free. See Guide #1 below.
+          </div>
+        </div>
+
         <div className="grid-2">
           <div className="field">
             <label className="field-label">
-              Brevo API Key (HTTPS · Render Free) {keys.brevo_key_set && <span className="pill high">Configured</span>}
+              Brevo API Key (Optional HTTPS) {keys.brevo_key_set && <span className="pill high">Configured</span>}
             </label>
             <input className="input" type="password" placeholder="xkeysib-..." value={brevoKey} onChange={(e) => setBrevoKey(e.target.value)} />
             <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
@@ -401,8 +431,38 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
       </h3>
       <div className="grid-2">
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 6 }}>
+            <strong>1. Free Gmail Apps Script (₹0 Forever · Sends From Your Gmail)</strong>
+            <div style={{ display: 'flex', gap: 6 }}>
+              <button
+                type="button"
+                className="btn sm"
+                onClick={() => {
+                  navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET)
+                  onNotify('Apps Script code copied!', 'ok')
+                }}
+              >
+                <Copy size={12} /> Copy Script
+              </button>
+              <a className="btn sm" href="https://script.google.com/home/start" target="_blank" rel="noreferrer">
+                Apps Script <ExternalLink size={12} />
+              </a>
+            </div>
+          </div>
+          <ol style={{ margin: '6px 0 8px', paddingLeft: 18, fontSize: '0.82rem', color: 'var(--muted)', display: 'grid', gap: 4 }}>
+            <li>Open <strong>script.google.com</strong> → <strong>New project</strong>, delete existing code, and click <strong>Copy Script</strong> to paste the snippet below.</li>
+            <li>Click <strong>Deploy → New deployment</strong> → gear icon → <strong>Web app</strong>.</li>
+            <li>Set <strong>Execute as: Me</strong> and <strong>Who has access: Anyone</strong> → click <strong>Deploy</strong> and authorize Gmail access.</li>
+            <li>Copy the <strong>Web app URL</strong> (<code>https://script.google.com/macros/s/.../exec</code>), paste it above, click <strong>Save Encrypted Keys</strong>, then <strong>Test Email Connection</strong>.</li>
+          </ol>
+          <pre style={{ margin: 0, padding: 8, borderRadius: 6, background: 'var(--panel)', border: '1px solid var(--border)', fontSize: '0.7rem', overflowX: 'auto' }}>
+            {APPS_SCRIPT_SNIPPET}
+          </pre>
+        </div>
+
+        <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>1. Brevo Free HTTPS Email (Works on Render Free · 300/day)</strong>
+            <strong>2. Brevo Free HTTPS Email (Alternative · 300/day)</strong>
             <a className="btn sm" href="https://app.brevo.com/settings/keys/api" target="_blank" rel="noreferrer">
               Open Brevo <ExternalLink size={12} />
             </a>

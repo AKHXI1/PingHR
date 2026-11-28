@@ -290,16 +290,20 @@ def main():
         assert {"python", "fastapi", "postgresql", "odoo", "docker"}.issubset(set(gh_res["skills"]))
         assert gh_res["projects"][0]["stars"] == 12
 
-        # 7g. Brevo / Resend HTTPS email transport configuration & resolution
-        st, sec_res = alice.req("PUT", "/api/profile/secrets", {"brevo_key": "xkeysib-test-123"})
-        assert st == 200 and sec_res["keys"]["brevo_key_set"] is True
-        st, prof_ep = alice.req("PUT", "/api/profile", {"apply": {"email_provider": "brevo", "smtp_user": "alice@example.com"}})
-        assert st == 200 and prof_ep["profile"]["apply"]["email_provider"] == "brevo"
+        # 7g. Gmail Apps Script / Brevo / Resend HTTPS email transport configuration & resolution
+        st, sec_res = alice.req("PUT", "/api/profile/secrets", {
+            "brevo_key": "xkeysib-test-123",
+            "gmail_bridge_url": "https://script.google.com/macros/s/demo/exec",
+        })
+        assert st == 200 and sec_res["keys"]["brevo_key_set"] is True and sec_res["keys"]["gmail_bridge_set"] is True
+        st, prof_ep = alice.req("PUT", "/api/profile", {"apply": {"email_provider": "gmail_bridge", "smtp_user": "alice@example.com"}})
+        assert st == 200 and prof_ep["profile"]["apply"]["email_provider"] == "gmail_bridge"
         from backend.services.outreach import _resolve_email_transport, has_email_delivery_configured
         fake_p = SimpleNamespace(email_provider="auto", smtp_user="alice@example.com", contact_email="alice@example.com")
+        assert _resolve_email_transport(fake_p, {"gmail_bridge_url": "https://script.google.com/macros/s/x/exec"}) == "gmail_bridge"
         assert _resolve_email_transport(fake_p, {"brevo_api_key": "xkeysib-test"}) == "brevo"
         assert _resolve_email_transport(fake_p, {"resend_api_key": "re_test"}) == "resend"
-        assert has_email_delivery_configured(fake_p, {"brevo_api_key": "xkeysib-test"}) is True
+        assert has_email_delivery_configured(fake_p, {"gmail_bridge_url": "https://script.google.com/macros/s/x/exec"}) is True
 
         # Admin creates a new Premium member directly and suspends Bob
         st, vip = admin.req("POST", "/api/admin/users", {
