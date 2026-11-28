@@ -1,3 +1,5 @@
+import base64
+import hashlib
 import os
 import secrets
 from pathlib import Path
@@ -45,15 +47,25 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip() or "admin"
 ADMIN_PASSWORD, ADMIN_PASSWORD_GENERATED = _load_or_create_admin_password()
 
 
+def _normalize_fernet_key(raw_key: str) -> bytes:
+    """Accept either a valid Fernet key or any arbitrary secret passphrase (e.g. Render generateValue)."""
+    candidate = raw_key.strip().encode("utf-8")
+    try:
+        Fernet(candidate)
+        return candidate
+    except Exception:
+        return base64.urlsafe_b64encode(hashlib.sha256(candidate).digest())
+
+
 def _load_or_create_fernet_key() -> bytes:
     env_key = os.environ.get("APP_SECRET_KEY", "").strip()
     if env_key:
-        return env_key.encode("utf-8")
+        return _normalize_fernet_key(env_key)
     key_file = DATA_DIR / ".app_secret"
     if key_file.exists():
         raw = key_file.read_text(encoding="utf-8").strip()
         if raw:
-            return raw.encode("utf-8")
+            return _normalize_fernet_key(raw)
     generated = Fernet.generate_key()
     key_file.write_text(generated.decode("utf-8"), encoding="utf-8")
     return generated

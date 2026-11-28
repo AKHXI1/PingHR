@@ -51,6 +51,7 @@ def main():
     env = {
         **os.environ,
         "JOBPILOT_DATA_DIR": str(tmp_dir),
+        "APP_SECRET_KEY": "render_generated_non_fernet_secret_example",
         "ADMIN_USERNAME": "superadmin",
         "ADMIN_PASSWORD": "TestAdminPassword123!",
         "PYTHONUNBUFFERED": "1",
