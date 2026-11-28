@@ -19,8 +19,15 @@ export async function apiFetch(path, options = {}) {
     data = { detail: text }
   }
   if (!res.ok) {
-    const msg = data?.detail || data?.error || data?.message || `Request failed (${res.status})`
-    const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg))
+    let msg = data?.detail || data?.error || data?.message || `Request failed (${res.status})`
+    if (typeof msg !== 'string') msg = JSON.stringify(msg)
+    const trimmed = msg.trim().toLowerCase()
+    if (trimmed.startsWith('<!doctype') || trimmed.startsWith('<html')) {
+      msg = res.status >= 502 && res.status <= 504
+        ? `Server temporarily unavailable or request timed out (HTTP ${res.status}). Wait a moment and retry, or select fewer Regions when fetching live jobs.`
+        : `Server returned an HTML error page (HTTP ${res.status}). Check Render logs if it persists.`
+    }
+    const err = new Error(msg)
     err.status = res.status
     throw err
   }

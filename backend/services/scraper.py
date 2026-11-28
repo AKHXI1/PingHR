@@ -867,7 +867,7 @@ def _upsert_listing(db: Session, item: dict) -> JobListing:
     src = _clean_str(item.get("source") or "unknown", 50)
     ext_id = _clean_str(item.get("ext_id"), 255)
     existing = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id).first()
-    desc_clean = _clean_str(item.get("description"))
+    desc_clean = _clean_str(item.get("description"), 12000)
     raw_email = _clean_str(item.get("email") or find_email_in_text(desc_clean), 255)
     title_val = _clean_str(item.get("title"), 300)
     company_val = _clean_str(item.get("company"), 200)
@@ -1011,10 +1011,10 @@ def fetch_and_score_for_user(
 
         fetched_batches = []
         valid_sources = [n for n in enabled if n in SOURCES]
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=8) as pool:
             fut_map = {pool.submit(_fetch_one, name): name for name in valid_sources}
             try:
-                for fut in as_completed(fut_map, timeout=38):
+                for fut in as_completed(fut_map, timeout=35):
                     name, raw_items, err = fut.result()
                     if err:
                         source_stats[name] = f"error: {err}"
@@ -1040,13 +1040,14 @@ def fetch_and_score_for_user(
                     cnt += 1
                 source_stats[name] = cnt
             safe_commit(db)
+        fetched_batches.clear()
 
     # Also include existing shared catalog items matching enabled sources so new users get instant matches
     all_listings = (
         db.query(JobListing)
         .filter(JobListing.source.in_(enabled if not demo else ["demo"]))
         .order_by(JobListing.id.desc())
-        .limit(3000)
+        .limit(800)
         .all()
     )
     by_id = {l.id: l for l in catalog_listings}
