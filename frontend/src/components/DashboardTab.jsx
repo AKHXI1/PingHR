@@ -73,7 +73,7 @@ export default function DashboardTab({
   const completedCount = checklist.filter((c) => c.done).length
 
   const topRecommended = useMemo(() => {
-    const tzBonus = { morning: 25, business: 12, night: 4, weekend: 0 }
+    const tzBonus = { morning: 25, business: 12, saturday_open: 10, night: 4, weekend: 0 }
     return jobs
       .filter((j) => j.status === 'new')
       .map((j) => ({
@@ -444,18 +444,20 @@ export default function DashboardTab({
             <span className="pill">{radar.filter((h) => h.is_morning).length} Morning Prime</span>
           </div>
           <p style={{ margin: '0 0 12px', fontSize: '0.82rem', color: 'var(--muted)' }}>
-            Live HR local times across hiring hubs. Sending during <strong>Morning Prime</strong> maximizes open rates.
+            Live HR hours & regional workweeks (Sun–Thu in Saudi/Qatar/Kuwait/Oman · 6-Day Sat firms tracked separately from 5-day MNCs).
           </p>
           <div className="grid-2">
             {radar.map((hub) => (
               <div key={hub.title} style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 9, padding: 10 }}>
                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <strong style={{ fontSize: '0.84rem' }}>{hub.title}</strong>
-                  <span className={`pill ${hub.window === 'morning' ? 'high' : hub.window === 'business' ? 'mid' : ''}`}>
+                  <span className={`pill ${hub.window === 'morning' ? 'high' : (hub.window === 'business' || hub.window === 'saturday_open') ? 'mid' : ''}`}>
                     {hub.badge}
                   </span>
                 </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 4 }}>{hub.local_time}</div>
+                <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 4 }}>
+                  {hub.local_time} · {hub.workweek_rule || 'Sat–Sun Wknd'}
+                </div>
               </div>
             ))}
           </div>

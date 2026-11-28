@@ -47,8 +47,21 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
     }
 
 
-def _serialize_job(uj: UserJob, listing: JobListing, include_detail: bool = False) -> dict:
-    tz = get_region_schedule_info(listing.location or "")
+def _serialize_job(
+    uj: UserJob,
+    listing: JobListing,
+    include_detail: bool = False,
+    weekend_policy: str = "smart",
+) -> dict:
+    ww_override = getattr(uj, "workweek_override", "auto") or "auto"
+    tz = get_region_schedule_info(
+        listing.location or "",
+        source=listing.source,
+        company=listing.company,
+        description=listing.description,
+        workweek_override=ww_override,
+        weekend_policy=weekend_policy,
+    )
     item = {
         "id": uj.id,
         "job_id": listing.id,
@@ -70,10 +83,14 @@ def _serialize_job(uj: UserJob, listing: JobListing, include_detail: bool = Fals
         "reply_date": uj.reply_date,
         "replied_at": uj.replied_at.isoformat(timespec="seconds") if uj.replied_at else "",
         "notes": uj.notes,
+        "workweek_override": ww_override,
+        "workweek_type": tz["workweek_type"],
         "tz_badge": tz["badge"],
         "tz_label": tz["label"],
         "tz_local_time": tz["local_time"],
         "tz_window": tz["window"],
+        "tz_workweek_rule": tz["workweek_rule"],
+        "tz_autopilot_eligible": tz["autopilot_eligible"],
     }
     if include_detail:
         item.update({
@@ -96,10 +113,11 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         .order_by(UserJob.applied_at.is_(None), UserJob.applied_at.desc(), UserJob.score.desc())
         .all()
     )
-    jobs = [_serialize_job(uj, listing) for uj, listing in rows]
+    ap_status = autopilot_manager.get_worker(current_user.id).status()
+    ap_policy = ap_status.get("weekend_policy", "smart")
+    jobs = [_serialize_job(uj, listing, weekend_policy=ap_policy) for uj, listing in rows]
     applied_statuses = {"applied", "interview", "offer", "rejected"}
     applied_rows = [j for j in jobs if j["status"] in applied_statuses]
-    ap_status = autopilot_manager.get_worker(current_user.id).status()
 
     gemini_set = bool(sec and sec.gemini_api_key_enc)
     claude_set = bool(sec and sec.anthropic_api_key_enc)
@@ -223,7 +241,8 @@ def get_job_detail(user_job_id: int, current_user: User = Depends(get_current_us
     )
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
-    return _serialize_job(row[0], row[1], include_detail=True)
+    ap_policy = autopilot_manager.get_worker(current_user.id).status().get("weekend_policy", "smart")
+    return _serialize_job(row[0], row[1], include_detail=True, weekend_policy=ap_policy)
 
 
 class FetchIn(BaseModel):
@@ -323,6 +342,23 @@ def save_letter(user_job_id: int, payload: LetterIn, current_user: User = Depend
         uj.email_override = payload.email_override.strip()
     safe_commit(db)
     return {"ok": True}
+
+
+class WorkweekIn(BaseModel):
+    workweek_override: str = "auto"
+
+
+@router.post("/{user_job_id}/workweek")
+def set_workweek_override(user_job_id: int, payload: WorkweekIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    val = (payload.workweek_override or "auto").strip().lower()
+    if val not in ("auto", "five_day", "weekend_ok"):
+        raise HTTPException(status_code=400, detail="Invalid workweek_override")
+    uj = db.query(UserJob).filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id).first()
+    if not uj:
+        raise HTTPException(status_code=404, detail="Job not found")
+    uj.workweek_override = val
+    safe_commit(db)
+    return {"ok": True, "workweek_override": val}
 
 
 class RedraftIn(BaseModel):

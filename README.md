@@ -43,3 +43,10 @@ By default, SQLite is stored at `data/jobpilot.db` with WAL mode enabled. To swi
 $env:DATABASE_URL="postgresql://user:pass@localhost:5432/jobpilot"
 $env:APP_SECRET_KEY="<fernet-key>"
 ```
+
+## Deploy Live on Render (GitHub Blueprint)
+PingHR includes a multi-stage `Dockerfile` and `render.yaml` Blueprint wired to managed PostgreSQL (with DB-backed resume storage so uploaded PDFs survive container restarts):
+1. Push your latest code to GitHub (`main`).
+2. Go to [Render Dashboard](https://dashboard.render.com/) -> **New +** -> **Blueprint** -> select `AKHXI1/PingHR`.
+3. When prompted for `ADMIN_PASSWORD`, enter your desired admin password (for example `admin@123`) and click **Apply**.
+4. Once built, your live app will be available at `https://pinghr.onrender.com` (and Admin Console at `/admin`).

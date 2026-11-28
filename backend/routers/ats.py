@@ -67,6 +67,7 @@ async def analyze_ats(
             dest.write_bytes(raw_bytes)
             prof.resume_filename = filename
             prof.resume_path = str(dest)
+            prof.resume_blob = raw_bytes
             prof.resume_text = resume_text
             prof.resume_skills_json = json.dumps(find_skills(resume_text, extra_skills=custom_skills))
             safe_commit(db)
@@ -80,6 +81,8 @@ async def analyze_ats(
                 raw_bytes = Path(prof.resume_path).read_bytes()
             except Exception:
                 raw_bytes = None
+        if raw_bytes is None and getattr(prof, "resume_blob", None):
+            raw_bytes = bytes(prof.resume_blob)
 
     jd_text = (job_description or "").strip()
     matched_job_title = ""

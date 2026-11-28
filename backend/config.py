@@ -9,10 +9,13 @@ UPLOADS_DIR = DATA_DIR / "uploads"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-DATABASE_URL = os.environ.get(
+_raw_db_url = os.environ.get(
     "DATABASE_URL",
     f"sqlite:///{(DATA_DIR / 'jobpilot.db').as_posix()}",
-)
+).strip()
+if _raw_db_url.startswith("postgres://"):
+    _raw_db_url = "postgresql://" + _raw_db_url[len("postgres://"):]
+DATABASE_URL = _raw_db_url
 
 SESSION_COOKIE_NAME = "jobpilot_session"
 ADMIN_SESSION_COOKIE_NAME = "pinghr_admin_session"

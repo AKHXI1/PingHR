@@ -188,16 +188,50 @@ def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
 
 # ----------------------------------------------------------------- timezone radar
 _TZ_INFO_MAP = {
-    "india": ("Asia/Kolkata", 5.5, "India (IST)"),
-    "uae": ("Asia/Dubai", 4.0, "UAE (Dubai)"),
-    "saudi": ("Asia/Riyadh", 3.0, "Saudi (Riyadh)"),
-    "switzerland": ("Europe/Zurich", 1.0, "Europe (CET)"),
-    "uk": ("Europe/London", 0.0, "UK (London)"),
-    "us": ("America/New_York", -5.0, "US (EST)"),
-    "singapore": ("Asia/Singapore", 8.0, "Singapore (SGT)"),
-    "australia": ("Australia/Sydney", 10.0, "Australia (AEST)"),
-    "remote": ("UTC", 0.0, "Remote (UTC)"),
+    "india": ("Asia/Kolkata", 5.5, "India (IST)", (5, 6), "Sat–Sun Wknd"),
+    "uae": ("Asia/Dubai", 4.0, "UAE (Dubai)", (5, 6), "Sat–Sun Wknd"),
+    "saudi": ("Asia/Riyadh", 3.0, "GCC (Saudi/Qatar/Kuwait)", (4, 5), "Sun–Thu · Fri–Sat Wknd"),
+    "oman": ("Asia/Muscat", 4.0, "Oman (Muscat)", (4, 5), "Sun–Thu · Fri–Sat Wknd"),
+    "switzerland": ("Europe/Zurich", 1.0, "Europe (CET)", (5, 6), "Sat–Sun Wknd"),
+    "uk": ("Europe/London", 0.0, "UK (London)", (5, 6), "Sat–Sun Wknd"),
+    "us": ("America/New_York", -5.0, "US (EST)", (5, 6), "Sat–Sun Wknd"),
+    "singapore": ("Asia/Singapore", 8.0, "Singapore (SGT)", (5, 6), "Sat–Sun Wknd"),
+    "australia": ("Australia/Sydney", 10.0, "Australia (AEST)", (5, 6), "Sat–Sun Wknd"),
+    "remote": ("UTC", 0.0, "Remote (UTC)", (5, 6), "Sat–Sun Wknd"),
 }
+
+_ENTERPRISE_FIVE_DAY_SOURCES = {"workday", "greenhouse", "lever", "ashby", "smartrecruiters"}
+_SATURDAY_FRIENDLY_SOURCES = {"infopark", "technopark", "cyberpark"}
+
+
+def classify_company_workweek(
+    source: str = "",
+    company: str = "",
+    location: str = "",
+    description: str = "",
+    override: str = "auto",
+) -> str:
+    """Classify a company/job as strict 'five_day' or 'weekend_ok' (6-day / Saturday-working)."""
+    ov = (override or "auto").strip().lower()
+    if ov in ("five_day", "weekend_ok"):
+        return ov
+    low_desc = f"{company or ''} {description or ''}".lower()
+    if any(k in low_desc for k in (
+        "5 days working", "5-day work", "five days a week", "monday to friday", "monday - friday", "mon-fri", "mon to fri",
+        "saturdays & sundays off", "weekends off",
+    )):
+        return "five_day"
+    if any(k in low_desc for k in (
+        "6 days working", "6-day work", "six days a week", "monday to saturday", "monday - saturday", "mon-sat",
+        "saturday working", "saturdays working", "alternate saturday", "working on saturday", "weekend shift", "rotational off",
+    )):
+        return "weekend_ok"
+    src = (source or "").strip().lower()
+    if src in _ENTERPRISE_FIVE_DAY_SOURCES:
+        return "five_day"
+    if src in _SATURDAY_FRIENDLY_SOURCES:
+        return "weekend_ok"
+    return "five_day"
 
 
 def _resolve_tz(location_str: str):
@@ -205,9 +239,11 @@ def _resolve_tz(location_str: str):
     key = "remote"
     if any(k in low for k in ("india", "kochi", "infopark", "trivandrum", "technopark", "kozhikode", "calicut", "cyberpark", "bengaluru", "bangalore", "chennai", "hyderabad", "pune", "mumbai", "delhi")):
         key = "india"
-    elif any(k in low for k in ("uae", "dubai", "emirates", "abu dhabi", "qatar", "oman", "bahrain", "kuwait")):
+    elif any(k in low for k in ("uae", "dubai", "emirates", "abu dhabi", "sharjah", "ajman")):
         key = "uae"
-    elif any(k in low for k in ("saudi", "ksa", "riyadh", "jeddah")):
+    elif any(k in low for k in ("oman", "muscat")):
+        key = "oman"
+    elif any(k in low for k in ("saudi", "ksa", "riyadh", "jeddah", "dammam", "qatar", "doha", "bahrain", "manama", "kuwait")):
         key = "saudi"
     elif any(k in low for k in ("switzerland", "zurich", "geneva", "germany", "berlin", "munich", "austria", "belgium", "netherlands", "france", "europe")):
         key = "switzerland"
@@ -220,43 +256,96 @@ def _resolve_tz(location_str: str):
     elif any(k in low for k in ("australia", "sydney", "melbourne")):
         key = "australia"
 
-    iana_name, offset_hrs, label = _TZ_INFO_MAP[key]
+    iana_name, offset_hrs, label, weekend_days, workweek_rule = _TZ_INFO_MAP[key]
     if ZoneInfo is not None:
         try:
-            return key, ZoneInfo(iana_name), label
+            return key, ZoneInfo(iana_name), label, weekend_days, workweek_rule
         except Exception:
             pass
-    return key, timezone(timedelta(hours=offset_hrs), name=iana_name), label
+    return key, timezone(timedelta(hours=offset_hrs), name=iana_name), label, weekend_days, workweek_rule
 
 
-def get_region_schedule_info(location_str: str) -> dict:
-    key, tz, label = _resolve_tz(location_str)
-    local_dt = datetime.now(tz)
-    wd = local_dt.weekday()
+def get_region_schedule_info(
+    location_str: str,
+    *,
+    source: str = "",
+    company: str = "",
+    description: str = "",
+    workweek_override: str = "auto",
+    weekend_policy: str = "smart",
+    now_utc: datetime | None = None,
+) -> dict:
+    key, tz, label, weekend_days, workweek_rule = _resolve_tz(location_str)
+    local_dt = now_utc.astimezone(tz) if now_utc is not None else datetime.now(tz)
+    wd = local_dt.weekday()  # Mon=0 .. Fri=4, Sat=5, Sun=6
     hr = local_dt.hour + local_dt.minute / 60.0
-    is_weekend = (wd in (4, 5)) if key == "saudi" else (wd in (5, 6))
-    is_morning = (not is_weekend) and (8.5 <= hr <= 13.0)
-    is_business = (not is_weekend) and (8.0 <= hr <= 18.0)
+    policy = (weekend_policy or "smart").strip().lower()
+    if policy not in ("smart", "pause_all", "allow_all"):
+        policy = "smart"
+
+    workweek_type = classify_company_workweek(
+        source=source, company=company, location=location_str, description=description, override=workweek_override
+    )
+    in_hr_hours = 8.0 <= hr <= 18.0
+    in_morning_hours = 8.5 <= hr <= 13.0
+    is_workweek_weekend = wd in weekend_days
+    is_saturday_open = (wd == 5) and in_hr_hours  # 6-day / Saturday-working office hours
+
+    is_morning = (not is_workweek_weekend) and in_morning_hours
+    is_business = (not is_workweek_weekend) and in_hr_hours
+
     if is_morning:
-        window, badge, weight = "morning", "Morning Prime", 100
+        window, badge, weight, eligible = "morning", "Morning Prime", 100, True
     elif is_business:
-        window, badge, weight = "business", "Business Hours", 50
-    elif is_weekend:
-        window, badge, weight = "weekend", "Weekend", 10
+        window, badge, weight, eligible = "business", "Business Hours", 50, True
+    elif is_workweek_weekend:
+        if policy == "smart" and workweek_type == "weekend_ok" and is_saturday_open:
+            window, badge, weight, eligible = "saturday_open", "Sat · 6-Day Open", 40, True
+        elif policy == "allow_all":
+            window = "saturday_open" if is_saturday_open else "weekend"
+            badge = "Sat · Override" if is_saturday_open else ("Weekend · Fri–Sat" if weekend_days == (4, 5) else "Weekend · Override")
+            weight = 35 if is_saturday_open else 10
+            eligible = True
+        else:
+            window = "weekend"
+            if weekend_days == (4, 5):
+                badge = "Weekend · Fri–Sat"
+            elif is_saturday_open:
+                badge = "Sat · 5-Day Paused"
+            else:
+                badge = "Weekend · Sat–Sun"
+            weight, eligible = 0, False
     else:
-        window, badge, weight = "night", "After Hours", 20
+        window = "night"
+        badge = "After Hours"
+        if policy == "allow_all":
+            weight, eligible = 20, True
+        else:
+            weight, eligible = 10, False
+
     return {
-        "hub": key, "label": label, "local_time": local_dt.strftime("%I:%M %p"),
-        "window": window, "badge": badge, "is_morning": is_morning,
-        "is_business": is_business, "weight": weight,
+        "hub": key,
+        "label": label,
+        "local_time": local_dt.strftime("%I:%M %p"),
+        "window": window,
+        "badge": badge,
+        "is_morning": is_morning,
+        "is_business": is_business,
+        "is_weekend": is_workweek_weekend,
+        "sat_open": is_saturday_open,
+        "workweek_type": workweek_type,
+        "workweek_rule": workweek_rule,
+        "autopilot_eligible": eligible,
+        "weight": weight,
     }
 
 
-def get_radar_hubs() -> list[dict]:
+def get_radar_hubs(now_utc: datetime | None = None) -> list[dict]:
     hubs = [
         ("India", "Kochi, India"),
         ("UAE / Dubai", "Dubai, UAE"),
-        ("Saudi Arabia", "Riyadh, Saudi Arabia"),
+        ("Saudi / Qatar / Kuwait", "Riyadh, Saudi Arabia"),
+        ("Oman (Muscat)", "Muscat, Oman"),
         ("Europe (CET)", "Zurich, Switzerland"),
         ("UK (London)", "London, United Kingdom"),
         ("Singapore", "Singapore"),
@@ -264,7 +353,8 @@ def get_radar_hubs() -> list[dict]:
     ]
     out = []
     for title, loc in hubs:
-        info = get_region_schedule_info(loc)
+        # For radar summary, reflect Sat 6-Day HR window when local Saturday is inside 8am-6pm
+        info = get_region_schedule_info(loc, source="infopark", weekend_policy="smart", now_utc=now_utc)
         info["title"] = title
         out.append(info)
     return out
@@ -328,10 +418,27 @@ def applied_today_count(db: Session, user_id: int) -> int:
     )
 
 
+def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
+    """Return (bytes, filename, ext) from disk or DB resume_blob fallback."""
+    filename = (profile.resume_filename or "").strip()
+    rpath = Path(profile.resume_path) if profile.resume_path else None
+    if rpath and rpath.exists():
+        raw = rpath.read_bytes()
+        name = filename or rpath.name
+        return raw, name, Path(name).suffix.lstrip(".").lower()
+    blob = getattr(profile, "resume_blob", None)
+    if blob:
+        raw = bytes(blob)
+        name = filename or "resume.pdf"
+        return raw, name, Path(name).suffix.lstrip(".").lower()
+    if (profile.resume_text or "").strip():
+        name = filename or "resume.txt"
+        return profile.resume_text.encode("utf-8"), name, "txt"
+    raise RuntimeError("No resume file uploaded. Upload your resume in Profile & Resume first.")
+
+
 def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, recipient: str, job_title: str, letter: str, subject: str | None = None) -> str:
-    resume_path = Path(profile.resume_path) if profile.resume_path else None
-    if not resume_path or not resume_path.exists():
-        raise RuntimeError("No resume file uploaded. Upload your resume in Profile & Resume first.")
+    resume_bytes, attach_name, ext = _get_resume_attachment(profile)
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
     s, smtp_user = _smtp_connect_and_login(profile, secrets_dict)
     try:
@@ -345,12 +452,12 @@ def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dic
         subtype = {
             "pdf": "pdf",
             "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document",
-        }.get(resume_path.suffix.lstrip(".").lower(), "octet-stream")
+        }.get(ext, "octet-stream")
         msg.add_attachment(
-            resume_path.read_bytes(),
+            resume_bytes,
             maintype="application",
             subtype=subtype,
-            filename=profile.resume_filename or resume_path.name,
+            filename=attach_name,
         )
         s.send_message(msg)
         _record_sent_hash(db, user_id, final_subj, letter)
@@ -383,8 +490,7 @@ def apply_user_jobs_batch(
     # Pre-check SMTP credentials and resume existence before looping
     if not ((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password")):
         raise RuntimeError("SMTP not configured: enter your Email & App Password in Settings & Keys.")
-    if not profile.resume_path or not Path(profile.resume_path).exists():
-        raise RuntimeError("Resume file missing: upload your resume in Profile & Resume.")
+    _get_resume_attachment(profile)
 
     applied_rows = (
         db.query(UserJob, JobListing)

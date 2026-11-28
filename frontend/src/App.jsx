@@ -1,10 +1,11 @@
 import React, { useEffect, useState } from 'react'
 import {
-  Activity, Briefcase, Crown, FileCheck2, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Rocket, Settings, Sun, UserCheck,
+  Activity, Briefcase, Crown, FileCheck2, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Settings, Sun, UserCheck,
 } from 'lucide-react'
 import { apiFetch } from './api'
 import AuthPage from './components/AuthPage'
 import AdminPage from './components/AdminPage'
+import PingHRLogo from './components/PingHRLogo'
 import OnboardingModal from './components/OnboardingModal'
 import DashboardTab from './components/DashboardTab'
 import JobsTab from './components/JobsTab'
@@ -89,7 +90,7 @@ export default function App() {
   }
 
   if (!user) {
-    return <AuthPage onAuthSuccess={handleAuthSuccess} />
+    return <AuthPage onAuthSuccess={handleAuthSuccess} light={light} onToggleTheme={() => setLight((v) => !v)} />
   }
 
   const stats = jobsData.stats || {}
@@ -149,8 +150,7 @@ export default function App() {
 
       <aside>
         <div className="logo">
-          <h1><Rocket size={20} color="#818cf8" /> PingHR</h1>
-          <p>Smart HR Outreach &amp; Career Suite</p>
+          <PingHRLogo size={36} wordmarkSize="1.3rem" subtitle="Direct HR Outreach & Career Suite" />
         </div>
 
         <nav>
@@ -219,24 +219,43 @@ export default function App() {
       </aside>
 
       <main>
-        <div className="topbar">
-          <div>
-            <h2>{navItems.find((i) => i.id === tab)?.label}</h2>
-            <div className="summary-strip">
-              <span>Queue: <strong>{stats.new ?? 0}</strong></span>
-              <span>Applied: <strong>{stats.applied_total ?? 0}</strong></span>
-              <span>Today: <strong>{stats.applied_today ?? 0}/{effectiveMaxPerDay}</strong></span>
-              <span>Replies: <strong>{stats.replied ?? 0}</strong></span>
-              <span>Interviews: <strong>{stats.interview ?? 0}</strong></span>
+        <header className="topbar app-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+            <div className="mobile-brand">
+              <PingHRLogo size={30} wordmarkSize="1.1rem" />
+            </div>
+            <div style={{ minWidth: 0 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                <h2>{navItems.find((i) => i.id === tab)?.label}</h2>
+                {stats.autopilot_running && (
+                  <span className="pill high"><span className="dot on" style={{ marginRight: 2 }} />Autopilot Live</span>
+                )}
+              </div>
+              <div className="summary-strip">
+                <span>Queue: <strong>{stats.new ?? 0}</strong></span>
+                <span>Applied: <strong>{stats.applied_total ?? 0}</strong></span>
+                <span>Today: <strong>{stats.applied_today ?? 0}/{effectiveMaxPerDay}</strong></span>
+                <span>Replies: <strong>{stats.replied ?? 0}</strong></span>
+                <span>Interviews: <strong>{stats.interview ?? 0}</strong></span>
+              </div>
             </div>
           </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button type="button" className="btn" onClick={() => setLight((v) => !v)}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {isPremium ? (
+              <span className="pill pro" style={{ padding: '5px 10px', fontSize: '0.76rem' }}>
+                <Crown size={13} /> PRO Active
+              </span>
+            ) : (
+              <button type="button" className="btn sm amber" onClick={requestPremium}>
+                <Crown size={13} /> Upgrade to Pro
+              </button>
+            )}
+            <button type="button" className="btn sm" onClick={() => setLight((v) => !v)}>
               {light ? <Moon size={15} /> : <Sun size={15} />}
               {light ? 'Dark' : 'Light'}
             </button>
           </div>
-        </div>
+        </header>
 
         {banner && (
           <div className={`banner ${banner.type}`}>

@@ -164,6 +164,7 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
             txt_path = user_dir / "pasted_resume.txt"
             txt_path.write_text(prof.resume_text, encoding="utf-8")
             prof.resume_path = str(txt_path)
+            prof.resume_blob = prof.resume_text.encode("utf-8")
 
     if payload.search is not None:
         s = payload.search
@@ -267,6 +268,7 @@ async def upload_resume(
     res_skills = find_skills(text, extra_skills=custom)
     prof.resume_filename = filename
     prof.resume_path = str(dest)
+    prof.resume_blob = raw
     prof.resume_text = text
     prof.resume_skills_json = json.dumps(res_skills)
     db.commit()

@@ -76,6 +76,7 @@ class UserAutopilotWorker:
                     "max_per_cycle": st.max_per_cycle,
                     "regions": json.loads(st.regions_json or "[]"),
                     "role": st.role,
+                    "weekend_policy": getattr(st, "weekend_policy", "smart") or "smart",
                     "last_run": st.last_run,
                     "next_run": st.next_run if is_alive else "",
                     "last_stats": json.loads(st.last_stats_json or "{}"),
@@ -84,7 +85,7 @@ class UserAutopilotWorker:
             finally:
                 db.close()
 
-    def start(self, interval_min=None, max_per_cycle=None, regions=None, role=None) -> dict:
+    def start(self, interval_min=None, max_per_cycle=None, regions=None, role=None, weekend_policy=None) -> dict:
         with self._lock:
             db = SessionLocal()
             try:
@@ -97,8 +98,16 @@ class UserAutopilotWorker:
                     st.regions_json = json.dumps(list(regions))
                 if role is not None:
                     st.role = str(role or "").strip()
+                if weekend_policy in ("smart", "pause_all", "allow_all"):
+                    st.weekend_policy = weekend_policy
                 db.commit()
-                cfg_snap = (st.interval_min, st.max_per_cycle, json.loads(st.regions_json or "[]"), st.role)
+                cfg_snap = (
+                    st.interval_min,
+                    st.max_per_cycle,
+                    json.loads(st.regions_json or "[]"),
+                    st.role,
+                    getattr(st, "weekend_policy", "smart") or "smart",
+                )
             finally:
                 db.close()
 
@@ -109,7 +118,7 @@ class UserAutopilotWorker:
             self._thread.start()
             self.log(
                 "AUTOPILOT",
-                f"Started 24/7 loop (every {cfg_snap[0]}m, max {cfg_snap[1]}/cycle, regions={cfg_snap[2] or ['all']}, role='{cfg_snap[3] or 'all'}').",
+                f"Started 24/7 loop (every {cfg_snap[0]}m, max {cfg_snap[1]}/cycle, regions={cfg_snap[2] or ['all']}, role='{cfg_snap[3] or 'all'}', policy={cfg_snap[4]}).",
             )
             return self.status()
 
@@ -126,7 +135,7 @@ class UserAutopilotWorker:
             self.log("AUTOPILOT", "Paused by user.")
             return self.status()
 
-    def run_once_async(self, regions=None, role=None, max_per_cycle=None) -> dict:
+    def run_once_async(self, regions=None, role=None, max_per_cycle=None, weekend_policy=None) -> dict:
         with self._lock:
             db = SessionLocal()
             try:
@@ -137,6 +146,8 @@ class UserAutopilotWorker:
                     st.role = str(role or "").strip()
                 if max_per_cycle is not None:
                     st.max_per_cycle = max(1, min(20, int(max_per_cycle)))
+                if weekend_policy in ("smart", "pause_all", "allow_all"):
+                    st.weekend_policy = weekend_policy
                 db.commit()
             finally:
                 db.close()
@@ -175,7 +186,7 @@ class UserAutopilotWorker:
                 return {"skipped": "already_running"}
             self._cycle_running = True
 
-        stats = {"sent": 0, "bounces": 0, "fetched": 0, "skipped": 0}
+        stats = {"sent": 0, "bounces": 0, "fetched": 0, "skipped": 0, "held": 0}
         db = SessionLocal()
         try:
             st = self._ensure_state(db)
@@ -183,6 +194,7 @@ class UserAutopilotWorker:
             regions = json.loads(st.regions_json or "[]")
             role = st.role or ""
             max_cycle = int(st.max_per_cycle or 3)
+            weekend_policy = getattr(st, "weekend_policy", "smart") or "smart"
             db.commit()
 
             user_row = db.query(User).filter(User.id == self.user_id).first()
@@ -256,16 +268,31 @@ class UserAutopilotWorker:
                     if any(rk in (listing.title or "").lower() for rk in role_kws)
                 ]
 
+            scored_candidates = []
+            for uj, listing in candidates:
+                tz_info = get_region_schedule_info(
+                    listing.location or "",
+                    source=listing.source,
+                    company=listing.company,
+                    description=listing.description,
+                    workweek_override=getattr(uj, "workweek_override", "auto"),
+                    weekend_policy=weekend_policy,
+                )
+                scored_candidates.append((uj, listing, tz_info))
+
+            eligible = [item for item in scored_candidates if item[2].get("autopilot_eligible")]
+            held_count = len(scored_candidates) - len(eligible)
+            stats["held"] = held_count
+
             ordered = sorted(
-                candidates,
-                key=lambda pair: (get_region_schedule_info(pair[1].location or "").get("weight", 0), float(pair[0].score or 0)),
+                eligible,
+                key=lambda item: (item[2].get("weight", 0), float(item[0].score or 0)),
                 reverse=True,
             )
             picked_ids = []
-            for uj, listing in ordered[: min(max_cycle, rem)]:
+            for uj, listing, tz_info in ordered[: min(max_cycle, rem)]:
                 if self._stop_event.is_set():
                     break
-                tz_info = get_region_schedule_info(listing.location or "")
                 self.log("TARGET", f"[{uj.id}] {listing.title} @ {listing.company} ({tz_info['label']} · {tz_info['badge']})")
                 picked_ids.append(uj.id)
 
@@ -284,6 +311,11 @@ class UserAutopilotWorker:
                     self.log("MX-GUARD", f"Skipped [{sk['id']}]: {sk['reason']}")
                 for er in res["errors"]:
                     self.log("ERROR", f"Stopped [{er['id']}]: {er['error']}")
+            elif held_count > 0:
+                self.log(
+                    "HOLD",
+                    f"Holding {held_count} queued job(s) — outside HR hours / 5-day weekend (policy={weekend_policy}). Waiting for next HR window.",
+                )
             else:
                 self.log("QUEUE", "No eligible uncontacted email jobs matching current filters.")
 

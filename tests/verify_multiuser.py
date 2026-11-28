@@ -236,6 +236,43 @@ def main():
         assert st == 200 and prof_prem["profile"]["apply"]["max_per_day"] == 50
         assert "workday" in prof_prem["profile"]["sources"]["enabled"]
 
+        # 7d. Per-job workweek override + GCC/Saturday schedule verification
+        st, ww_res = alice.req("POST", f"/api/jobs/{alice_job_id}/workweek", {"workweek_override": "weekend_ok"})
+        assert st == 200 and ww_res["workweek_override"] == "weekend_ok"
+        st, jd_ww = alice.req("GET", f"/api/jobs/{alice_job_id}")
+        assert st == 200 and jd_ww["workweek_override"] == "weekend_ok" and jd_ww["workweek_type"] == "weekend_ok"
+
+        from datetime import datetime, timezone as dt_tz
+        sys.path.insert(0, str(ROOT))
+        from backend.services.outreach import get_region_schedule_info
+
+        sat_utc = datetime(2026, 11, 28, 5, 0, tzinfo=dt_tz.utc)  # Sat 10:30 IST / 09:00 Dubai
+        sun_utc = datetime(2026, 11, 29, 7, 0, tzinfo=dt_tz.utc)  # Sun 10:00 Riyadh & Doha / 11:00 Muscat & Dubai
+        ind_sat_open = get_region_schedule_info("Kochi, India", source="infopark", weekend_policy="smart", now_utc=sat_utc)
+        assert ind_sat_open["window"] == "saturday_open" and ind_sat_open["autopilot_eligible"] is True
+        ind_sat_mnc = get_region_schedule_info("Bengaluru, India", source="workday", weekend_policy="smart", now_utc=sat_utc)
+        assert ind_sat_mnc["window"] == "weekend" and ind_sat_mnc["autopilot_eligible"] is False
+        ind_sat_paused = get_region_schedule_info("Kochi, India", source="infopark", weekend_policy="pause_all", now_utc=sat_utc)
+        assert ind_sat_paused["autopilot_eligible"] is False
+        qatar_sun = get_region_schedule_info("Doha, Qatar", source="workday", weekend_policy="smart", now_utc=sun_utc)
+        oman_sun = get_region_schedule_info("Muscat, Oman", source="workday", weekend_policy="smart", now_utc=sun_utc)
+        uae_sun = get_region_schedule_info("Dubai, UAE", source="workday", weekend_policy="smart", now_utc=sun_utc)
+        assert qatar_sun["is_morning"] is True and qatar_sun["autopilot_eligible"] is True
+        assert oman_sun["is_morning"] is True and oman_sun["autopilot_eligible"] is True
+        assert uae_sun["is_weekend"] is True and uae_sun["autopilot_eligible"] is False
+
+        # 7e. DB-backed resume_blob fallback check (survives ephemeral container restarts)
+        from types import SimpleNamespace
+        from backend.services.outreach import _get_resume_attachment
+        fake_prof = SimpleNamespace(
+            resume_filename="alice_cv.pdf",
+            resume_path=str(tmp_dir / "deleted_resume.pdf"),
+            resume_blob=b"%PDF-1.4\n1 0 obj\n<<>>\nendobj\n",
+            resume_text="fallback text",
+        )
+        raw_b, fname, ext = _get_resume_attachment(fake_prof)
+        assert raw_b.startswith(b"%PDF-1.4") and fname == "alice_cv.pdf" and ext == "pdf"
+
         # Admin creates a new Premium member directly and suspends Bob
         st, vip = admin.req("POST", "/api/admin/users", {
             "full_name": "VIP User",

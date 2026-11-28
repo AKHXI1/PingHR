@@ -246,6 +246,22 @@ export default function JobsTab({
     await onReload()
   }
 
+  async function handleWorkweekChange(val) {
+    if (!detail) return
+    try {
+      await apiFetch(`/api/jobs/${detail.id}/workweek`, {
+        method: 'POST',
+        body: { workweek_override: val },
+      })
+      const d = await apiFetch(`/api/jobs/${detail.id}`)
+      setDetail(d)
+      onNotify(`Workweek schedule updated (${val === 'weekend_ok' ? 'Sat / Weekend Working' : val === 'five_day' ? 'Strict 5-Day' : 'Auto'}).`, 'ok')
+      await onReload()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    }
+  }
+
   return (
     <div>
       <div className="toolbar">
@@ -398,7 +414,8 @@ export default function JobsTab({
                     </div>
                     <div className="chip-grid" style={{ marginTop: 6 }}>
                       <span className="pill">{j.source}</span>
-                      <span className={`pill ${j.tz_window === 'morning' ? 'high' : ''}`}>{j.tz_badge}</span>
+                      <span className={`pill ${j.tz_window === 'morning' ? 'high' : (j.tz_window === 'business' || j.tz_window === 'saturday_open') ? 'mid' : ''}`}>{j.tz_badge}</span>
+                      {j.workweek_type === 'weekend_ok' && <span className="pill mid">Sat / 6-Day OK</span>}
                       {j.email ? <span className="pill high"><Mail size={11} /> Email</span> : <span className="pill warn">Web Apply</span>}
                       {j.replied_at && <span className="pill high">Replied</span>}
                     </div>
@@ -439,10 +456,24 @@ export default function JobsTab({
                 </select>
               </div>
 
-              <div className="chip-grid" style={{ marginBottom: 12 }}>
+              <div className="chip-grid" style={{ marginBottom: 12, alignItems: 'center' }}>
                 <span className="pill high">Match {detail.score}%</span>
+                <span className={`pill ${detail.workweek_type === 'weekend_ok' ? 'mid' : ''}`}>
+                  {detail.workweek_type === 'weekend_ok' ? '6-Day / Sat Open' : 'Strict 5-Day'}
+                </span>
                 {detail.exp_label && <span className="pill">{detail.exp_label}</span>}
                 {(detail.matched || []).map((sk) => <span key={sk} className="pill mid">{sk}</span>)}
+                <select
+                  className="input"
+                  style={{ width: 190, marginLeft: 'auto', padding: '5px 8px', fontSize: '0.8rem' }}
+                  title="Override company workweek for Autopilot"
+                  value={detail.workweek_override || 'auto'}
+                  onChange={(e) => handleWorkweekChange(e.target.value)}
+                >
+                  <option value="auto">Workweek: Auto ({detail.workweek_type === 'weekend_ok' ? '6-Day/Sat' : '5-Day'})</option>
+                  <option value="weekend_ok">Works Saturdays / Weekends</option>
+                  <option value="five_day">Strict 5-Day (Pause Wknd)</option>
+                </select>
               </div>
 
               {detail.fit_reason && (

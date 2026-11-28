@@ -3,6 +3,7 @@ import {
   ArrowLeft, Crown, LogOut, MessageSquare, Search, Shield, Star, UserPlus, Users,
 } from 'lucide-react'
 import { apiFetch } from '../api'
+import PingHRLogo from './PingHRLogo'
 
 export default function AdminPage() {
   const [adminUser, setAdminUser] = useState(null)
@@ -170,8 +171,8 @@ export default function AdminPage() {
     return (
       <div style={{ minHeight: '100vh', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 24, background: 'var(--bg)' }}>
         <div className="auth-card" style={{ maxWidth: 420 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: 'var(--accent-2)', fontWeight: 700, marginBottom: 8 }}>
-            <Shield size={20} /> PINGHR ADMIN CONSOLE
+          <div style={{ marginBottom: 14 }}>
+            <PingHRLogo size={34} wordmarkSize="1.25rem" tag="ADMIN" subtitle="Operator Control Plane" />
           </div>
           <h2 style={{ margin: '0 0 6px' }}>Administrator Sign In</h2>
           <p style={{ margin: '0 0 18px', fontSize: '0.84rem', color: 'var(--muted)' }}>
@@ -203,14 +204,14 @@ export default function AdminPage() {
 
   return (
     <div style={{ minHeight: '100vh', background: 'var(--bg)', padding: '20px 26px 40px', maxWidth: 1480, margin: '0 auto' }}>
-      <header className="topbar" style={{ marginBottom: 16 }}>
+      <header className="topbar app-header" style={{ marginBottom: 16 }}>
         <div>
-          <h2 style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
-            <Shield size={22} color="#818cf8" /> PingHR Admin Console
-          </h2>
-          <div style={{ fontSize: '0.83rem', color: 'var(--muted)' }}>
-            Signed in as <strong>{adminUser}</strong> · Manage Premium memberships &amp; customer feedback
-          </div>
+          <PingHRLogo
+            size={34}
+            wordmarkSize="1.25rem"
+            tag="ADMIN"
+            subtitle={`Signed in as ${adminUser} · Manage Premium memberships & customer feedback`}
+          />
         </div>
         <div style={{ display: 'flex', gap: 8 }}>
           <a href="/" className="btn"><ArrowLeft size={14} /> User App</a>

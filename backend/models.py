@@ -7,6 +7,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     Integer,
+    LargeBinary,
     String,
     Text,
     UniqueConstraint,
@@ -138,6 +139,7 @@ class UserProfile(Base):
 
     resume_filename = Column(String(255), default="", nullable=False)
     resume_path = Column(String(500), default="", nullable=False)
+    resume_blob = Column(LargeBinary, nullable=True)
     resume_text = Column(Text, default="", nullable=False)
     resume_skills_json = Column(Text, default="[]", nullable=False)
 
@@ -227,6 +229,7 @@ class UserJob(Base):
     email_subject = Column(String(300), default="", nullable=False)
     cover_letter = Column(Text, default="", nullable=False)
     notes = Column(Text, default="", nullable=False)
+    workweek_override = Column(String(20), default="auto", nullable=False)
     applied_at = Column(DateTime, nullable=True)
     message_id = Column(String(255), default="", nullable=False)
     reply_from = Column(String(255), default="", nullable=False)
@@ -248,6 +251,7 @@ class UserAutopilotState(Base):
     max_per_cycle = Column(Integer, default=3, nullable=False)
     regions_json = Column(Text, default="[]", nullable=False)
     role = Column(String(100), default="", nullable=False)
+    weekend_policy = Column(String(20), default="smart", nullable=False)
     last_run = Column(String(40), default="", nullable=False)
     next_run = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)

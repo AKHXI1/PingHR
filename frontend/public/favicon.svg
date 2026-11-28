@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="pinghr-bg" x1="6" y1="6" x2="58" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4f46e5" />
+      <stop offset="55%" stop-color="#6366f1" />
+      <stop offset="100%" stop-color="#06b6d4" />
+    </linearGradient>
+    <linearGradient id="pinghr-plane" x1="18" y1="44" x2="48" y2="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#e0f2fe" />
+      <stop offset="100%" stop-color="#ffffff" />
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="16" fill="url(#pinghr-bg)" />
+  <path d="M45 14C49.5 16.5 52 21 52 26" stroke="#a5f3fc" stroke-width="2.5" stroke-linecap="round" opacity="0.85" />
+  <path d="M42 19C44.8 20.5 46.5 23.2 46.5 26" stroke="#ffffff" stroke-width="2.2" stroke-linecap="round" opacity="0.95" />
+  <path d="M15 32.5L47 18L36 48L29.5 36.5L15 32.5Z" fill="url(#pinghr-plane)" />
+  <path d="M29.5 36.5L47 18L33.5 39L29.5 36.5Z" fill="#a5b4fc" opacity="0.85" />
+  <circle cx="48" cy="17" r="3.5" fill="#10b981" stroke="#ffffff" stroke-width="1.5" />
+</svg>

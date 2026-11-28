@@ -85,6 +85,7 @@ class AutopilotActionIn(BaseModel):
     max_per_cycle: int | None = None
     regions: list[str] | None = None
     role: str | None = None
+    weekend_policy: str | None = None
 
 
 @router.post("/autopilot")
@@ -101,6 +102,7 @@ def control_autopilot(payload: AutopilotActionIn, current_user: User = Depends(g
             max_per_cycle=payload.max_per_cycle,
             regions=payload.regions,
             role=payload.role,
+            weekend_policy=payload.weekend_policy,
         )
         return {"ok": True, "message": "24/7 Autopilot started.", "autopilot": st}
     if payload.action == "stop":
@@ -111,6 +113,7 @@ def control_autopilot(payload: AutopilotActionIn, current_user: User = Depends(g
             regions=payload.regions,
             role=payload.role,
             max_per_cycle=payload.max_per_cycle,
+            weekend_policy=payload.weekend_policy,
         )
         return {"ok": True, **res, "autopilot": worker.status()}
     return {"ok": True, "autopilot": worker.status()}

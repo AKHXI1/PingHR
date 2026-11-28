@@ -53,6 +53,9 @@ def init_db():
     from sqlalchemy import inspect, text
     Base.metadata.create_all(bind=engine)
     inspector = inspect(engine)
+    dt_col = "DATETIME" if is_sqlite else "TIMESTAMP"
+    bool_true = "1" if is_sqlite else "TRUE"
+    blob_col = "BLOB" if is_sqlite else "BYTEA"
     if "user_profiles" in inspector.get_table_names():
         cols = {c["name"] for c in inspector.get_columns("user_profiles")}
         if "ats_boards_json" not in cols:
@@ -63,6 +66,9 @@ def init_db():
                     text("UPDATE user_profiles SET ats_boards_json = :val WHERE ats_boards_json = '{}'"),
                     {"val": default_json},
                 )
+        if "resume_blob" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE user_profiles ADD COLUMN resume_blob {blob_col} NULL"))
     if "user_secrets" in inspector.get_table_names():
         scols = {c["name"] for c in inspector.get_columns("user_secrets")}
         with engine.begin() as conn:
@@ -75,8 +81,18 @@ def init_db():
             if "plan" not in ucols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN plan VARCHAR(20) NOT NULL DEFAULT 'free'"))
             if "premium_expires_at" not in ucols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN premium_expires_at DATETIME NULL"))
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN premium_expires_at {dt_col} NULL"))
             if "is_active" not in ucols:
-                conn.execute(text("ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT 1"))
+                conn.execute(text(f"ALTER TABLE users ADD COLUMN is_active BOOLEAN NOT NULL DEFAULT {bool_true}"))
             if "admin_note" not in ucols:
                 conn.execute(text("ALTER TABLE users ADD COLUMN admin_note TEXT NOT NULL DEFAULT ''"))
+    if "user_jobs" in inspector.get_table_names():
+        jcols = {c["name"] for c in inspector.get_columns("user_jobs")}
+        if "workweek_override" not in jcols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE user_jobs ADD COLUMN workweek_override VARCHAR(20) NOT NULL DEFAULT 'auto'"))
+    if "user_autopilot_states" in inspector.get_table_names():
+        acols = {c["name"] for c in inspector.get_columns("user_autopilot_states")}
+        if "weekend_policy" not in acols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN weekend_policy VARCHAR(20) NOT NULL DEFAULT 'smart'"))

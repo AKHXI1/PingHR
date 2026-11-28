@@ -8,6 +8,7 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
   const [maxCycle, setMaxCycle] = useState(3)
   const [apRole, setApRole] = useState('')
   const [apRegions, setApRegions] = useState([])
+  const [weekendPolicy, setWeekendPolicy] = useState('smart')
   const [busy, setBusy] = useState(false)
 
   async function loadAutopilot() {
@@ -18,6 +19,7 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
       setMaxCycle(res.autopilot.max_per_cycle || 3)
       setApRole(res.autopilot.role || '')
       setApRegions(res.autopilot.regions || [])
+      setWeekendPolicy(res.autopilot.weekend_policy || 'smart')
     }
   }
 
@@ -40,6 +42,7 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
           max_per_cycle: Number(maxCycle),
           regions: apRegions,
           role: apRole,
+          weekend_policy: weekendPolicy,
         },
       })
       onNotify(res.message || 'Updated autopilot.', 'ok')
@@ -101,12 +104,22 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
             </div>
           </div>
 
-          <div className="field">
-            <label className="field-label">Role Focus</label>
-            <select className="input" value={apRole} onChange={(e) => setApRole(e.target.value)}>
-              <option value="">All Roles</option>
-              {roles.map((r) => <option key={r} value={r}>{r.toUpperCase()}</option>)}
-            </select>
+          <div className="grid-2">
+            <div className="field">
+              <label className="field-label">Role Focus</label>
+              <select className="input" value={apRole} onChange={(e) => setApRole(e.target.value)}>
+                <option value="">All Roles</option>
+                {roles.map((r) => <option key={r} value={r}>{r.toUpperCase()}</option>)}
+              </select>
+            </div>
+            <div className="field">
+              <label className="field-label">Weekend & HR Hours Policy</label>
+              <select className="input" value={weekendPolicy} onChange={(e) => setWeekendPolicy(e.target.value)}>
+                <option value="smart">Smart (Pause 5-Day · Allow 6-Day Sat)</option>
+                <option value="pause_all">Strict Workdays Only (Pause All Wknd/Night)</option>
+                <option value="allow_all">24/7 Override (Send Anytime)</option>
+              </select>
+            </div>
           </div>
 
           <div className="field">
@@ -159,18 +172,20 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
         <div className="card">
           <h3 style={{ margin: '0 0 10px' }}>Global HR Timezone Radar</h3>
           <p style={{ margin: '0 0 12px', fontSize: '0.83rem', color: 'var(--muted)' }}>
-            Autopilot prioritizes companies currently inside morning/business HR hours.
+            Respects regional workweeks (Sun–Thu in Saudi/Qatar/Kuwait/Oman vs Mon–Fri in UAE/West) and holds 5-day MNCs outside 8 AM–6 PM HR hours.
           </p>
           <div className="grid-2">
             {radar.map((hub) => (
               <div key={hub.title} style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 9, padding: 10 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
                   <strong style={{ fontSize: '0.85rem' }}>{hub.title}</strong>
-                  <span className={`pill ${hub.window === 'morning' ? 'high' : hub.window === 'business' ? 'mid' : ''}`}>
+                  <span className={`pill ${hub.window === 'morning' ? 'high' : (hub.window === 'business' || hub.window === 'saturday_open') ? 'mid' : ''}`}>
                     {hub.badge}
                   </span>
                 </div>
-                <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 4 }}>{hub.local_time}</div>
+                <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 4 }}>
+                  {hub.local_time} · {hub.workweek_rule || 'Sat–Sun Wknd'}
+                </div>
               </div>
             ))}
           </div>
