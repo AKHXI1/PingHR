@@ -366,7 +366,7 @@ export default function JobsTab({
                   onRequestPremium?.()
                   return
                 }
-                handleSend(selectedIds, true)
+                handleSend(selectedIds, false)
               }}
             >
               <Send size={13} /> Send Selected {(!isPremium && selectedIds.length > 1) ? '(PRO)' : ''}

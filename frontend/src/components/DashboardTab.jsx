@@ -165,7 +165,7 @@ export default function DashboardTab({
     try {
       const res = await apiFetch('/api/outreach/apply-batch', {
         method: 'POST',
-        body: { ids: [job.id], refresh_content: true },
+        body: { ids: [job.id], refresh_content: false },
       })
       if (res.sent?.length) {
         onNotify(`Sent application to ${job.company} (${job.email}).`, 'ok')

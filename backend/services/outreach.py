@@ -518,7 +518,17 @@ def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
     raise RuntimeError("No resume file uploaded. Upload your resume in Profile & Resume first.")
 
 
-def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, recipient: str, job_title: str, letter: str, subject: str | None = None) -> str:
+def send_user_email(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    recipient: str,
+    job_title: str,
+    letter: str,
+    subject: str | None = None,
+    smtp_conn: tuple | None = None,
+) -> str:
     resume_bytes, attach_name, ext = _get_resume_attachment(profile)
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
@@ -591,7 +601,8 @@ def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dic
         _record_sent_hash(db, user_id, final_subj, letter)
         return str(res.get("id") or make_msgid())
 
-    s, smtp_user = _smtp_connect_and_login(profile, secrets_dict)
+    own_conn = smtp_conn is None
+    s, smtp_user = _smtp_connect_and_login(profile, secrets_dict) if own_conn else smtp_conn
     try:
         msg = EmailMessage()
         msg_id = make_msgid()
@@ -614,10 +625,11 @@ def send_user_email(db: Session, user_id: int, profile: UserProfile, secrets_dic
         _record_sent_hash(db, user_id, final_subj, letter)
         return msg_id
     finally:
-        try:
-            s.quit()
-        except Exception:
-            pass
+        if own_conn:
+            try:
+                s.quit()
+            except Exception:
+                pass
 
 
 def apply_user_jobs_batch(
@@ -657,78 +669,96 @@ def apply_user_jobs_batch(
 
     max_per_day = max_per_day_override if max_per_day_override is not None else (profile.max_per_day or 25)
     sent, skipped, errors = [], [], []
-    for idx, ujid in enumerate(user_job_ids):
-        row = (
-            db.query(UserJob, JobListing)
-            .join(JobListing, UserJob.job_id == JobListing.id)
-            .filter(UserJob.id == ujid, UserJob.user_id == user_id)
-            .first()
-        )
-        if not row:
-            skipped.append({"id": ujid, "reason": "not found"})
-            continue
-        uj, listing = row
-        if uj.status == "applied":
-            skipped.append({"id": ujid, "reason": "already applied"})
-            continue
-        if uj.status == "bounced":
-            skipped.append({"id": ujid, "reason": "quarantined bounce"})
-            continue
-        email_addr = (uj.email_override or listing.email or "").strip()
-        if not email_addr:
-            skipped.append({"id": ujid, "reason": "no HR email (apply via URL)"})
-            continue
-        ok_mx, mx_reason = verify_email_deliverability(db, user_id, email_addr, excluded_domains=excluded_domains, check_mx=verify_mx)
-        if not ok_mx:
-            uj.status = "bounced"
-            uj.notes = ((uj.notes or "") + f" [MX-Guard: {mx_reason}]").strip()
-            safe_commit(db)
-            skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
-            continue
-        dom = extract_domain(email_addr)
-        if dedupe_domain and dom and dom in sent_domains:
-            skipped.append({"id": ujid, "reason": f"company domain {dom} already contacted"})
-            continue
-        if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
-            errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
-            break
-
-        matched = json.loads(uj.matched_skills_json or "[]")
-        if refresh_content or not uj.cover_letter:
-            letter, subj, fit_reason = generate_cover_letter(
-                profile, secrets_dict,
-                {"id": uj.id, "title": listing.title, "company": listing.company, "location": listing.location, "description": listing.description, "exp_label": uj.exp_label},
-                matched, gh, sent_hashes=sent_hashes, fresh=True, use_ai=allow_ai,
+    smtp_conn = None
+    transport = _resolve_email_transport(profile, secrets_dict)
+    try:
+        for idx, ujid in enumerate(user_job_ids):
+            row = (
+                db.query(UserJob, JobListing)
+                .join(JobListing, UserJob.job_id == JobListing.id)
+                .filter(UserJob.id == ujid, UserJob.user_id == user_id)
+                .first()
             )
-            uj.cover_letter = letter
-            uj.email_subject = uj.email_subject or subj
-            uj.fit_reason = fit_reason or uj.fit_reason
-        else:
-            letter = uj.cover_letter
+            if not row:
+                skipped.append({"id": ujid, "reason": "not found"})
+                continue
+            uj, listing = row
+            if uj.status == "applied":
+                skipped.append({"id": ujid, "reason": "already applied"})
+                continue
+            if uj.status == "bounced":
+                skipped.append({"id": ujid, "reason": "quarantined bounce"})
+                continue
+            email_addr = (uj.email_override or listing.email or "").strip()
+            if not email_addr:
+                skipped.append({"id": ujid, "reason": "no HR email (apply via URL)"})
+                continue
+            ok_mx, mx_reason = verify_email_deliverability(db, user_id, email_addr, excluded_domains=excluded_domains, check_mx=verify_mx)
+            if not ok_mx:
+                uj.status = "bounced"
+                uj.notes = ((uj.notes or "") + f" [MX-Guard: {mx_reason}]").strip()
+                safe_commit(db)
+                skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
+                continue
+            dom = extract_domain(email_addr)
+            if dedupe_domain and dom and dom in sent_domains:
+                skipped.append({"id": ujid, "reason": f"company domain {dom} already contacted"})
+                continue
+            if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
+                errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
+                break
 
-        try:
-            msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject)
-            uj.status = "applied"
-            uj.applied_at = utcnow()
-            uj.message_id = msg_id
-            safe_commit(db)
-            if dom:
-                sent_domains.add(dom)
-            sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
-            if idx < len(user_job_ids) - 1:
-                if delay_range and delay_range[1] > 0:
-                    time.sleep(random.uniform(delay_range[0], delay_range[1]))
+            matched = json.loads(uj.matched_skills_json or "[]")
+            if refresh_content or not uj.cover_letter:
+                letter, subj, fit_reason = generate_cover_letter(
+                    profile, secrets_dict,
+                    {"id": uj.id, "title": listing.title, "company": listing.company, "location": listing.location, "description": listing.description, "exp_label": uj.exp_label},
+                    matched, gh, sent_hashes=sent_hashes, fresh=True, use_ai=allow_ai,
+                )
+                uj.cover_letter = letter
+                uj.email_subject = uj.email_subject or subj
+                uj.fit_reason = fit_reason or uj.fit_reason
+            else:
+                letter = uj.cover_letter
+
+            try:
+                if transport == "smtp":
+                    if smtp_conn is None:
+                        smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
+                    try:
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn)
+                    except smtplib.SMTPServerDisconnected:
+                        smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn)
                 else:
-                    time.sleep(1.5)
-        except smtplib.SMTPRecipientsRefused as e:
-            quarantine_email(db, user_id, email_addr, reason=str(e))
-            uj.status = "bounced"
-            uj.notes = f"SMTP rejected: {e}"
-            safe_commit(db)
-            errors.append({"id": ujid, "error": f"Rejected & quarantined {email_addr}: {e}"})
-        except Exception as e:
-            errors.append({"id": ujid, "error": str(e)})
-            break
+                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject)
+                uj.status = "applied"
+                uj.applied_at = utcnow()
+                uj.message_id = msg_id
+                safe_commit(db)
+                if dom:
+                    sent_domains.add(dom)
+                sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
+                if idx < len(user_job_ids) - 1:
+                    if delay_range and delay_range[1] > 0:
+                        time.sleep(random.uniform(delay_range[0], delay_range[1]))
+                    else:
+                        time.sleep(0.4)
+            except smtplib.SMTPRecipientsRefused as e:
+                quarantine_email(db, user_id, email_addr, reason=str(e))
+                uj.status = "bounced"
+                uj.notes = f"SMTP rejected: {e}"
+                safe_commit(db)
+                errors.append({"id": ujid, "error": f"Rejected & quarantined {email_addr}: {e}"})
+            except Exception as e:
+                errors.append({"id": ujid, "error": str(e)})
+                break
+    finally:
+        if smtp_conn is not None:
+            try:
+                smtp_conn[0].quit()
+            except Exception:
+                pass
     return {"sent": sent, "skipped": skipped, "errors": errors}
 
 
