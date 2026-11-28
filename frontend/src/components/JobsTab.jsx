@@ -100,7 +100,17 @@ export default function JobsTab({
         method: 'POST',
         body: { regions: selectedRegions, role: selectedRole, use_cache_only: useCacheOnly, demo },
       })
-      onNotify(`Matched ${res.added} new job(s) for your profile.`, 'ok')
+      const diag = res.diagnostics || {}
+      if (res.added > 0) {
+        onNotify(`Matched ${res.added} new job(s) for your profile.`, 'ok')
+      } else if ((diag.catalog_checked || 0) > 0) {
+        const locHint = (diag.active_location_filter || []).length
+          ? ` (Location filter [${diag.active_location_filter.join(', ')}] skipped ${diag.skipped_location_or_exclude || 0}; Min Score ${diag.min_score} skipped ${diag.skipped_min_score || 0})`
+          : ` (${diag.skipped_location_or_exclude || 0} excluded, ${diag.skipped_min_score || 0} below Min Score ${diag.min_score})`
+        onNotify(`Checked ${diag.catalog_checked} jobs, 0 new matches${locHint}.`, 'warn')
+      } else {
+        onNotify('0 live jobs returned for this filter. Try clearing Regions/Role or click "Partner Leads".', 'warn')
+      }
       await onReload()
     } catch (e) {
       onNotify(e.message, 'err')

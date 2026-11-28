@@ -103,14 +103,24 @@ export default function DashboardTab({
 
   const dailyPct = Math.min(100, Math.round(((stats?.applied_today || 0) / Math.max(1, stats?.max_per_day || 25)) * 100))
 
-  async function handleQuickFetch(cacheOnly = false) {
-    setBusy(cacheOnly ? 'cache' : 'fetch')
+  async function handleQuickFetch(cacheOnly = false, demo = false) {
+    setBusy(demo ? 'demo' : cacheOnly ? 'cache' : 'fetch')
     try {
       const res = await apiFetch('/api/jobs/fetch', {
         method: 'POST',
-        body: { use_cache_only: cacheOnly },
+        body: { use_cache_only: cacheOnly, demo },
       })
-      onNotify(`Matched ${res.added} new job(s) for your profile.`, 'ok')
+      const diag = res.diagnostics || {}
+      if (res.added > 0) {
+        onNotify(`Matched ${res.added} new job(s) for your profile.`, 'ok')
+      } else if ((diag.catalog_checked || 0) > 0) {
+        const locHint = (diag.active_location_filter || []).length
+          ? ` (Location filter [${diag.active_location_filter.join(', ')}] skipped ${diag.skipped_location_or_exclude || 0}; Min Score ${diag.min_score} skipped ${diag.skipped_min_score || 0})`
+          : ` (${diag.skipped_location_or_exclude || 0} excluded, ${diag.skipped_min_score || 0} below Min Score ${diag.min_score})`
+        onNotify(`Scanned ${diag.catalog_checked} jobs, 0 new matches${locHint}.`, 'warn')
+      } else {
+        onNotify('No new live jobs returned from boards right now. Try "Partner Leads" in Jobs or "Load Demo Jobs".', 'warn')
+      }
       await onReloadAll()
     } catch (e) {
       onNotify(e.message, 'err')
@@ -279,9 +289,17 @@ export default function DashboardTab({
           {topRecommended.length === 0 ? (
             <div style={{ padding: '24px 12px', textAlign: 'center', color: 'var(--muted)' }}>
               <p style={{ marginTop: 0 }}>No queued matches yet. Scan global &amp; MNC job boards to populate your feed.</p>
-              <button type="button" className="btn primary" disabled={!!busy} onClick={() => handleQuickFetch(false)}>
-                <RefreshCw size={14} /> Find Live Jobs
-              </button>
+              <div style={{ display: 'flex', gap: 8, justifyContent: 'center', flexWrap: 'wrap' }}>
+                <button type="button" className="btn primary" disabled={!!busy} onClick={() => handleQuickFetch(false, false)}>
+                  <RefreshCw size={14} /> {busy === 'fetch' ? 'Scanning...' : 'Find Live Jobs'}
+                </button>
+                <button type="button" className="btn" disabled={!!busy} onClick={() => onNavigateTab('jobs')}>
+                  Go to Jobs &amp; Partner Leads
+                </button>
+                <button type="button" className="btn" disabled={!!busy} onClick={() => handleQuickFetch(false, true)}>
+                  Load Demo Jobs
+                </button>
+              </div>
             </div>
           ) : (
             <div className="rec-list">

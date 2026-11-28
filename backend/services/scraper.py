@@ -2,7 +2,7 @@ import json
 import re
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import date, datetime
 
 from sqlalchemy.orm import Session
@@ -117,9 +117,9 @@ def _http_get_text(url: str, headers: dict | None = None, timeout: int = 20) -> 
 
 def _src_remotive(queries: list[str], **_):
     seen = {}
-    for q in queries[:6]:
+    for q in queries[:3]:
         try:
-            data = http_json("https://remotive.com/api/remote-jobs?search=" + urllib.parse.quote(q))
+            data = http_json("https://remotive.com/api/remote-jobs?search=" + urllib.parse.quote(q), timeout=15)
         except Exception:
             continue
         for j in data.get("jobs", []):
@@ -269,10 +269,10 @@ def _src_infopark(queries: list[str], exclude: list[str] | None = None, **_):
                 row["location"] = campus_loc
                 candidates.setdefault(row["url"], row)
             page_nums = [int(p) for p in re.findall(r"page=(\d+)", first_html)]
-            max_page = min(max(page_nums, default=1), 15)
+            max_page = min(max(page_nums, default=1), 5)
             if max_page > 1:
-                with ThreadPoolExecutor(max_workers=6) as pool:
-                    for page_rows in pool.map(lambda p: _parse_infopark_rows(_http_get_text(f"{campus_url}?page={p}")), range(2, max_page + 1)):
+                with ThreadPoolExecutor(max_workers=5) as pool:
+                    for page_rows in pool.map(lambda p: _parse_infopark_rows(_http_get_text(f"{campus_url}?page={p}", timeout=12)), range(2, max_page + 1)):
                         for row in page_rows:
                             row["location"] = campus_loc
                             candidates.setdefault(row["url"], row)
@@ -305,15 +305,15 @@ def _src_infopark(queries: list[str], exclude: list[str] | None = None, **_):
         )
 
     with ThreadPoolExecutor(max_workers=10) as pool:
-        return list(pool.map(_detail, filtered[:180]))
+        return list(pool.map(_detail, filtered[:45]))
 
 
 def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
     import html
     excl = [x.lower() for x in (exclude or [])]
     title_words = {w.lower() for q in queries for w in q.split() if len(w) > 1} | _INFOPARK_IT_WORDS
-    first_page = json.loads(_http_get_text("https://technopark.in/api/paginated-jobs?page=1&search=&type="))
-    last_page = min(int(first_page.get("last_page", 1)), 15)
+    first_page = json.loads(_http_get_text("https://technopark.in/api/paginated-jobs?page=1&search=&type=", timeout=15))
+    last_page = min(int(first_page.get("last_page", 1)), 5)
     raw_jobs = list(first_page.get("data", []))
     if last_page > 1:
         with ThreadPoolExecutor(max_workers=6) as pool:
@@ -356,7 +356,7 @@ def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
         )
 
     with ThreadPoolExecutor(max_workers=10) as pool:
-        return list(pool.map(_detail, candidates[:150]))
+        return list(pool.map(_detail, candidates[:45]))
 
 
 def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
@@ -401,7 +401,7 @@ def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, candidates[:80]))
+        return list(pool.map(_detail, candidates[:40]))
 
 
 def _src_weworkremotely(**_):
@@ -511,82 +511,96 @@ def _src_hn_hiring(**_):
 
 def _src_greenhouse(ats_boards: dict | None = None, **_):
     slugs = (ats_boards or {}).get("greenhouse") or ["gitlab", "stripe", "figma", "postman", "databricks", "cloudflare", "datadog", "airbnb", "discord"]
-    out = []
-    for slug in slugs[:15]:
-        clean = str(slug).strip().lower()
-        if not clean:
-            continue
+    clean_slugs = [str(s).strip().lower() for s in slugs[:12] if str(s).strip()]
+
+    def _board(clean: str):
+        items = []
         try:
-            data = http_json(f"https://boards-api.greenhouse.io/v1/boards/{urllib.parse.quote(clean)}/jobs?content=true", timeout=15)
+            data = http_json(f"https://boards-api.greenhouse.io/v1/boards/{urllib.parse.quote(clean)}/jobs?content=true", timeout=12)
+            for j in (data.get("jobs") or [])[:40]:
+                loc = (j.get("location") or {}).get("name") or ""
+                items.append(dict(
+                    source="greenhouse",
+                    ext_id=f"{clean}-{j.get('id')}",
+                    title=j.get("title") or "",
+                    company=j.get("company_name") or clean.capitalize(),
+                    location=loc,
+                    url=j.get("absolute_url") or "",
+                    description=strip_html(j.get("content") or ""),
+                    posted=str(j.get("updated_at") or j.get("first_published") or ""),
+                ))
         except Exception:
-            continue
-        for j in (data.get("jobs") or [])[:80]:
-            loc = (j.get("location") or {}).get("name") or ""
-            out.append(dict(
-                source="greenhouse",
-                ext_id=f"{clean}-{j.get('id')}",
-                title=j.get("title") or "",
-                company=j.get("company_name") or clean.capitalize(),
-                location=loc,
-                url=j.get("absolute_url") or "",
-                description=strip_html(j.get("content") or ""),
-                posted=str(j.get("updated_at") or j.get("first_published") or ""),
-            ))
+            pass
+        return items
+
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_board, clean_slugs):
+            out.extend(batch)
     return out
 
 
 def _src_lever(ats_boards: dict | None = None, **_):
     slugs = (ats_boards or {}).get("lever") or ["spotify", "palantir"]
-    out = []
-    for slug in slugs[:15]:
-        clean = str(slug).strip().lower()
-        if not clean:
-            continue
+    clean_slugs = [str(s).strip().lower() for s in slugs[:12] if str(s).strip()]
+
+    def _board(clean: str):
+        items_out = []
         try:
-            items = http_json(f"https://api.lever.co/v0/postings/{urllib.parse.quote(clean)}?mode=json", timeout=15)
+            items = http_json(f"https://api.lever.co/v0/postings/{urllib.parse.quote(clean)}?mode=json", timeout=12)
+            if isinstance(items, list):
+                for j in items[:40]:
+                    cats = j.get("categories") or {}
+                    loc = cats.get("location") or ", ".join(cats.get("allLocations") or []) or j.get("workplaceType") or ""
+                    items_out.append(dict(
+                        source="lever",
+                        ext_id=f"{clean}-{j.get('id')}",
+                        title=j.get("text") or "",
+                        company=clean.capitalize(),
+                        location=loc,
+                        url=j.get("hostedUrl") or j.get("applyUrl") or "",
+                        description=strip_html(j.get("description") or j.get("descriptionPlain") or ""),
+                        posted=str(j.get("createdAt") or ""),
+                    ))
         except Exception:
-            continue
-        if not isinstance(items, list):
-            continue
-        for j in items[:80]:
-            cats = j.get("categories") or {}
-            loc = cats.get("location") or ", ".join(cats.get("allLocations") or []) or j.get("workplaceType") or ""
-            out.append(dict(
-                source="lever",
-                ext_id=f"{clean}-{j.get('id')}",
-                title=j.get("text") or "",
-                company=clean.capitalize(),
-                location=loc,
-                url=j.get("hostedUrl") or j.get("applyUrl") or "",
-                description=strip_html(j.get("description") or j.get("descriptionPlain") or ""),
-                posted=str(j.get("createdAt") or ""),
-            ))
+            pass
+        return items_out
+
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_board, clean_slugs):
+            out.extend(batch)
     return out
 
 
 def _src_ashby(ats_boards: dict | None = None, **_):
     slugs = (ats_boards or {}).get("ashby") or ["linear", "ramp"]
-    out = []
-    for slug in slugs[:15]:
-        clean = str(slug).strip().lower()
-        if not clean:
-            continue
+    clean_slugs = [str(s).strip().lower() for s in slugs[:12] if str(s).strip()]
+
+    def _board(clean: str):
+        items_out = []
         try:
-            data = http_json(f"https://api.ashbyhq.com/posting-api/job-board/{urllib.parse.quote(clean)}", timeout=15)
+            data = http_json(f"https://api.ashbyhq.com/posting-api/job-board/{urllib.parse.quote(clean)}", timeout=12)
+            for j in (data.get("jobs") or [])[:40]:
+                loc = j.get("location") or ("Remote" if j.get("isRemote") else "")
+                items_out.append(dict(
+                    source="ashby",
+                    ext_id=f"{clean}-{j.get('id')}",
+                    title=j.get("title") or "",
+                    company=clean.capitalize(),
+                    location=loc,
+                    url=j.get("jobUrl") or j.get("applyUrl") or "",
+                    description=j.get("descriptionPlain") or strip_html(j.get("descriptionHtml") or ""),
+                    posted=str(j.get("publishedAt") or ""),
+                ))
         except Exception:
-            continue
-        for j in (data.get("jobs") or [])[:80]:
-            loc = j.get("location") or ("Remote" if j.get("isRemote") else "")
-            out.append(dict(
-                source="ashby",
-                ext_id=f"{clean}-{j.get('id')}",
-                title=j.get("title") or "",
-                company=clean.capitalize(),
-                location=loc,
-                url=j.get("jobUrl") or j.get("applyUrl") or "",
-                description=j.get("descriptionPlain") or strip_html(j.get("descriptionHtml") or ""),
-                posted=str(j.get("publishedAt") or ""),
-            ))
+            pass
+        return items_out
+
+    out = []
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        for batch in pool.map(_board, clean_slugs):
+            out.extend(batch)
     return out
 
 
@@ -680,7 +694,7 @@ def _src_smartrecruiters(ats_boards: dict | None = None, queries: list[str] | No
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, raw_candidates[:60]))
+        return list(pool.map(_detail, raw_candidates[:25]))
 
 
 def _parse_workday_base(board_url: str):
@@ -749,7 +763,7 @@ def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = Non
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, candidates[:60]))
+        return list(pool.map(_detail, candidates[:25]))
 
 
 def _src_jsearch(queries: list[str], secrets_dict: dict | None = None, locations: list[str] | None = None, **_):
@@ -844,32 +858,49 @@ SOURCES = {
 }
 
 
+def _clean_str(val, max_len: int | None = None) -> str:
+    s = str(val or "").replace("\x00", "").strip()
+    return s[:max_len] if max_len is not None else s
+
+
 def _upsert_listing(db: Session, item: dict) -> JobListing:
-    src = (item.get("source") or "unknown")[:50]
-    ext_id = str(item.get("ext_id") or "")[:255]
+    src = _clean_str(item.get("source") or "unknown", 50)
+    ext_id = _clean_str(item.get("ext_id"), 255)
     existing = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id).first()
-    email_val = (item.get("email") or find_email_in_text(item.get("description", ""))).strip()
+    desc_clean = _clean_str(item.get("description"))
+    raw_email = _clean_str(item.get("email") or find_email_in_text(desc_clean), 255)
+    title_val = _clean_str(item.get("title"), 300)
+    company_val = _clean_str(item.get("company"), 200)
+    loc_val = _clean_str(item.get("location"), 250)
+    url_val = _clean_str(item.get("url"))
+    posted_val = _clean_str(item.get("posted"), 100)
     if existing:
-        existing.title = item.get("title") or existing.title
-        existing.company = item.get("company") or existing.company
-        existing.location = item.get("location") or existing.location
-        existing.url = item.get("url") or existing.url
-        if item.get("description"):
-            existing.description = item["description"]
-        if email_val and not existing.email:
-            existing.email = email_val
+        if title_val:
+            existing.title = title_val
+        if company_val:
+            existing.company = company_val
+        if loc_val:
+            existing.location = loc_val
+        if url_val:
+            existing.url = url_val
+        if desc_clean:
+            existing.description = desc_clean
+        if raw_email and not existing.email:
+            existing.email = raw_email
+        if posted_val and not existing.posted:
+            existing.posted = posted_val
         existing.fetched_at = utcnow()
         return existing
     listing = JobListing(
         source=src,
         ext_id=ext_id,
-        title=(item.get("title") or "")[:300],
-        company=(item.get("company") or "")[:200],
-        location=(item.get("location") or "")[:250],
-        url=item.get("url") or "",
-        description=item.get("description") or "",
-        posted=str(item.get("posted") or "")[:100],
-        email=email_val[:255],
+        title=title_val,
+        company=company_val,
+        location=loc_val,
+        url=url_val,
+        description=desc_clean,
+        posted=posted_val,
+        email=raw_email,
     )
     db.add(listing)
     db.flush()
@@ -980,19 +1011,30 @@ def fetch_and_score_for_user(
 
         fetched_batches = []
         valid_sources = [n for n in enabled if n in SOURCES]
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for name, raw_items, err in pool.map(_fetch_one, valid_sources):
-                if err:
-                    source_stats[name] = f"error: {err}"
-                else:
-                    fetched_batches.append((name, raw_items))
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            fut_map = {pool.submit(_fetch_one, name): name for name in valid_sources}
+            try:
+                for fut in as_completed(fut_map, timeout=38):
+                    name, raw_items, err = fut.result()
+                    if err:
+                        source_stats[name] = f"error: {err}"
+                    else:
+                        fetched_batches.append((name, raw_items))
+            except FuturesTimeoutError:
+                for fut, name in fut_map.items():
+                    if not fut.done():
+                        source_stats[name] = "timed_out"
 
+        fetched_seen_keys = set()
         with db_write_lock:
             for name, raw_items in fetched_batches:
                 cnt = 0
                 for item in raw_items:
-                    if not item.get("ext_id"):
+                    raw_ext = _clean_str(item.get("ext_id"), 255)
+                    raw_src = _clean_str(item.get("source") or name or "unknown", 50)
+                    if not raw_ext or (raw_src, raw_ext) in fetched_seen_keys:
                         continue
+                    fetched_seen_keys.add((raw_src, raw_ext))
                     listing = _upsert_listing(db, item)
                     catalog_listings.append(listing)
                     cnt += 1
@@ -1017,6 +1059,8 @@ def fetch_and_score_for_user(
     sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
 
     added = 0
+    skipped_location = 0
+    skipped_score = 0
     new_user_jobs: list[tuple[UserJob, JobListing, list[str]]] = []
     with db_write_lock:
         for listing in by_id.values():
@@ -1035,7 +1079,11 @@ def fetch_and_score_for_user(
             else:
                 loc_check = region_locs
             sc, matched, exp_label = score_job(j_dict, skills, score_titles, exclude, loc_check, max_exp=max_exp)
-            if sc is None or sc < min_score:
+            if sc is None:
+                skipped_location += 1
+                continue
+            if sc < min_score:
+                skipped_score += 1
                 continue
             uj = UserJob(
                 user_id=user_id,
@@ -1074,6 +1122,14 @@ def fetch_and_score_for_user(
         "sources": source_stats,
         "regions": sel_regions,
         "role": clean_role,
+        "diagnostics": {
+            "catalog_checked": len(by_id),
+            "fetched_fresh": len(catalog_listings),
+            "skipped_location_or_exclude": skipped_location,
+            "skipped_min_score": skipped_score,
+            "active_location_filter": loc_check if 'loc_check' in locals() else region_locs,
+            "min_score": min_score,
+        },
     }
 
 
