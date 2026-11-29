@@ -193,11 +193,21 @@ def auto_fill_application_form(
                 if is_linkedin:
                     user_data_dir = DATA_DIR / "chrome_profile"
                     user_data_dir.mkdir(parents=True, exist_ok=True)
-                    context = p.chromium.launch_persistent_context(str(user_data_dir), headless=False)
+                    try:
+                        context = p.chromium.launch_persistent_context(
+                            str(user_data_dir),
+                            channel="chrome",
+                            headless=False,
+                        )
+                    except Exception:
+                        context = p.chromium.launch_persistent_context(str(user_data_dir), headless=False)
                     browser = None
                     page = context.pages[0] if context.pages else context.new_page()
                 else:
-                    browser = p.chromium.launch(headless=headless)
+                    try:
+                        browser = p.chromium.launch(channel="chrome", headless=headless)
+                    except Exception:
+                        browser = p.chromium.launch(headless=headless)
                     context = browser.new_context()
                     page = context.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
