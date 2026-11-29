@@ -46,10 +46,19 @@ export default function JobsTab({
     onConsumeIntent?.()
   }, [initialJobId, initialStatusFilter])
 
+  const captchaCount = useMemo(
+    () => jobs.filter((j) => j.status === 'new' && /captcha/i.test(j.notes || '')).length,
+    [jobs],
+  )
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase()
     return jobs.filter((j) => {
-      if (statusFilter !== 'all' && j.status !== statusFilter) return false
+      if (statusFilter === 'captcha') {
+        if (j.status !== 'new' || !/captcha/i.test(j.notes || '')) return false
+      } else if (statusFilter !== 'all' && j.status !== statusFilter) {
+        return false
+      }
       if (Number(j.score || 0) < Number(minScore || 0)) return false
       if (q) {
         const hay = `${j.title} ${j.company} ${j.location} ${(j.matched || []).join(' ')} ${j.source}`.toLowerCase()
@@ -329,8 +338,9 @@ export default function JobsTab({
           />
         </div>
 
-        <select className="input" style={{ width: 140 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+        <select className="input" style={{ width: 170 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           <option value="new">New Queue</option>
+          <option value="captcha">CAPTCHA / Auto-Fill ({captchaCount})</option>
           <option value="applied">Applied</option>
           <option value="interview">Interview</option>
           <option value="offer">Offer</option>
@@ -338,6 +348,16 @@ export default function JobsTab({
           <option value="skip">Skipped</option>
           <option value="all">All Statuses</option>
         </select>
+        {captchaCount > 0 && (
+          <button
+            type="button"
+            className={`btn ${statusFilter === 'captcha' ? 'amber' : ''}`}
+            onClick={() => setStatusFilter((cur) => (cur === 'captcha' ? 'new' : 'captcha'))}
+            title="Show only jobs where Autopilot pre-filled fields but stopped for CAPTCHA"
+          >
+            CAPTCHA Ready ({captchaCount})
+          </button>
+        )}
 
         <select className="input" style={{ width: 150 }} value={selectedRole} onChange={(e) => setSelectedRole(e.target.value)}>
           <option value="">All Roles</option>
@@ -473,6 +493,9 @@ export default function JobsTab({
                       <span className={`pill ${j.tz_window === 'morning' ? 'high' : (j.tz_window === 'business' || j.tz_window === 'saturday_open') ? 'mid' : ''}`}>{j.tz_badge}</span>
                       {j.workweek_type === 'weekend_ok' && <span className="pill mid">Sat / 6-Day OK</span>}
                       {j.email ? <span className="pill high"><Mail size={11} /> Email</span> : <span className="pill warn">Web Apply</span>}
+                      {/captcha/i.test(j.notes || '') && j.status === 'new' && (
+                        <span className="pill mid">CAPTCHA · Auto-Fill Ready</span>
+                      )}
                       {j.replied_at && <span className="pill high">Replied</span>}
                     </div>
                   </div>
