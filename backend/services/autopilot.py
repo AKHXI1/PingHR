@@ -75,11 +75,13 @@ class UserAutopilotWorker:
     def status(self) -> dict:
         with self._lock:
             is_alive = self._thread is not None and self._thread.is_alive()
+            is_running = is_alive and not self._stop_event.is_set()
             db = SessionLocal()
             try:
                 st = self._ensure_state(db)
                 return {
-                    "running": is_alive,
+                    "running": is_running,
+                    "stopping": is_alive and self._stop_event.is_set(),
                     "cycle_running": self._cycle_running,
                     "interval_min": st.interval_min,
                     "max_per_cycle": st.max_per_cycle,
@@ -87,7 +89,7 @@ class UserAutopilotWorker:
                     "role": st.role,
                     "weekend_policy": getattr(st, "weekend_policy", "smart") or "smart",
                     "last_run": st.last_run,
-                    "next_run": st.next_run if is_alive else "",
+                    "next_run": st.next_run if is_running else "",
                     "last_stats": json.loads(st.last_stats_json or "{}"),
                     "logs": json.loads(st.logs_json or "[]")[-50:],
                 }
@@ -122,6 +124,10 @@ class UserAutopilotWorker:
                 db.close()
 
             if self._thread is not None and self._thread.is_alive():
+                was_stopping = self._stop_event.is_set()
+                self._stop_event.clear()
+                if was_stopping:
+                    self.log("AUTOPILOT", "Resumed 24/7 loop.")
                 return self.status()
             self._stop_event.clear()
             self._thread = threading.Thread(target=self._loop, daemon=True, name=f"autopilot-u{self.user_id}")
@@ -251,7 +257,7 @@ class UserAutopilotWorker:
             except Exception as e:
                 self.log("SCOUT", f"Fetch note: {e}")
 
-            if not has_send:
+            if self._stop_event.is_set() or not has_send:
                 st.last_stats_json = json.dumps(stats)
                 safe_commit(db)
                 return stats
@@ -304,6 +310,10 @@ class UserAutopilotWorker:
                 pass
 
             # Step 3: Select candidates prioritized by HR timezone
+            if self._stop_event.is_set():
+                st.last_stats_json = json.dumps(stats)
+                safe_commit(db)
+                return stats
             max_day = int(profile.max_per_day or 25)
             rem = max(0, max_day - applied_today_count(db, self.user_id))
             if rem <= 0:
