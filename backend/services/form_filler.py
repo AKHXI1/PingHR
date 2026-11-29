@@ -185,7 +185,7 @@ def auto_fill_application_form(
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 page.wait_for_timeout(1200)
 
-                # If this is a job description page with an inline/next-step Apply button (e.g. Lever/Greenhouse), click it once
+                # If this is a job description page with an inline/next-step Apply button (e.g. Lever/Greenhouse/Ashby), click or follow it once
                 try:
                     has_email_inp = page.locator('input[type="email"], input[name*="email" i]').count() > 0
                     if not has_email_inp:
@@ -194,10 +194,16 @@ def auto_fill_application_form(
                             'button:has-text("Apply for this job")',
                             'a:has-text("Apply now")',
                             'button:has-text("Apply now")',
+                            'a:has-text("Apply for Job")',
+                            'button:has-text("Apply")',
                         ):
                             btn = page.locator(btn_sel).first
                             if btn.count() > 0 and btn.is_visible():
-                                btn.click()
+                                href = btn.get_attribute("href") if btn.evaluate("el => el.tagName.toLowerCase()") == "a" else None
+                                if href and href.startswith(("http://", "https://")):
+                                    page.goto(href, wait_until="domcontentloaded", timeout=20000)
+                                else:
+                                    btn.click()
                                 page.wait_for_timeout(1500)
                                 break
                 except Exception:

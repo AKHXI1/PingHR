@@ -450,7 +450,12 @@ class UserAutopilotWorker:
                         (uj, listing) for uj, listing in web_candidates
                         if any(rk in (listing.title or "").lower() for rk in role_kws)
                     ]
-                for uj, listing in web_candidates[: min(2, rem_after_email)]:
+                _DIRECT_ATS_PRIORITY = {"greenhouse": 3, "lever": 3, "ashby": 3, "smartrecruiters": 2}
+                web_candidates.sort(
+                    key=lambda item: (_DIRECT_ATS_PRIORITY.get(item[1].source, 0), float(item[0].score or 0)),
+                    reverse=True,
+                )
+                for uj, listing in web_candidates[: min(max_cycle, rem_after_email)]:
                     if self._stop_event.is_set():
                         break
                     kit = build_applicant_kit(user_row, profile, uj, listing)
