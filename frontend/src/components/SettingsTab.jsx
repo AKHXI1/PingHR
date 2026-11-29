@@ -5,7 +5,7 @@ import { apiFetch } from '../api'
 const ALL_SOURCES = [
   'remotive', 'remoteok', 'arbeitnow', 'jobicy', 'weworkremotely', 'himalayas', 'workingnomads', 'hn_hiring',
   'greenhouse', 'lever', 'ashby', 'smartrecruiters', 'workday',
-  'infopark', 'technopark', 'cyberpark', 'adzuna', 'jsearch', 'jooble', 'partners',
+  'infopark', 'technopark', 'cyberpark', 'adzuna', 'jsearch', 'jooble', 'linkedin', 'partners',
 ]
 
 const PREMIUM_SOURCES = new Set(['workday', 'smartrecruiters', 'greenhouse', 'lever', 'ashby'])

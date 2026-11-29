@@ -39,22 +39,23 @@ ALL_SOURCES = (
     "adzuna",
     "jsearch",
     "jooble",
+    "linkedin",
     "partners",
 )
 
 REGION_DEFS = {
-    "kochi": {"label": "Kochi (Infopark)", "keywords": ["kochi", "infopark", "ernakulam", "kakkanad"], "sources": ["infopark", "jsearch", "jooble"]},
-    "trivandrum": {"label": "Trivandrum (Technopark)", "keywords": ["trivandrum", "thiruvananthapuram", "technopark"], "sources": ["technopark", "jsearch", "jooble"]},
-    "kozhikode": {"label": "Kozhikode (CyberPark)", "keywords": ["kozhikode", "calicut", "cyberpark"], "sources": ["cyberpark", "jsearch", "jooble"]},
-    "bengaluru": {"label": "Bengaluru", "keywords": ["bengaluru", "bangalore"], "sources": ["adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "arbeitnow", "remotive"], "adzuna_where": "Bengaluru"},
-    "chennai": {"label": "Chennai", "keywords": ["chennai"], "sources": ["adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Chennai"},
-    "hyderabad": {"label": "Hyderabad", "keywords": ["hyderabad"], "sources": ["adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Hyderabad"},
-    "pune_mumbai_ncr": {"label": "Pune / Mumbai / Delhi", "keywords": ["pune", "mumbai", "delhi", "ncr", "noida", "gurgaon", "gurugram"], "sources": ["adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"]},
-    "uae_gulf": {"label": "UAE / Saudi / Gulf", "keywords": ["uae", "dubai", "emirates", "abu dhabi", "saudi", "riyadh", "qatar", "oman"], "sources": ["jsearch", "jooble", "workday", "smartrecruiters", "jobicy", "remotive", "remoteok", "himalayas"]},
-    "europe_uk": {"label": "Europe / UK", "keywords": ["switzerland", "germany", "united kingdom", "uk", "london", "netherlands", "belgium", "france", "europe"], "sources": ["arbeitnow", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "jobicy", "remotive", "weworkremotely", "himalayas"]},
-    "north_america": {"label": "USA / Canada", "keywords": ["united states", "usa", "canada", "north america"], "sources": ["jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "remotive", "remoteok", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring"]},
-    "apac": {"label": "Singapore / Australia", "keywords": ["singapore", "australia", "apac"], "sources": ["jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "remotive", "remoteok", "jobicy", "himalayas"]},
-    "remote": {"label": "Remote / Worldwide", "keywords": ["remote", "worldwide", "anywhere", "homeoffice", "global", "work from home"], "sources": ["remotive", "remoteok", "arbeitnow", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring", "greenhouse", "lever", "ashby", "workday", "smartrecruiters", "jsearch", "jooble"]},
+    "kochi": {"label": "Kochi (Infopark)", "keywords": ["kochi", "infopark", "ernakulam", "kakkanad"], "sources": ["infopark", "linkedin", "jsearch", "jooble"]},
+    "trivandrum": {"label": "Trivandrum (Technopark)", "keywords": ["trivandrum", "thiruvananthapuram", "technopark"], "sources": ["technopark", "linkedin", "jsearch", "jooble"]},
+    "kozhikode": {"label": "Kozhikode (CyberPark)", "keywords": ["kozhikode", "calicut", "cyberpark"], "sources": ["cyberpark", "linkedin", "jsearch", "jooble"]},
+    "bengaluru": {"label": "Bengaluru", "keywords": ["bengaluru", "bangalore"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "arbeitnow", "remotive"], "adzuna_where": "Bengaluru"},
+    "chennai": {"label": "Chennai", "keywords": ["chennai"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Chennai"},
+    "hyderabad": {"label": "Hyderabad", "keywords": ["hyderabad"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Hyderabad"},
+    "pune_mumbai_ncr": {"label": "Pune / Mumbai / Delhi", "keywords": ["pune", "mumbai", "delhi", "ncr", "noida", "gurgaon", "gurugram"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"]},
+    "uae_gulf": {"label": "UAE / Saudi / Gulf", "keywords": ["uae", "dubai", "emirates", "abu dhabi", "saudi", "riyadh", "qatar", "oman"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "jobicy", "remotive", "remoteok", "himalayas"]},
+    "europe_uk": {"label": "Europe / UK", "keywords": ["switzerland", "germany", "united kingdom", "uk", "london", "netherlands", "belgium", "france", "europe"], "sources": ["linkedin", "arbeitnow", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "jobicy", "remotive", "weworkremotely", "himalayas"]},
+    "north_america": {"label": "USA / Canada", "keywords": ["united states", "usa", "canada", "north america"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "remotive", "remoteok", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring"]},
+    "apac": {"label": "Singapore / Australia", "keywords": ["singapore", "australia", "apac"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "remotive", "remoteok", "jobicy", "himalayas"]},
+    "remote": {"label": "Remote / Worldwide", "keywords": ["remote", "worldwide", "anywhere", "homeoffice", "global", "work from home"], "sources": ["linkedin", "remotive", "remoteok", "arbeitnow", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring", "greenhouse", "lever", "ashby", "workday", "smartrecruiters", "jsearch", "jooble"]},
 }
 
 ROLE_PRESETS = {
@@ -834,6 +835,66 @@ def _src_demo(**_):
     return json.loads(demo_path.read_text(encoding="utf-8"))
 
 
+def _src_linkedin(queries=None, locations=None, **_):
+    """Fetch public LinkedIn Easy Apply (f_AL=true) job listings."""
+    out = []
+    seen = set()
+    q_list = list(queries or ["software engineer"])[:2]
+    loc_list = list(locations or ["India", "Remote"])[:2]
+    for q in q_list:
+        for loc in loc_list:
+            try:
+                url = (
+                    "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                    f"?keywords={urllib.parse.quote_plus(str(q))}"
+                    f"&location={urllib.parse.quote_plus(str(loc))}"
+                    "&f_TPR=r604800&f_AL=true"
+                )
+                req = urllib.request.Request(
+                    url,
+                    headers={
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                        "Accept-Language": "en-US,en;q=0.9",
+                    },
+                )
+                with urllib.request.urlopen(req, timeout=10) as r:
+                    html_txt = r.read().decode("utf-8", "replace")
+            except Exception:
+                continue
+            for card in html_txt.split("<li>"):
+                m_id = re.search(r"urn:li:jobPosting:(\d+)", card)
+                m_title = re.search(r'class="base-search-card__title[^"]*"[^>]*>(.*?)</h3>', card, re.S)
+                m_comp = re.search(r'class="base-search-card__subtitle[^"]*"[^>]*>(.*?)</h4>', card, re.S)
+                m_loc = re.search(r'class="job-search-card__location[^"]*"[^>]*>(.*?)</span>', card, re.S)
+                m_link = re.search(r'class="base-card__full-link[^"]*"[^>]*href="([^"]+)"', card, re.S)
+                m_date = re.search(r'datetime="([^"]+)"', card)
+                if not m_id or not m_title:
+                    continue
+                jid = m_id.group(1)
+                if jid in seen:
+                    continue
+                seen.add(jid)
+                title = strip_html(m_title.group(1)).strip()
+                company = strip_html(m_comp.group(1)).strip() if m_comp else "Company"
+                jloc = strip_html(m_loc.group(1)).strip() if m_loc else str(loc)
+                jurl = (m_link.group(1).split("?")[0] if m_link else f"https://www.linkedin.com/jobs/view/{jid}")
+                posted = m_date.group(1) if m_date else ""
+                out.append({
+                    "source": "linkedin",
+                    "ext_id": f"li-{jid}",
+                    "title": title,
+                    "company": company,
+                    "location": jloc,
+                    "url": jurl,
+                    "description": f"LinkedIn Easy Apply: {title} at {company} ({jloc}). Query: {q}.",
+                    "posted": posted,
+                    "email": "",
+                })
+                if len(out) >= 25:
+                    return out
+    return out
+
+
 SOURCES = {
     "infopark": _src_infopark,
     "technopark": _src_technopark,
@@ -854,6 +915,7 @@ SOURCES = {
     "adzuna": _src_adzuna,
     "jsearch": _src_jsearch,
     "jooble": _src_jooble,
+    "linkedin": _src_linkedin,
     "demo": _src_demo,
 }
 

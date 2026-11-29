@@ -69,6 +69,7 @@ DEFAULT_ENABLED_SOURCES = [
     "adzuna",
     "jsearch",
     "jooble",
+    "linkedin",
 ]
 
 DEFAULT_ATS_BOARDS = {

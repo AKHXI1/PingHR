@@ -4,6 +4,7 @@ import tempfile
 import threading
 from pathlib import Path
 
+from backend.config import DATA_DIR
 from backend.models import JobListing, User, UserJob, UserProfile
 
 
@@ -177,26 +178,52 @@ def auto_fill_application_form(
 
     def _worker():
         tmp_resume, should_cleanup = _resolve_resume_temp_file(resume_path, resume_blob, resume_filename)
+        is_linkedin = "linkedin.com" in url.lower()
+        if is_linkedin and headless:
+            result_box.update({
+                "ok": False,
+                "supported": True,
+                "submitted": False,
+                "message": "LinkedIn Easy Apply requires manual Auto-Fill (account safety).",
+            })
+            done_evt.set()
+            return
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=headless)
-                context = browser.new_context()
-                page = context.new_page()
+                if is_linkedin:
+                    user_data_dir = DATA_DIR / "chrome_profile"
+                    user_data_dir.mkdir(parents=True, exist_ok=True)
+                    context = p.chromium.launch_persistent_context(str(user_data_dir), headless=False)
+                    browser = None
+                    page = context.pages[0] if context.pages else context.new_page()
+                else:
+                    browser = p.chromium.launch(headless=headless)
+                    context = browser.new_context()
+                    page = context.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
-                page.wait_for_timeout(1200)
+                page.wait_for_timeout(1400)
 
-                # If this is a job description page with an inline/next-step Apply button (e.g. Lever/Greenhouse/Ashby), click or follow it once
+                # If this is a job description page with an inline/next-step Apply button (e.g. LinkedIn Easy Apply/Lever/Greenhouse/Ashby), click or follow it once
                 try:
                     has_email_inp = page.locator('input[type="email"], input[name*="email" i]').count() > 0
                     if not has_email_inp:
-                        for btn_sel in (
-                            'a:has-text("Apply for this job")',
-                            'button:has-text("Apply for this job")',
-                            'a:has-text("Apply now")',
-                            'button:has-text("Apply now")',
-                            'a:has-text("Apply for Job")',
-                            'button:has-text("Apply")',
-                        ):
+                        apply_selectors = (
+                            (
+                                'button.jobs-apply-button',
+                                'button:has-text("Easy Apply")',
+                                'a:has-text("Easy Apply")',
+                            )
+                            if is_linkedin
+                            else (
+                                'a:has-text("Apply for this job")',
+                                'button:has-text("Apply for this job")',
+                                'a:has-text("Apply now")',
+                                'button:has-text("Apply now")',
+                                'a:has-text("Apply for Job")',
+                                'button:has-text("Apply")',
+                            )
+                        )
+                        for btn_sel in apply_selectors:
                             btn = page.locator(btn_sel).first
                             if btn.count() > 0 and btn.is_visible():
                                 href = btn.get_attribute("href") if btn.evaluate("el => el.tagName.toLowerCase()") == "a" else None
@@ -299,7 +326,10 @@ def auto_fill_application_form(
                     except Exception:
                         pass
                 try:
-                    browser.close()
+                    if browser is not None:
+                        browser.close()
+                    else:
+                        context.close()
                 except Exception:
                     pass
         except Exception as e:

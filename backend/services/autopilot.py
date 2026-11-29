@@ -433,6 +433,8 @@ class UserAutopilotWorker:
                         continue
                     if not (listing.url or "").strip() or "[Web-Auto-Apply:" in (uj.notes or ""):
                         continue
+                    if listing.source == "linkedin" or "linkedin.com" in (listing.url or "").lower():
+                        continue
                     rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
                     if rk[0] and rk[1] and rk in recent_role_keys:
                         continue
