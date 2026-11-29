@@ -15,10 +15,11 @@ from backend.services.autopilot import autopilot_manager
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     init_db()
+    autopilot_manager.resume_enabled_workers()
     if ADMIN_PASSWORD_GENERATED:
         print(f"[PingHR] Separate Admin Panel at /admin (username: {ADMIN_USERNAME}; password written to {DATA_DIR / '.admin_password'})")
     yield
-    autopilot_manager.stop_all()
+    autopilot_manager.stop_all(persist_disable=False)
 
 
 app = FastAPI(title="PingHR Multi-User API", version="2.0.0", lifespan=lifespan)

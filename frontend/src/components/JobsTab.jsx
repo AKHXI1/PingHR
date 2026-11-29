@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  CheckSquare, Download, ExternalLink, Mail, RefreshCw, Search, Send,
+  CheckSquare, Copy, Download, ExternalLink, Mail, RefreshCw, Search, Send,
   ShieldCheck, Sparkles, Wand2,
 } from 'lucide-react'
 import { apiFetch } from '../api'
@@ -26,6 +26,7 @@ export default function JobsTab({
   const [selectedIds, setSelectedIds] = useState([])
   const [activeId, setActiveId] = useState(initialJobId || null)
   const [detail, setDetail] = useState(null)
+  const [applyKit, setApplyKit] = useState(null)
   const [subject, setSubject] = useState('')
   const [letter, setLetter] = useState('')
   const [emailOverride, setEmailOverride] = useState('')
@@ -82,6 +83,9 @@ export default function JobsTab({
         setNotes(d.notes || '')
       })
       .catch((e) => onNotify(e.message, 'err'))
+    apiFetch(`/api/jobs/${activeId}/apply-kit`)
+      .then((res) => { if (!cancelled) setApplyKit(res?.kit || null) })
+      .catch(() => { if (!cancelled) setApplyKit(null) })
     return () => { cancelled = true }
   }, [activeId])
 
@@ -226,6 +230,29 @@ export default function JobsTab({
       onNotify(e.message, 'err')
     } finally {
       setBusy('')
+    }
+  }
+
+  async function handleAutoFill() {
+    if (!detail) return
+    setBusy('autofill')
+    try {
+      const res = await apiFetch(`/api/jobs/${detail.id}/auto-fill`, { method: 'POST' })
+      onNotify(res.message || 'Auto-fill finished.', res.ok ? 'ok' : 'warn')
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function copyField(label, value) {
+    if (!value) return onNotify(`No ${label} set in Profile.`, 'warn')
+    try {
+      await navigator.clipboard.writeText(value)
+      onNotify(`Copied ${label} to clipboard.`, 'ok')
+    } catch {
+      onNotify(`Could not copy ${label}.`, 'err')
     }
   }
 
@@ -512,15 +539,54 @@ export default function JobsTab({
                 </div>
                 <div>
                   <label className="field-label">External Application Page</label>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 6 }}>
                     {detail.url ? (
-                      <a className="btn" style={{ width: '100%' }} href={detail.url} target="_blank" rel="noreferrer">
-                        <ExternalLink size={14} /> Open Job Posting
-                      </a>
+                      <>
+                        <a className="btn" style={{ flex: 1 }} href={detail.url} target="_blank" rel="noreferrer">
+                          <ExternalLink size={14} /> Open Job Posting
+                        </a>
+                        <button
+                          type="button"
+                          className="btn amber"
+                          disabled={!!busy}
+                          onClick={handleAutoFill}
+                          title="Open in local Chrome & auto-fill form fields (Playwright)"
+                        >
+                          <Wand2 size={14} /> {busy === 'autofill' ? 'Filling...' : 'Auto-Fill'}
+                        </button>
+                      </>
                     ) : <span className="pill">No external URL</span>}
                   </div>
                 </div>
               </div>
+
+              {detail.url && applyKit && (
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 12, alignItems: 'center' }}>
+                  <span style={{ fontSize: '0.76rem', color: 'var(--muted)', fontWeight: 600 }}>1-Click Copy Kit:</span>
+                  <button type="button" className="btn sm" onClick={() => copyField('Full Name', applyKit.full_name)}>
+                    <Copy size={12} /> Name
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => copyField('Email', applyKit.email)}>
+                    <Copy size={12} /> Email
+                  </button>
+                  <button type="button" className="btn sm" onClick={() => copyField('Phone', applyKit.phone)}>
+                    <Copy size={12} /> Phone
+                  </button>
+                  {applyKit.linkedin && (
+                    <button type="button" className="btn sm" onClick={() => copyField('LinkedIn', applyKit.linkedin)}>
+                      <Copy size={12} /> LinkedIn
+                    </button>
+                  )}
+                  {applyKit.github && (
+                    <button type="button" className="btn sm" onClick={() => copyField('GitHub', applyKit.github)}>
+                      <Copy size={12} /> GitHub
+                    </button>
+                  )}
+                  <button type="button" className="btn sm" onClick={() => copyField('Cover Letter', letter || applyKit.cover_letter)}>
+                    <Copy size={12} /> Cover Letter
+                  </button>
+                </div>
+              )}
 
               <div className="field">
                 <label className="field-label">Email Subject</label>

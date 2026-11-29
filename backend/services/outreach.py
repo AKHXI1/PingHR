@@ -166,6 +166,54 @@ def extract_emails_from_html(raw_html: str) -> list[str]:
     return sorted(found, key=_score_email, reverse=True)
 
 
+_SKIP_CRAWL_HOSTS = (
+    "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
+    "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
+    "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
+    "weworkremotely.com", "himalayas.app",
+)
+
+
+def discover_and_assign_hr_email(
+    db: Session,
+    user_id: int,
+    uj: UserJob,
+    listing: JobListing,
+    excluded_domains: list[str] | None = None,
+    check_mx: bool = True,
+    mark_attempted: bool = False,
+) -> str:
+    """Crawl a job listing's website for a deliverable HR email and assign it."""
+    url = (listing.url or "").strip()
+    if not url:
+        return ""
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if any(skip in host for skip in _SKIP_CRAWL_HOSTS):
+        if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
+            uj.notes = ((uj.notes or "") + " [Email-Probe: ats-portal]").strip()
+            safe_commit(db)
+        return ""
+    found = find_emails_for_website(url)
+    picked = ""
+    for cand in found:
+        ok, _ = verify_email_deliverability(
+            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx
+        )
+        if ok:
+            picked = cand
+            break
+    if picked:
+        uj.email_override = picked
+        if not listing.email:
+            listing.email = picked
+        safe_commit(db)
+        return picked
+    if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
+        uj.notes = ((uj.notes or "") + " [Email-Probe: none]").strip()
+        safe_commit(db)
+    return ""
+
+
 def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
     if not base_url:
         return []
@@ -186,6 +234,54 @@ def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
         except Exception:
             continue
     return sorted(found, key=_score_email, reverse=True)
+
+
+_SKIP_CRAWL_HOSTS = (
+    "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
+    "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
+    "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
+    "weworkremotely.com", "himalayas.app",
+)
+
+
+def discover_and_assign_hr_email(
+    db: Session,
+    user_id: int,
+    uj: UserJob,
+    listing: JobListing,
+    excluded_domains: list[str] | None = None,
+    check_mx: bool = True,
+    mark_attempted: bool = False,
+) -> str:
+    """Crawl a job listing's website for a deliverable HR email and assign it."""
+    url = (listing.url or "").strip()
+    if not url:
+        return ""
+    host = (urllib.parse.urlparse(url).netloc or "").lower()
+    if any(skip in host for skip in _SKIP_CRAWL_HOSTS):
+        if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
+            uj.notes = ((uj.notes or "") + " [Email-Probe: ats-portal]").strip()
+            safe_commit(db)
+        return ""
+    found = find_emails_for_website(url)
+    picked = ""
+    for cand in found:
+        ok, _ = verify_email_deliverability(
+            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx
+        )
+        if ok:
+            picked = cand
+            break
+    if picked:
+        uj.email_override = picked
+        if not listing.email:
+            listing.email = picked
+        safe_commit(db)
+        return picked
+    if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
+        uj.notes = ((uj.notes or "") + " [Email-Probe: none]").strip()
+        safe_commit(db)
+    return ""
 
 
 # ----------------------------------------------------------------- timezone radar

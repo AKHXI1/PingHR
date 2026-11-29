@@ -10,6 +10,7 @@ from backend.services.outreach import (
     applied_today_count,
     apply_user_jobs_batch,
     check_user_replies,
+    discover_and_assign_hr_email,
     extract_domain,
     get_region_schedule_info,
 )
@@ -104,6 +105,7 @@ class UserAutopilotWorker:
                     st.role = str(role or "").strip()
                 if weekend_policy in ("smart", "pause_all", "allow_all"):
                     st.weekend_policy = weekend_policy
+                st.enabled = True
                 db.commit()
                 cfg_snap = (
                     st.interval_min,
@@ -126,7 +128,7 @@ class UserAutopilotWorker:
             )
             return self.status()
 
-    def stop(self) -> dict:
+    def stop(self, persist_disable: bool = True) -> dict:
         with self._lock:
             was_running = self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set()
             self._stop_event.set()
@@ -134,6 +136,8 @@ class UserAutopilotWorker:
             try:
                 st = self._ensure_state(db)
                 st.next_run = ""
+                if persist_disable:
+                    st.enabled = False
                 db.commit()
             finally:
                 db.close()
@@ -154,6 +158,7 @@ class UserAutopilotWorker:
                     st.max_per_cycle = max(1, min(20, int(max_per_cycle)))
                 if weekend_policy in ("smart", "pause_all", "allow_all"):
                     st.weekend_policy = weekend_policy
+                st.enabled = True
                 db.commit()
             finally:
                 db.close()
@@ -246,6 +251,42 @@ class UserAutopilotWorker:
                 st.last_stats_json = json.dumps(stats)
                 safe_commit(db)
                 return stats
+
+            # Step 2b: Auto-discover HR emails for up to 5 URL-only queued jobs
+            excluded_domains = json.loads(profile.excluded_domains_json or "[]")
+            probe_candidates = [
+                (uj, listing)
+                for uj, listing in (
+                    db.query(UserJob, JobListing)
+                    .join(JobListing, UserJob.job_id == JobListing.id)
+                    .filter(UserJob.user_id == self.user_id, UserJob.status == "new")
+                    .order_by(UserJob.score.desc())
+                    .limit(40)
+                    .all()
+                )
+                if not (uj.email_override or listing.email or "").strip()
+                and (listing.url or "").strip()
+                and "[Email-Probe:" not in (uj.notes or "")
+            ]
+            probed = 0
+            for uj, listing in probe_candidates:
+                if probed >= 5 or self._stop_event.is_set():
+                    break
+                probed += 1
+                try:
+                    found_email = discover_and_assign_hr_email(
+                        db,
+                        self.user_id,
+                        uj,
+                        listing,
+                        excluded_domains=excluded_domains,
+                        check_mx=bool(profile.verify_mx),
+                        mark_attempted=True,
+                    )
+                    if found_email:
+                        self.log("EMAIL-FINDER", f"Discovered {found_email} for {listing.company} ({listing.title})")
+                except Exception:
+                    continue
 
             # Step 3: Select candidates prioritized by HR timezone
             max_day = int(profile.max_per_day or 25)
@@ -381,10 +422,28 @@ class AutopilotManager:
                 self._workers[user_id] = UserAutopilotWorker(user_id)
             return self._workers[user_id]
 
-    def stop_all(self):
+    def stop_all(self, persist_disable: bool = False):
         with self._lock:
             for w in self._workers.values():
-                w.stop()
+                w.stop(persist_disable=persist_disable)
+
+    def resume_enabled_workers(self):
+        """Auto-resume Autopilot workers that were enabled before server restart."""
+        db = SessionLocal()
+        try:
+            enabled_rows = db.query(UserAutopilotState).filter(UserAutopilotState.enabled == True).all()  # noqa: E712
+            user_ids = [r.user_id for r in enabled_rows]
+        finally:
+            db.close()
+        for uid in user_ids:
+            db = SessionLocal()
+            try:
+                user_row = db.query(User).filter(User.id == uid).first()
+                if not user_row or not getattr(user_row, "is_active", True) or not is_user_premium(user_row):
+                    continue
+            finally:
+                db.close()
+            self.get_worker(uid).start()
 
 
 autopilot_manager = AutopilotManager()

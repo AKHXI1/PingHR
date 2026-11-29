@@ -11,11 +11,12 @@ from backend.database import get_db, safe_commit
 from backend.models import JobListing, SentHash, User, UserJob, UserProfile, UserSecrets, utcnow
 from backend.security import decrypt_secret, effective_daily_cap, get_current_user, is_user_premium
 from backend.services.autopilot import autopilot_manager
+from backend.services.form_filler import auto_fill_application_form, build_applicant_kit
 from backend.services.matcher import generate_cover_letter, get_profile_skills
 from backend.services.outreach import (
     applied_today_count,
     audit_user_mx_queue,
-    find_emails_for_website,
+    discover_and_assign_hr_email,
     get_radar_hubs,
     get_region_schedule_info,
     verify_email_deliverability,
@@ -420,18 +421,10 @@ def find_email_for_job(user_job_id: int, current_user: User = Depends(get_curren
     uj, listing = row
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     excluded = json.loads(prof.excluded_domains_json or "[]") if prof else []
-    found = find_emails_for_website(listing.url or "")
-    picked = ""
-    for cand in found:
-        ok, _ = verify_email_deliverability(db, current_user.id, cand, excluded_domains=excluded, check_mx=True)
-        if ok:
-            picked = cand
-            break
+    picked = discover_and_assign_hr_email(
+        db, current_user.id, uj, listing, excluded_domains=excluded, check_mx=True
+    )
     if picked:
-        uj.email_override = picked
-        if not listing.email:
-            listing.email = picked
-        safe_commit(db)
         return {"ok": True, "email": picked}
     return {"ok": False, "message": "No deliverable HR email found on company website."}
 
@@ -463,3 +456,39 @@ def seed_partners(payload: SeedPartnersIn, current_user: User = Depends(get_curr
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
     return {"ok": True, **seed_partners_for_user(db, current_user.id, prof, _secrets_dict(sec), regions=payload.regions)}
+
+
+@router.get("/{user_job_id}/apply-kit")
+def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    return {"ok": True, "kit": build_applicant_kit(current_user, prof, uj, listing)}
+
+
+@router.post("/{user_job_id}/auto-fill")
+def auto_fill_job_form(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    kit = build_applicant_kit(current_user, prof, uj, listing)
+    return auto_fill_application_form(
+        kit,
+        resume_path=(prof.resume_path if prof else "") or "",
+        resume_blob=(prof.resume_blob if prof else None),
+        resume_filename=(prof.resume_filename if prof else "") or "",
+    )

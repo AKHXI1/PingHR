@@ -256,6 +256,7 @@ class UserAutopilotState(Base):
     regions_json = Column(Text, default="[]", nullable=False)
     role = Column(String(100), default="", nullable=False)
     weekend_policy = Column(String(20), default="smart", nullable=False)
+    enabled = Column(Boolean, default=False, nullable=False)
     last_run = Column(String(40), default="", nullable=False)
     next_run = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)

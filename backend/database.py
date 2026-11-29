@@ -96,6 +96,9 @@ def init_db():
                 conn.execute(text("ALTER TABLE user_jobs ADD COLUMN workweek_override VARCHAR(20) NOT NULL DEFAULT 'auto'"))
     if "user_autopilot_states" in inspector.get_table_names():
         acols = {c["name"] for c in inspector.get_columns("user_autopilot_states")}
-        if "weekend_policy" not in acols:
-            with engine.begin() as conn:
+        bool_false = "0" if is_sqlite else "FALSE"
+        with engine.begin() as conn:
+            if "weekend_policy" not in acols:
                 conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN weekend_policy VARCHAR(20) NOT NULL DEFAULT 'smart'"))
+            if "enabled" not in acols:
+                conn.execute(text(f"ALTER TABLE user_autopilot_states ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT {bool_false}"))
