@@ -433,7 +433,17 @@ class UserAutopilotWorker:
                         continue
                     if not (listing.url or "").strip() or "[Web-Auto-Apply:" in (uj.notes or ""):
                         continue
-                    if listing.source == "linkedin" or "linkedin.com" in (listing.url or "").lower():
+                    url_low = (listing.url or "").lower()
+                    if listing.source == "linkedin" or any(
+                        h in url_low
+                        for h in (
+                            "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
+                            "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
+                            "weworkremotely.com", "himalayas.app", "workingnomads.com",
+                            "ycombinator.com", "technopark.in", "infopark.in", "ulcyberpark.com",
+                            "cyberparkkerala.org", "adzuna.", "jooble.", "glassdoor.com", "wellfound.com",
+                        )
+                    ):
                         continue
                     rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
                     if rk[0] and rk[1] and rk in recent_role_keys:
