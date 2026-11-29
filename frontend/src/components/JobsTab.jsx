@@ -233,6 +233,22 @@ export default function JobsTab({
     }
   }
 
+  async function handleRecoverBounced() {
+    setBusy('recover')
+    try {
+      const res = await apiFetch('/api/jobs/recover-bounced', { method: 'POST' })
+      onNotify(
+        `Analyzed ${res.checked} bounced job(s): ${res.fixed_typo} typo(s) fixed, ${res.found_alt_email} alt email(s) found, ${res.converted_web_apply} moved to Web-Apply.`,
+        'ok',
+      )
+      await onReload()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function handleAutoFill() {
     if (!detail) return
     setBusy('autofill')
@@ -373,6 +389,9 @@ export default function JobsTab({
         </button>
         <button type="button" className="btn" disabled={!!busy} onClick={handleSeedPartners}>
           Partner Leads
+        </button>
+        <button type="button" className="btn" disabled={!!busy} onClick={handleRecoverBounced} title="Analyze bounced jobs, fix typos/emails, or move to Web-Apply">
+          <RefreshCw size={14} /> {busy === 'recover' ? 'Recovering...' : 'Recover Bounced'}
         </button>
         <a className="btn" href="/api/jobs/export.csv">
           <Download size={14} /> CSV

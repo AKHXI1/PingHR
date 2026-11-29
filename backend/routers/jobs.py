@@ -14,6 +14,7 @@ from backend.services.autopilot import autopilot_manager
 from backend.services.form_filler import auto_fill_application_form, build_applicant_kit
 from backend.services.matcher import generate_cover_letter, get_profile_skills
 from backend.services.outreach import (
+    analyze_and_recover_bounced_jobs,
     applied_today_count,
     audit_user_mx_queue,
     discover_and_assign_hr_email,
@@ -445,6 +446,12 @@ def verify_mx(payload: VerifyMxIn, current_user: User = Depends(get_current_user
 def audit_mx(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     return {"ok": True, **audit_user_mx_queue(db, current_user.id, prof)}
+
+
+@router.post("/recover-bounced")
+def recover_bounced(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    return {"ok": True, **analyze_and_recover_bounced_jobs(db, current_user.id, prof, limit=50, force=True)}
 
 
 class SeedPartnersIn(BaseModel):

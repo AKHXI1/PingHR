@@ -7,12 +7,16 @@ from backend.database import SessionLocal, db_write_lock, safe_commit
 from backend.models import BouncedEmail, JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, is_user_premium
 from backend.services.outreach import (
+    analyze_and_recover_bounced_jobs,
     applied_today_count,
     apply_user_jobs_batch,
     check_user_replies,
     discover_and_assign_hr_email,
     extract_domain,
     get_region_schedule_info,
+    normalize_company_key,
+    normalize_role_key,
+    recent_applied_keys,
 )
 from backend.services.scraper import REGION_DEFS, ROLE_PRESETS, fetch_and_score_for_user
 
@@ -288,6 +292,17 @@ class UserAutopilotWorker:
                 except Exception:
                     continue
 
+            # Step 2c: Analyze & recover bounced jobs (typos, alternate emails, or Web-Apply fallback)
+            try:
+                rec = analyze_and_recover_bounced_jobs(db, self.user_id, profile, limit=5, force=False)
+                if rec["fixed_typo"] or rec["found_alt_email"] or rec["converted_web_apply"]:
+                    self.log(
+                        "BOUNCE-RECOVER",
+                        f"Recovered {rec['fixed_typo']} typo(s), {rec['found_alt_email']} alt email(s), {rec['converted_web_apply']} web-apply fallback(s).",
+                    )
+            except Exception:
+                pass
+
             # Step 3: Select candidates prioritized by HR timezone
             max_day = int(profile.max_per_day or 25)
             rem = max(0, max_day - applied_today_count(db, self.user_id))
@@ -309,26 +324,19 @@ class UserAutopilotWorker:
                 for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == self.user_id).all()
                 if b[0]
             }
-            sent_domains = set()
-            if bool(profile.dedupe_domain):
-                applied_rows = (
-                    db.query(UserJob, JobListing)
-                    .join(JobListing, UserJob.job_id == JobListing.id)
-                    .filter(UserJob.user_id == self.user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
-                    .all()
-                )
-                sent_domains = {
-                    extract_domain(au.email_override or al.email)
-                    for au, al in applied_rows
-                    if (au.email_override or al.email)
-                }
+            recent = recent_applied_keys(db, self.user_id, days=15) if bool(profile.dedupe_domain) else {"role_company_keys": set(), "recent_emails": set()}
+            recent_role_keys = recent["role_company_keys"]
+            recent_emails = recent["recent_emails"]
 
             candidates = []
             for uj, listing in rows:
                 em = (uj.email_override or listing.email or "").strip().lower()
                 if not em or em in bounced_set:
                     continue
-                if sent_domains and extract_domain(em) in sent_domains:
+                if em in recent_emails:
+                    continue
+                rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+                if rk[0] and rk[1] and rk in recent_role_keys:
                     continue
                 candidates.append((uj, listing))
             if regions:
@@ -367,15 +375,18 @@ class UserAutopilotWorker:
                 reverse=True,
             )
             picked_ids = []
-            cycle_domains = set()
+            cycle_keys = set()
             for uj, listing, tz_info in ordered:
                 if len(picked_ids) >= min(max_cycle, rem) or self._stop_event.is_set():
                     break
-                dom = extract_domain(uj.email_override or listing.email or "")
-                if sent_domains and dom and dom in cycle_domains:
+                em_low = (uj.email_override or listing.email or "").strip().lower()
+                rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+                if bool(profile.dedupe_domain) and (em_low in cycle_keys or (rk[0] and rk[1] and rk in cycle_keys)):
                     continue
-                if dom:
-                    cycle_domains.add(dom)
+                if em_low:
+                    cycle_keys.add(em_low)
+                if rk[0] and rk[1]:
+                    cycle_keys.add(rk)
                 self.log("TARGET", f"[{uj.id}] {listing.title} @ {listing.company} ({tz_info['label']} · {tz_info['badge']})")
                 picked_ids.append(uj.id)
 

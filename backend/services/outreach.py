@@ -165,55 +165,6 @@ def extract_emails_from_html(raw_html: str) -> list[str]:
             found.add(m.strip().lower())
     return sorted(found, key=_score_email, reverse=True)
 
-
-_SKIP_CRAWL_HOSTS = (
-    "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
-    "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
-    "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
-    "weworkremotely.com", "himalayas.app",
-)
-
-
-def discover_and_assign_hr_email(
-    db: Session,
-    user_id: int,
-    uj: UserJob,
-    listing: JobListing,
-    excluded_domains: list[str] | None = None,
-    check_mx: bool = True,
-    mark_attempted: bool = False,
-) -> str:
-    """Crawl a job listing's website for a deliverable HR email and assign it."""
-    url = (listing.url or "").strip()
-    if not url:
-        return ""
-    host = (urllib.parse.urlparse(url).netloc or "").lower()
-    if any(skip in host for skip in _SKIP_CRAWL_HOSTS):
-        if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
-            uj.notes = ((uj.notes or "") + " [Email-Probe: ats-portal]").strip()
-            safe_commit(db)
-        return ""
-    found = find_emails_for_website(url)
-    picked = ""
-    for cand in found:
-        ok, _ = verify_email_deliverability(
-            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx
-        )
-        if ok:
-            picked = cand
-            break
-    if picked:
-        uj.email_override = picked
-        if not listing.email:
-            listing.email = picked
-        safe_commit(db)
-        return picked
-    if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
-        uj.notes = ((uj.notes or "") + " [Email-Probe: none]").strip()
-        safe_commit(db)
-    return ""
-
-
 def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
     if not base_url:
         return []
@@ -234,6 +185,161 @@ def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
         except Exception:
             continue
     return sorted(found, key=_score_email, reverse=True)
+
+
+_TYPO_DOMAIN_FIXES = (
+    ("gobal.com", "global.com"),
+    ("gamil.com", "gmail.com"),
+    ("gmial.com", "gmail.com"),
+    ("yaho.com", "yahoo.com"),
+    ("outlok.com", "outlook.com"),
+    ("hotmal.com", "hotmail.com"),
+    ("technologes.", "technologies."),
+    (".co.im", ".co.in"),
+)
+
+
+def normalize_company_key(company: str) -> str:
+    s = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp|technologies|solutions|india)\b", "", (company or "").lower())
+    return re.sub(r"[^a-z0-9]+", "", s).strip()
+
+
+def normalize_role_key(title: str) -> str:
+    s = re.sub(r"\([^)]*\)", " ", (title or "").lower())
+    s = re.sub(r"\b(remote|urgent|immediate|hiring|fresher|intern|junior|senior|sr|jr|lead|i|ii|iii)\b", " ", s)
+    return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def recent_applied_keys(db: Session, user_id: int, days: int = 15) -> dict:
+    cutoff = utcnow() - timedelta(days=days)
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
+        .all()
+    )
+    role_company_keys = set()
+    recent_emails = set()
+    for uj, listing in rows:
+        if uj.applied_at and uj.applied_at < cutoff:
+            continue
+        em = (uj.email_override or listing.email or "").strip().lower()
+        if em:
+            recent_emails.add(em)
+        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+        if rk[0] and rk[1]:
+            role_company_keys.add(rk)
+    return {"role_company_keys": role_company_keys, "recent_emails": recent_emails}
+
+
+def _try_fix_typo_email(email_addr: str) -> str:
+    if "@" not in email_addr:
+        return ""
+    local, dom = email_addr.strip().lower().split("@", 1)
+    for bad, good in _TYPO_DOMAIN_FIXES:
+        if bad in dom:
+            return f"{local}@{dom.replace(bad, good)}"
+    return ""
+
+
+def analyze_and_recover_bounced_jobs(
+    db: Session,
+    user_id: int,
+    profile: UserProfile | None,
+    limit: int = 25,
+    force: bool = False,
+) -> dict:
+    """Analyze bounced jobs, fix typos or discover alternate HR emails, or convert to Web-Apply."""
+    excluded = json.loads(profile.excluded_domains_json or "[]") if profile else []
+    check_mx = bool(profile.verify_mx) if profile else True
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status == "bounced")
+        .order_by(UserJob.id.asc())
+        .all()
+    )
+    bounced_set = {
+        b[0].strip().lower()
+        for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
+        if b[0]
+    }
+    stats = {
+        "checked": 0,
+        "fixed_typo": 0,
+        "found_alt_email": 0,
+        "converted_web_apply": 0,
+        "unrecoverable": 0,
+        "details": [],
+    }
+    for uj, listing in rows:
+        if stats["checked"] >= limit:
+            break
+        if not force and "[Bounce-Analyzed]" in (uj.notes or ""):
+            continue
+        stats["checked"] += 1
+        bad_email = (uj.email_override or listing.email or "").strip().lower()
+        bad_dom = extract_domain(bad_email)
+        recovered = False
+
+        # 1. Try domain typo auto-fix (e.g. prompttechgobal.com -> prompttechglobal.com)
+        fixed_email = _try_fix_typo_email(bad_email)
+        if fixed_email and fixed_email != bad_email and fixed_email not in bounced_set:
+            ok, _ = verify_email_deliverability(db, user_id, fixed_email, excluded_domains=excluded, check_mx=check_mx)
+            if ok:
+                uj.email_override = fixed_email
+                uj.status = "new"
+                uj.reply_subject = ""
+                uj.notes = f"[Bounce-Fixed: typo {bad_email} -> {fixed_email}]"
+                stats["fixed_typo"] += 1
+                stats["details"].append({"id": uj.id, "company": listing.company, "action": "fixed_typo", "email": fixed_email})
+                recovered = True
+
+        # 2. Try crawling company website (or email's domain if listing URL is an aggregator)
+        if not recovered and bad_dom not in BLOCKED_DOMAINS:
+            probe_urls = []
+            if listing.url and not any(h in listing.url.lower() for h in _SKIP_CRAWL_HOSTS):
+                probe_urls.append(listing.url)
+            if bad_dom:
+                probe_urls.extend([f"https://{bad_dom}", f"https://www.{bad_dom}"])
+            for purl in probe_urls:
+                for cand in find_emails_for_website(purl, timeout=4):
+                    clow = cand.strip().lower()
+                    if not clow or clow == bad_email or clow in bounced_set:
+                        continue
+                    ok, _ = verify_email_deliverability(db, user_id, clow, excluded_domains=excluded, check_mx=check_mx)
+                    if ok:
+                        uj.email_override = clow
+                        uj.status = "new"
+                        uj.reply_subject = ""
+                        uj.notes = f"[Bounce-Fixed: replaced {bad_email} -> {clow}]"
+                        stats["found_alt_email"] += 1
+                        stats["details"].append({"id": uj.id, "company": listing.company, "action": "found_alt_email", "email": clow})
+                        recovered = True
+                        break
+                if recovered:
+                    break
+
+        # 3. Fallback: convert to Web-Apply if a valid external URL exists
+        if not recovered and (listing.url or "").strip():
+            uj.email_override = ""
+            if (listing.email or "").strip().lower() == bad_email:
+                listing.email = ""
+            uj.status = "new"
+            uj.reply_subject = ""
+            uj.notes = f"[Bounce-Analyzed] [Web-Apply-Fallback: cleared {bad_email or 'bad email'}]"
+            stats["converted_web_apply"] += 1
+            stats["details"].append({"id": uj.id, "company": listing.company, "action": "converted_web_apply", "url": listing.url})
+            recovered = True
+
+        if not recovered:
+            if "[Bounce-Analyzed]" not in (uj.notes or ""):
+                uj.notes = ((uj.notes or "") + " [Bounce-Analyzed]").strip()
+            stats["unrecoverable"] += 1
+            stats["details"].append({"id": uj.id, "company": listing.company, "action": "unrecoverable"})
+
+    safe_commit(db)
+    return stats
 
 
 _SKIP_CRAWL_HOSTS = (
@@ -757,11 +863,18 @@ def apply_user_jobs_batch(
         .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
         .all()
     )
-    sent_domains = {
-        extract_domain(uj.email_override or listing.email)
-        for uj, listing in applied_rows
-        if (uj.email_override or listing.email)
-    }
+    cutoff = utcnow() - timedelta(days=15)
+    recent_role_keys = set()
+    recent_emails = set()
+    for a_uj, a_listing in applied_rows:
+        if a_uj.applied_at and a_uj.applied_at < cutoff:
+            continue
+        em_a = (a_uj.email_override or a_listing.email or "").strip().lower()
+        if em_a:
+            recent_emails.add(em_a)
+        rk = (normalize_company_key(a_listing.company), normalize_role_key(a_listing.title))
+        if rk[0] and rk[1]:
+            recent_role_keys.add(rk)
 
     max_per_day = max_per_day_override if max_per_day_override is not None else (profile.max_per_day or 25)
     sent, skipped, errors = [], [], []
@@ -796,12 +909,13 @@ def apply_user_jobs_batch(
                 safe_commit(db)
                 skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
                 continue
-            dom = extract_domain(email_addr)
-            if dedupe_domain and dom and dom in sent_domains:
+            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+            em_low = email_addr.lower()
+            if dedupe_domain and ((rk[0] and rk[1] and rk in recent_role_keys) or em_low in recent_emails):
                 uj.status = "skip"
-                uj.notes = ((uj.notes or "") + f" [Auto-Skipped: company domain {dom} already contacted]").strip()
+                uj.notes = ((uj.notes or "") + " [Auto-Skipped: already applied to this role/email within 15 days]").strip()
                 safe_commit(db)
-                skipped.append({"id": ujid, "reason": f"company domain {dom} already contacted"})
+                skipped.append({"id": ujid, "reason": "already applied to this role/email within 15 days"})
                 continue
             if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
                 errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
@@ -835,8 +949,9 @@ def apply_user_jobs_batch(
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id
                 safe_commit(db)
-                if dom:
-                    sent_domains.add(dom)
+                recent_emails.add(em_low)
+                if rk[0] and rk[1]:
+                    recent_role_keys.add(rk)
                 sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
                 if idx < len(user_job_ids) - 1:
                     if delay_range and delay_range[1] > 0:
