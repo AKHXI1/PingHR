@@ -913,12 +913,11 @@ def apply_user_jobs_batch(
                 skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
                 continue
             rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-            em_low = email_addr.lower()
-            if dedupe_domain and ((rk[0] and rk[1] and rk in recent_role_keys) or em_low in recent_emails):
+            if dedupe_domain and rk[0] and rk[1] and rk in recent_role_keys:
                 uj.status = "skip"
-                uj.notes = ((uj.notes or "") + " [Auto-Skipped: already applied to this role/email within 15 days]").strip()
+                uj.notes = ((uj.notes or "") + " [Auto-Skipped: already applied to this role within 15 days]").strip()
                 safe_commit(db)
-                skipped.append({"id": ujid, "reason": "already applied to this role/email within 15 days"})
+                skipped.append({"id": ujid, "reason": "already applied to this role within 15 days"})
                 continue
             if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
                 errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
@@ -952,7 +951,6 @@ def apply_user_jobs_batch(
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id
                 safe_commit(db)
-                recent_emails.add(em_low)
                 if rk[0] and rk[1]:
                     recent_role_keys.add(rk)
                 sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})

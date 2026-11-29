@@ -337,14 +337,11 @@ class UserAutopilotWorker:
             }
             recent = recent_applied_keys(db, self.user_id, days=15) if bool(profile.dedupe_domain) else {"role_company_keys": set(), "recent_emails": set()}
             recent_role_keys = recent["role_company_keys"]
-            recent_emails = recent["recent_emails"]
 
             candidates = []
             for uj, listing in rows:
                 em = (uj.email_override or listing.email or "").strip().lower()
                 if not em or em in bounced_set:
-                    continue
-                if em in recent_emails:
                     continue
                 rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
                 if rk[0] and rk[1] and rk in recent_role_keys:
