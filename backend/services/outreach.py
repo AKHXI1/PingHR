@@ -44,7 +44,8 @@ BLOCKED_DOMAINS = {
     "example.com", "example.org", "domain.com", "email.com", "test.com",
     "sentry.io", "w3.org", "schema.org", "wixpress.com", "cloudflare.com",
     "gravatar.com", "wordpress.org", "localhost",
-    "infopark.in", "ulcyberpark.com", "technopark.in",
+    "infopark.in", "ulcyberpark.com", "technopark.in", "cyberparkkerala.org",
+    "ycombinator.com", "workingnomads.com", "weworkremotely.com", "himalayas.app", "arbeitnow.com",
     "jobicy.com", "remoteok.com", "remoteok.io", "remotive.com", "remotive.io",
     "indeed.com", "linkedin.com", "glassdoor.com", "monster.com",
     "ziprecruiter.com", "wellfound.com", "angel.co", "simplyhired.com",
@@ -346,7 +347,9 @@ _SKIP_CRAWL_HOSTS = (
     "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
     "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
     "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
-    "weworkremotely.com", "himalayas.app",
+    "weworkremotely.com", "himalayas.app", "workingnomads.com",
+    "ycombinator.com", "technopark.in", "infopark.in", "ulcyberpark.com",
+    "cyberparkkerala.org", "adzuna.", "jooble.", "glassdoor.com", "wellfound.com",
 )
 
 
