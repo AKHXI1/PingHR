@@ -4,8 +4,9 @@ import time
 from datetime import datetime, timedelta
 
 from backend.database import SessionLocal, db_write_lock, safe_commit
-from backend.models import BouncedEmail, JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets
+from backend.models import BouncedEmail, JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets, utcnow
 from backend.security import decrypt_secret, is_user_premium
+from backend.services.form_filler import auto_fill_application_form, build_applicant_kit, is_playwright_available
 from backend.services.outreach import (
     analyze_and_recover_bounced_jobs,
     applied_today_count,
@@ -422,6 +423,59 @@ class UserAutopilotWorker:
                 )
             else:
                 self.log("QUEUE", "No eligible uncontacted email jobs matching current filters.")
+
+            # Step 4: Auto-fill & submit eligible URL-only ATS forms locally via Playwright (if installed)
+            rem_after_email = max(0, rem - stats["sent"])
+            if rem_after_email > 0 and is_playwright_available() and not self._stop_event.is_set():
+                web_candidates = []
+                for uj, listing in rows:
+                    if (uj.email_override or listing.email or "").strip():
+                        continue
+                    if not (listing.url or "").strip() or "[Web-Auto-Apply:" in (uj.notes or ""):
+                        continue
+                    rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+                    if rk[0] and rk[1] and rk in recent_role_keys:
+                        continue
+                    web_candidates.append((uj, listing))
+                if regions:
+                    reg_kws = [kw for reg in regions for kw in REGION_DEFS.get(reg, {}).get("keywords", [])]
+                    reg_srcs = [src for reg in regions for src in REGION_DEFS.get(reg, {}).get("sources", [])]
+                    web_candidates = [
+                        (uj, listing) for uj, listing in web_candidates
+                        if listing.source in reg_srcs or any(kw in (listing.location or "").lower() for kw in reg_kws)
+                    ]
+                if role:
+                    role_kws = ROLE_PRESETS.get(role.lower(), [role.lower()])
+                    web_candidates = [
+                        (uj, listing) for uj, listing in web_candidates
+                        if any(rk in (listing.title or "").lower() for rk in role_kws)
+                    ]
+                for uj, listing in web_candidates[: min(2, rem_after_email)]:
+                    if self._stop_event.is_set():
+                        break
+                    kit = build_applicant_kit(user_row, profile, uj, listing)
+                    wres = auto_fill_application_form(
+                        kit,
+                        resume_path=profile.resume_path or "",
+                        resume_blob=profile.resume_blob,
+                        resume_filename=profile.resume_filename or "",
+                        headless=True,
+                        auto_submit=True,
+                    )
+                    if wres.get("submitted"):
+                        uj.status = "applied"
+                        uj.applied_at = utcnow()
+                        uj.notes = ((uj.notes or "") + f" [Web-Auto-Apply: submitted ({len(wres.get('filled', []))} fields)]").strip()
+                        safe_commit(db)
+                        stats["sent"] += 1
+                        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+                        if rk[0] and rk[1]:
+                            recent_role_keys.add(rk)
+                        self.log("WEB-APPLY", f"Auto-submitted -> {listing.company} ({listing.title})")
+                    else:
+                        uj.notes = ((uj.notes or "") + f" [Web-Auto-Apply: {wres.get('message', 'manual needed')[:120]}]").strip()
+                        safe_commit(db)
+                        self.log("WEB-APPLY", f"Skipped {listing.company}: {wres.get('message', 'manual review needed')}")
 
             st.last_stats_json = json.dumps(stats)
             safe_commit(db)

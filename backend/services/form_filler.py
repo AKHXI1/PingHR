@@ -124,16 +124,26 @@ def _resolve_resume_temp_file(resume_path: str, resume_blob: bytes | None, resum
     return "", False
 
 
+def is_playwright_available() -> bool:
+    try:
+        import playwright.sync_api  # noqa: F401
+        return True
+    except ImportError:
+        return False
+
+
 def auto_fill_application_form(
     kit: dict,
     resume_path: str = "",
     resume_blob: bytes | None = None,
     resume_filename: str = "",
+    headless: bool = False,
+    auto_submit: bool = False,
 ) -> dict:
-    """Open an external ATS URL in local Chromium via Playwright and pre-fill applicant fields."""
+    """Open an external ATS URL in local Chromium via Playwright and pre-fill (or auto-submit) applicant fields."""
     url = (kit.get("apply_url") or "").strip()
     if not url:
-        return {"ok": False, "supported": True, "message": "No external application URL on this job."}
+        return {"ok": False, "supported": True, "submitted": False, "message": "No external application URL on this job."}
 
     try:
         from playwright.sync_api import sync_playwright
@@ -141,6 +151,7 @@ def auto_fill_application_form(
         return {
             "ok": False,
             "supported": False,
+            "submitted": False,
             "message": (
                 "Playwright is not installed on this server (expected on Render Free). "
                 "Use the 1-Click Copy Kit below, or run locally after: pip install playwright && playwright install chromium"
@@ -150,29 +161,49 @@ def auto_fill_application_form(
     done_evt = threading.Event()
     result_box: dict = {}
 
+    def _detect_gate(page) -> bool:
+        gate_selectors = [
+            'iframe[src*="recaptcha" i]', 'iframe[src*="hcaptcha" i]',
+            'iframe[src*="turnstile" i]', '.g-recaptcha', '.h-captcha',
+            '.cf-turnstile', 'input[type="password"]',
+        ]
+        for gsel in gate_selectors:
+            try:
+                if page.locator(gsel).count() > 0:
+                    return True
+            except Exception:
+                pass
+        return False
+
     def _worker():
         tmp_resume, should_cleanup = _resolve_resume_temp_file(resume_path, resume_blob, resume_filename)
         try:
             with sync_playwright() as p:
-                browser = p.chromium.launch(headless=False)
+                browser = p.chromium.launch(headless=headless)
                 context = browser.new_context()
                 page = context.new_page()
                 page.goto(url, wait_until="domcontentloaded", timeout=25000)
                 page.wait_for_timeout(1200)
 
-                gate_selectors = [
-                    'iframe[src*="recaptcha" i]', 'iframe[src*="hcaptcha" i]',
-                    'iframe[src*="turnstile" i]', '.g-recaptcha', '.h-captcha',
-                    '.cf-turnstile', 'input[type="password"]',
-                ]
-                gate_detected = False
-                for gsel in gate_selectors:
-                    try:
-                        if page.locator(gsel).count() > 0:
-                            gate_detected = True
-                            break
-                    except Exception:
-                        pass
+                # If this is a job description page with an inline/next-step Apply button (e.g. Lever/Greenhouse), click it once
+                try:
+                    has_email_inp = page.locator('input[type="email"], input[name*="email" i]').count() > 0
+                    if not has_email_inp:
+                        for btn_sel in (
+                            'a:has-text("Apply for this job")',
+                            'button:has-text("Apply for this job")',
+                            'a:has-text("Apply now")',
+                            'button:has-text("Apply now")',
+                        ):
+                            btn = page.locator(btn_sel).first
+                            if btn.count() > 0 and btn.is_visible():
+                                btn.click()
+                                page.wait_for_timeout(1500)
+                                break
+                except Exception:
+                    pass
+
+                gate_detected = _detect_gate(page)
 
                 filled: list[str] = []
                 for field_key, selectors in _FIELD_SELECTORS:
@@ -200,28 +231,67 @@ def auto_fill_application_form(
                     except Exception:
                         pass
 
-                msg = (
-                    f"Pre-filled {len(filled)} field(s) ({', '.join(filled) or 'none'}). "
-                    + (
-                        "Login or CAPTCHA detected — please complete and submit in the opened Chrome window."
-                        if gate_detected
-                        else "Review the pre-filled form in the opened Chrome window and click Submit."
+                submitted = False
+                if auto_submit and not gate_detected and len(filled) >= 2 and ("email" in filled or "resume_file" in filled):
+                    pre_url = page.url
+                    for sub_sel in (
+                        'button:has-text("Submit application")',
+                        'button:has-text("Submit Application")',
+                        'button[type="submit"]',
+                        'input[type="submit"]',
+                        'button:has-text("Submit")',
+                    ):
+                        try:
+                            sub_btn = page.locator(sub_sel).first
+                            if sub_btn.count() > 0 and sub_btn.is_visible() and sub_btn.is_enabled():
+                                sub_btn.click()
+                                page.wait_for_timeout(2500)
+                                body_low = (page.inner_text("body") or "").lower()
+                                post_url = page.url.lower()
+                                if (
+                                    post_url != pre_url.lower()
+                                    or any(k in post_url for k in ("thank", "confirm", "success"))
+                                    or any(k in body_low for k in (
+                                        "thank you for applying", "application has been submitted",
+                                        "application received", "we have received your application",
+                                        "successfully submitted", "thanks for applying",
+                                    ))
+                                ):
+                                    submitted = True
+                                break
+                        except Exception:
+                            continue
+
+                if submitted:
+                    msg = f"Auto-submitted external form ({len(filled)} field(s): {', '.join(filled)})."
+                else:
+                    msg = (
+                        f"Pre-filled {len(filled)} field(s) ({', '.join(filled) or 'none'}). "
+                        + (
+                            "Login or CAPTCHA detected — manual completion required."
+                            if gate_detected
+                            else (
+                                "Could not verify auto-submission — manual review recommended."
+                                if auto_submit
+                                else "Review the pre-filled form in the opened Chrome window and click Submit."
+                            )
+                        )
                     )
-                )
                 result_box.update({
-                    "ok": True,
+                    "ok": submitted if auto_submit else True,
                     "supported": True,
+                    "submitted": submitted,
                     "filled": filled,
-                    "needs_manual_review": True,
+                    "needs_manual_review": not submitted,
                     "gate_detected": gate_detected,
                     "message": msg,
                 })
                 done_evt.set()
-                # Keep browser open until the user closes it (up to 5 minutes)
-                try:
-                    page.wait_for_event("close", timeout=300000)
-                except Exception:
-                    pass
+                if not headless:
+                    try:
+                        page.wait_for_event("close", timeout=300000)
+                    except Exception:
+                        pass
                 try:
                     browser.close()
                 except Exception:
@@ -230,6 +300,7 @@ def auto_fill_application_form(
             result_box.update({
                 "ok": False,
                 "supported": False,
+                "submitted": False,
                 "message": f"Browser auto-fill unavailable: {e}",
             })
             done_evt.set()
