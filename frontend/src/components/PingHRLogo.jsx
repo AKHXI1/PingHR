@@ -57,7 +57,7 @@ export default function PingHRLogo({
           )}
         </div>
         {subtitle && (
-          <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          <div className="brand-subtitle">
             {subtitle}
           </div>
         )}

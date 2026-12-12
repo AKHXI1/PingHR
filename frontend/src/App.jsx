@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  Activity, Crown, ExternalLink, FileCheck2, FilePenLine, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Settings, Sun, UserCheck, Zap,
+  Activity, Crown, ExternalLink, FileCheck2, FilePenLine, Kanban, LayoutDashboard, LogOut, Menu, MessageSquareHeart, Moon, Settings, Sun, UserCheck, X, Zap,
 } from 'lucide-react'
 import { apiFetch } from './api'
 import AuthPage from './components/AuthPage'
@@ -25,6 +25,7 @@ export default function App() {
   const [user, setUser] = useState(null)
   const [authChecked, setAuthChecked] = useState(false)
   const [tab, setTab] = useState('dashboard')
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [jobIntent, setJobIntent] = useState({ jobId: null, statusFilter: null })
   const [feedbackCatIntent, setFeedbackCatIntent] = useState(null)
   const [atsScore, setAtsScore] = useState(null)
@@ -112,6 +113,7 @@ export default function App() {
   }
 
   async function handleLogout() {
+    setMobileMenuOpen(false)
     await apiFetch('/api/auth/logout', { method: 'POST' })
     setUser(null)
     setProfile(null)
@@ -168,9 +170,15 @@ export default function App() {
     { id: 'settings', label: 'Settings & Keys', icon: Settings },
   ]
 
+  function selectTab(nextTab) {
+    setTab(nextTab)
+    setMobileMenuOpen(false)
+    refreshJobsQuiet()
+  }
+
   function requestPremium() {
     setFeedbackCatIntent('premium_request')
-    setTab('feedback')
+    selectTab('feedback')
   }
 
   function openJobFromDashboard(jobId) {
@@ -179,14 +187,22 @@ export default function App() {
       target.action_bucket === 'auto_fill_ready' || target.action_bucket === 'unreachable' || target.moved_from_failure
     )
     setJobIntent({ jobId, statusFilter: null })
-    setTab(isManual ? 'manual_apply' : 'auto_apply')
+    selectTab(isManual ? 'manual_apply' : 'auto_apply')
   }
 
   function openStatusFromDashboard(statusFilter) {
     const isManualFilter = ['captcha', 'auto_fill_ready', 'manual_ready', 'manual_all_links', 'linkedin', 'external_ats', 'unreachable'].includes(statusFilter)
     setJobIntent({ jobId: null, statusFilter })
-    setTab(isManualFilter ? 'manual_apply' : 'auto_apply')
+    selectTab(isManualFilter ? 'manual_apply' : 'auto_apply')
   }
+
+  const mobileNavTabs = [
+    { id: 'dashboard', label: 'Home', icon: LayoutDashboard },
+    { id: 'auto_apply', label: 'Auto', icon: Zap, badge: autoApplyCount },
+    { id: 'manual_apply', label: 'Manual', icon: ExternalLink, badge: manualApplyCount },
+    { id: 'pipeline', label: 'Pipeline', icon: Kanban, badge: stats.applied_total ?? 0 },
+  ]
+  const isMoreTab = !mobileNavTabs.some((t) => t.id === tab)
 
   return (
     <div className="shell">
@@ -201,9 +217,25 @@ export default function App() {
         />
       )}
 
-      <aside>
+      {mobileMenuOpen && (
+        <div
+          className="mobile-backdrop"
+          onClick={() => setMobileMenuOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
+      <aside className={mobileMenuOpen ? 'open' : ''}>
         <div className="logo">
           <PingHRLogo size={36} wordmarkSize="1.3rem" subtitle="Direct HR Outreach & Career Suite" />
+          <button
+            type="button"
+            className="btn sm mobile-close-btn"
+            onClick={() => setMobileMenuOpen(false)}
+            aria-label="Close menu"
+          >
+            <X size={16} />
+          </button>
         </div>
 
         <nav>
@@ -214,10 +246,7 @@ export default function App() {
                 key={item.id}
                 type="button"
                 className={`nav-btn ${tab === item.id ? 'active' : ''}`}
-                onClick={() => {
-                  setTab(item.id)
-                  refreshJobsQuiet()
-                }}
+                onClick={() => selectTab(item.id)}
               >
                 <span className="nav-btn-left">
                   <Icon size={16} />
@@ -232,7 +261,7 @@ export default function App() {
         <div className="side-status">
           <div
             style={{ cursor: 'pointer' }}
-            onClick={() => setTab('settings')}
+            onClick={() => selectTab('settings')}
             title="Configure SMTP in Settings & Keys"
           >
             <span className={`dot ${smtpReady ? 'on' : 'off'}`} />
@@ -240,7 +269,7 @@ export default function App() {
           </div>
           <div
             style={{ cursor: 'pointer' }}
-            onClick={() => setTab('profile')}
+            onClick={() => selectTab('profile')}
             title="Manage Resume & Skills"
           >
             <span className={`dot ${hasResume ? 'on' : 'off'}`} />
@@ -276,11 +305,19 @@ export default function App() {
 
       <main>
         <header className="topbar app-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12, minWidth: 0 }}>
+          <div className="app-header-left">
+            <button
+              type="button"
+              className="btn sm mobile-menu-btn"
+              onClick={() => setMobileMenuOpen(true)}
+              aria-label="Open menu"
+            >
+              <Menu size={17} />
+            </button>
             <div className="mobile-brand">
-              <PingHRLogo size={30} wordmarkSize="1.1rem" />
+              <PingHRLogo size={26} wordmarkSize="1.05rem" />
             </div>
-            <div style={{ minWidth: 0 }}>
+            <div className="app-header-title-wrap">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <h2>{navItems.find((i) => i.id === tab)?.label}</h2>
                 {stats.autopilot_running && (
@@ -296,7 +333,7 @@ export default function App() {
               </div>
             </div>
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+          <div className="app-header-actions">
             {isPremium ? (
               <span className="pill pro" style={{ padding: '5px 10px', fontSize: '0.76rem' }}>
                 <Crown size={13} /> PRO Active
@@ -306,9 +343,9 @@ export default function App() {
                 <Crown size={13} /> Upgrade to Pro
               </button>
             )}
-            <button type="button" className="btn sm" onClick={() => setLight((v) => !v)}>
+            <button type="button" className="btn sm" onClick={() => setLight((v) => !v)} aria-label="Toggle theme">
               {light ? <Moon size={15} /> : <Sun size={15} />}
-              {light ? 'Dark' : 'Light'}
+              <span className="theme-label">{light ? 'Dark' : 'Light'}</span>
             </button>
           </div>
         </header>
@@ -430,6 +467,41 @@ export default function App() {
           />
         )}
       </main>
+
+      <nav className="mobile-bottom-nav" aria-label="Quick navigation">
+        {mobileNavTabs.map((item) => {
+          const Icon = item.icon
+          const active = tab === item.id && !mobileMenuOpen
+          return (
+            <button
+              key={item.id}
+              type="button"
+              className={`mobile-tab-btn ${active ? 'active' : ''}`}
+              onClick={() => selectTab(item.id)}
+            >
+              <span className="mobile-tab-icon">
+                <Icon size={18} />
+                {item.badge !== undefined && Number(item.badge) > 0 && (
+                  <span className="mobile-tab-badge">
+                    {Number(item.badge) > 99 ? '99+' : item.badge}
+                  </span>
+                )}
+              </span>
+              <span>{item.label}</span>
+            </button>
+          )
+        })}
+        <button
+          type="button"
+          className={`mobile-tab-btn ${(mobileMenuOpen || isMoreTab) ? 'active' : ''}`}
+          onClick={() => setMobileMenuOpen((v) => !v)}
+        >
+          <span className="mobile-tab-icon">
+            <Menu size={18} />
+          </span>
+          <span>Menu</span>
+        </button>
+      </nav>
     </div>
   )
 }

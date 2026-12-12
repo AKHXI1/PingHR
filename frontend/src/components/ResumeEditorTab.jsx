@@ -704,7 +704,7 @@ export default function ResumeEditorTab({
                         })
                       }
                     />
-                    <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
+                    <div className="resume-two-col">
                       <input
                         className="input"
                         placeholder="Start (Jan 2024)"
@@ -1025,7 +1025,7 @@ export default function ResumeEditorTab({
             <div style={{ display: 'grid', gap: 10 }}>
               {(draft.certifications || []).map((cert, idx) => (
                 <div key={idx} className="resume-item-box">
-                  <div style={{ display: 'grid', gridTemplateColumns: '1.4fr 1fr 0.7fr auto', gap: 6, alignItems: 'center' }}>
+                  <div className="resume-cert-row">
                     <input
                       className="input"
                       placeholder="Certification / Award Name"

@@ -290,10 +290,9 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
             <Github size={18} /> GitHub Portfolio Sync
           </h3>
-          <div style={{ display: 'flex', gap: 8 }}>
+          <div className="github-sync-row">
             <input
-              className="input"
-              style={{ width: 220 }}
+              className="input github-sync-input"
               placeholder="GitHub username"
               value={githubUser}
               onChange={(e) => setGithubUser(e.target.value)}

@@ -1,6 +1,6 @@
 import React, { useEffect, useMemo, useState } from 'react'
 import {
-  Activity, CheckSquare, Copy, Download, ExternalLink, Globe, Mail, Pause, Play,
+  Activity, ArrowLeft, CheckSquare, Copy, Download, ExternalLink, Globe, Mail, Pause, Play,
   RefreshCw, Search, Send, ShieldCheck, Sparkles, Wand2, Zap,
 } from 'lucide-react'
 import { apiFetch } from '../api'
@@ -150,6 +150,7 @@ export default function JobsTab({
   const [regionOpen, setRegionOpen] = useState(false)
   const [selectedIds, setSelectedIds] = useState([])
   const [activeId, setActiveId] = useState(initialJobId || null)
+  const [mobilePane, setMobilePane] = useState(() => (initialJobId ? 'detail' : 'list'))
   const [detail, setDetail] = useState(null)
   const [applyKit, setApplyKit] = useState(null)
   const [subject, setSubject] = useState('')
@@ -167,6 +168,7 @@ export default function JobsTab({
   const [importUrl, setImportUrl] = useState('')
   const [importScanAll, setImportScanAll] = useState(true)
   const [importWatchSite, setImportWatchSite] = useState(true)
+  const [mobileToolsOpen, setMobileToolsOpen] = useState(false)
 
   useEffect(() => {
     const onReady = () => setExtReady(true)
@@ -208,6 +210,7 @@ export default function JobsTab({
         }
       }
       setActiveId(initialJobId)
+      setMobilePane('detail')
     }
     onConsumeIntent?.()
   }, [initialJobId, initialStatusFilter, mode])
@@ -832,6 +835,7 @@ export default function JobsTab({
 
   return (
     <div>
+      <div className={`jobs-top-controls ${mobilePane === 'detail' && detail ? 'mobile-hide-on-detail' : ''}`}>
       {/* Mode Command Banner */}
       {!isManual ? (
         <div className={`banner ${apRunning ? 'ok' : ''}`} style={{ flexWrap: 'wrap', gap: 10 }}>
@@ -840,7 +844,7 @@ export default function JobsTab({
               <span className={`dot ${apRunning ? 'on' : 'off'}`} />
               {apRunning
                 ? `Autopilot LIVE · Refresh every ${apInterval}m · ${apMaxCycle === 0 ? 'Instant Apply All' : `Max ${apMaxCycle}/cycle`}`
-                : 'Autopilot Paused — Emails wait until you click Send or Start Autopilot'}
+                : 'Autopilot Paused — Emails wait until Send or Start'}
             </span>
             {apMeta?.next_run && (
               <span style={{ fontSize: '0.78rem', opacity: 0.85 }}>Next refresh: {apMeta.next_run}</span>
@@ -866,37 +870,46 @@ export default function JobsTab({
             </button>
             <button
               type="button"
-              className="btn sm"
-              disabled={!!busy}
-              onClick={handleAnalyzeJobs}
-              title="Check inbox mail responses, decide next step, and write a note on every job"
+              className="btn sm mobile-tools-toggle"
+              onClick={() => setMobileToolsOpen((v) => !v)}
             >
-              <Mail size={13} /> {busy === 'analyze' ? 'Analyzing...' : 'Check Mails & Analyze'}
+              {mobileToolsOpen ? 'Hide Tools ▴' : 'Filters & URL ▾'}
             </button>
-            <button
-              type="button"
-              className="btn sm"
-              disabled={!!busy}
-              onClick={handleRecheckSkippedFailed}
-              title="Within-24h recheck: promote apply-able skipped/failed jobs back to queue and remove unapply-able ones"
-            >
-              <RefreshCw size={13} />{' '}
-              {busy === 'recheck'
-                ? 'Rechecking...'
-                : `Recheck Skipped/Failed${(stats?.skipped || 0) + (stats?.bounced || 0) > 0 ? ` (${(stats.skipped || 0) + (stats.bounced || 0)})` : ''}`}
-            </button>
-            {apRunning ? (
-              <button type="button" className="btn sm amber" disabled={!!busy} onClick={() => handleAutopilotAction('stop')}>
-                <Pause size={13} /> Pause
+            <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!!busy}
+                onClick={handleAnalyzeJobs}
+                title="Check inbox mail responses, decide next step, and write a note on every job"
+              >
+                <Mail size={13} /> {busy === 'analyze' ? 'Analyzing...' : 'Check Mails & Analyze'}
               </button>
-            ) : (
-              <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleAutopilotAction('start')}>
-                <Play size={13} /> Start 24/7
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!!busy}
+                onClick={handleRecheckSkippedFailed}
+                title="Within-24h recheck: promote apply-able skipped/failed jobs back to queue and remove unapply-able ones"
+              >
+                <RefreshCw size={13} />{' '}
+                {busy === 'recheck'
+                  ? 'Rechecking...'
+                  : `Recheck Skipped/Failed${(stats?.skipped || 0) + (stats?.bounced || 0) > 0 ? ` (${(stats.skipped || 0) + (stats.bounced || 0)})` : ''}`}
               </button>
-            )}
-            <button type="button" className="btn sm" onClick={() => onNavigateTab?.('autopilot')}>
-              <Activity size={13} /> Settings &amp; Radar
-            </button>
+              {apRunning ? (
+                <button type="button" className="btn sm amber" disabled={!!busy} onClick={() => handleAutopilotAction('stop')}>
+                  <Pause size={13} /> Pause
+                </button>
+              ) : (
+                <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleAutopilotAction('start')}>
+                  <Play size={13} /> Start 24/7
+                </button>
+              )}
+              <button type="button" className="btn sm" onClick={() => onNavigateTab?.('autopilot')}>
+                <Activity size={13} /> Settings &amp; Radar
+              </button>
+            </div>
           </div>
         </div>
       ) : (
@@ -904,40 +917,48 @@ export default function JobsTab({
           <div className="banner warn" style={{ flexWrap: 'wrap', gap: 10, marginBottom: 0 }}>
             <div>
               <strong>Manual Apply Menu:</strong>{' '}
-              {counts.manualReady} job(s) ready to open (LinkedIn, Workday, CAPTCHA, or external ATS forms) ·{' '}
-              {counts.allLinks} non-email link(s) total · <strong>{openedIds.size}</strong> opened this session
+              {counts.manualReady} job(s) ready to open · <strong>{openedIds.size}</strong> opened
             </div>
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              {extReady ? (
-                <span className="pill high" title="Links open in your logged-in Chrome profile with PingHR Auto-Fill active">
-                  <span className="dot on" /> Running Chrome Connected ✓
-                </span>
-              ) : (
-                <button
-                  type="button"
-                  className="btn sm primary"
-                  onClick={() => setExtGuideOpen((v) => !v)}
-                  title="Connect Auto-Fill directly to your normal logged-in Chrome profile"
-                >
-                  <Wand2 size={13} /> Connect Running Chrome Profile (15s Setup)
-                </button>
-              )}
-              <button type="button" className="btn sm" onClick={() => setExtGuideOpen((v) => !v)}>
-                {extGuideOpen ? 'Hide Chrome Setup' : 'Chrome Extension'}
+              <button
+                type="button"
+                className="btn sm mobile-tools-toggle"
+                onClick={() => setMobileToolsOpen((v) => !v)}
+              >
+                {mobileToolsOpen ? 'Hide Tools ▴' : 'Chrome & URL Tools ▾'}
               </button>
-              {openedPendingCount > 0 && (
-                <button type="button" className="btn sm green" disabled={!!busy} onClick={handleMarkOpenedApplied}>
-                  Mark Opened Applied ({openedPendingCount})
+              <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
+                {extReady ? (
+                  <span className="pill high" title="Links open in your logged-in Chrome profile with PingHR Auto-Fill active">
+                    <span className="dot on" /> Running Chrome Connected ✓
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    onClick={() => setExtGuideOpen((v) => !v)}
+                    title="Connect Auto-Fill directly to your normal logged-in Chrome profile"
+                  >
+                    <Wand2 size={13} /> Connect Running Chrome Profile (15s Setup)
+                  </button>
+                )}
+                <button type="button" className="btn sm" onClick={() => setExtGuideOpen((v) => !v)}>
+                  {extGuideOpen ? 'Hide Chrome Setup' : 'Chrome Extension'}
                 </button>
-              )}
-              {counts.unreachable > 0 && (
-                <button type="button" className="btn sm" disabled={!!busy} onClick={handleArchiveDead}>
-                  {busy === 'archive' ? 'Archiving...' : `Archive Dead (${counts.unreachable})`}
+                {openedPendingCount > 0 && (
+                  <button type="button" className="btn sm green" disabled={!!busy} onClick={handleMarkOpenedApplied}>
+                    Mark Opened Applied ({openedPendingCount})
+                  </button>
+                )}
+                {counts.unreachable > 0 && (
+                  <button type="button" className="btn sm" disabled={!!busy} onClick={handleArchiveDead}>
+                    {busy === 'archive' ? 'Archiving...' : `Archive Dead (${counts.unreachable})`}
+                  </button>
+                )}
+                <button type="button" className="btn sm" onClick={() => onNavigateTab?.('auto_apply')}>
+                  <Zap size={13} /> Go to Auto Apply ({counts.autoQueue})
                 </button>
-              )}
-              <button type="button" className="btn sm" onClick={() => onNavigateTab?.('auto_apply')}>
-                <Zap size={13} /> Go to Auto Apply ({counts.autoQueue})
-              </button>
+              </div>
             </div>
           </div>
 
@@ -972,19 +993,18 @@ export default function JobsTab({
       )}
 
       {/* Direct Company Career / Job URL Importer */}
+      <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
       <form
         onSubmit={handleImportJobUrl}
-        className="card"
-        style={{ padding: '10px 12px', marginBottom: 12, display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }}
+        className="card url-import-form"
       >
         <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: '0.84rem', fontWeight: 600 }}>
           <Globe size={14} color="#818cf8" />
           <span>Company Career / Job URL:</span>
         </div>
         <input
-          className="input"
-          style={{ flex: '1 1 280px', minWidth: 220 }}
-          placeholder="Paste https://company.com/jobs/... (extracts HR email & sibling openings)"
+          className="input url-import-input"
+          placeholder="Paste company career or job URL (https://...)"
           value={importUrl}
           onChange={(e) => setImportUrl(e.target.value)}
         />
@@ -1000,6 +1020,7 @@ export default function JobsTab({
           <Zap size={13} /> {busy === 'import-url' ? 'Scanning & Applying...' : 'Scan & Apply'}
         </button>
       </form>
+      </div>
 
       {/* Search & Fetch Toolbar */}
       <div className="toolbar">
@@ -1014,7 +1035,7 @@ export default function JobsTab({
           />
         </div>
 
-        <select className="input" style={{ width: 205 }} value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
+        <select className="input toolbar-select" value={statusFilter} onChange={(e) => setStatusFilter(e.target.value)}>
           {filterTabs.map((ft) => (
             <option key={ft.id} value={ft.id}>{ft.label}</option>
           ))}
@@ -1024,97 +1045,104 @@ export default function JobsTab({
           <option value="all">All Jobs ({jobs.length})</option>
         </select>
 
-        <select className="input" style={{ width: 135 }} value={selectedRole} onChange={(e) => setSelectedRole(e.target.value)}>
-          <option value="">All Roles</option>
-          {roles.map((r) => <option key={r} value={r}>{r.toUpperCase()}</option>)}
-        </select>
+        <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
+          <select className="input toolbar-select-sm" value={selectedRole} onChange={(e) => setSelectedRole(e.target.value)}>
+            <option value="">All Roles</option>
+            {roles.map((r) => <option key={r} value={r}>{r.toUpperCase()}</option>)}
+          </select>
 
-        <div className="pop-wrap">
-          <button type="button" className="btn" onClick={() => setRegionOpen((v) => !v)}>
-            Regions ({selectedRegions.length || 'All'})
-          </button>
-          {regionOpen && (
-            <div className="popover">
-              <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
-                <strong style={{ fontSize: '0.84rem' }}>Target Regions</strong>
-                <button type="button" className="btn sm" onClick={() => setSelectedRegions([])}>Clear</button>
+          <div className="pop-wrap">
+            <button type="button" className="btn" onClick={() => setRegionOpen((v) => !v)}>
+              Regions ({selectedRegions.length || 'All'})
+            </button>
+            {regionOpen && (
+              <div className="popover">
+                <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 8 }}>
+                  <strong style={{ fontSize: '0.84rem' }}>Target Regions</strong>
+                  <button type="button" className="btn sm" onClick={() => setSelectedRegions([])}>Clear</button>
+                </div>
+                <div className="chip-grid">
+                  {regions.map((r) => (
+                    <button
+                      key={r.id}
+                      type="button"
+                      className={`chip-btn ${selectedRegions.includes(r.id) ? 'active' : ''}`}
+                      onClick={() => toggleRegion(r.id)}
+                    >
+                      {r.label}
+                    </button>
+                  ))}
+                </div>
               </div>
-              <div className="chip-grid">
-                {regions.map((r) => (
-                  <button
-                    key={r.id}
-                    type="button"
-                    className={`chip-btn ${selectedRegions.includes(r.id) ? 'active' : ''}`}
-                    onClick={() => toggleRegion(r.id)}
-                  >
-                    {r.label}
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
+            )}
+          </div>
+
+          <input
+            className="input toolbar-score-input"
+            type="number"
+            min={0}
+            max={100}
+            title="Minimum match score"
+            value={minScore}
+            onChange={(e) => setMinScore(e.target.value)}
+          />
         </div>
-
-        <input
-          className="input"
-          type="number"
-          min={0}
-          max={100}
-          style={{ width: 82 }}
-          title="Minimum match score"
-          value={minScore}
-          onChange={(e) => setMinScore(e.target.value)}
-        />
 
         <button type="button" className="btn primary" disabled={!!busy} onClick={() => runFetch(false, false)}>
           <RefreshCw size={14} /> {busy === 'fetch' ? 'Fetching...' : 'Find Live Jobs'}
         </button>
-        <button type="button" className="btn" disabled={!!busy} onClick={() => runFetch(true, false)} title="Match cached shared jobs instantly">
-          <Sparkles size={14} /> {busy === 'cache' ? 'Matching...' : 'Quick Match'}
-        </button>
 
-        {!isManual && (
-          <>
-            <button type="button" className="btn" disabled={!!busy} onClick={handleSeedPartners}>
-              Partner Leads
-            </button>
-            <button
-              type="button"
-              className="btn"
-              disabled={!!busy}
-              onClick={handleWebApplyBatch}
-              title="Attempt headless Playwright auto-apply on up to 5 ATS-form jobs"
-            >
-              <Wand2 size={14} /> {busy === 'web-batch' ? 'Applying...' : 'Web Auto-Apply (5)'}
-            </button>
-            {counts.followUpDue > 0 && (
-              <button type="button" className="btn primary" disabled={!!busy} onClick={handleSendFollowUps}>
-                {busy === 'followup' ? 'Following up...' : `Send Follow-Ups (${counts.followUpDue})`}
+        <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
+          <button type="button" className="btn" disabled={!!busy} onClick={() => runFetch(true, false)} title="Match cached shared jobs instantly">
+            <Sparkles size={14} /> {busy === 'cache' ? 'Matching...' : 'Quick Match'}
+          </button>
+
+          {!isManual && (
+            <>
+              <button type="button" className="btn" disabled={!!busy} onClick={handleSeedPartners}>
+                Partner Leads
               </button>
-            )}
-            <button type="button" className="btn" disabled={!!busy} onClick={handleRecoverBounced} title="Analyze bounced jobs, fix typos/emails, or move to Manual Apply">
-              <RefreshCw size={14} /> {busy === 'recover' ? 'Recovering...' : 'Recover Bounced'}
-            </button>
-          </>
-        )}
+              <button
+                type="button"
+                className="btn"
+                disabled={!!busy}
+                onClick={handleWebApplyBatch}
+                title="Attempt headless Playwright auto-apply on up to 5 ATS-form jobs"
+              >
+                <Wand2 size={14} /> {busy === 'web-batch' ? 'Applying...' : 'Web Auto-Apply (5)'}
+              </button>
+              {counts.followUpDue > 0 && (
+                <button type="button" className="btn primary" disabled={!!busy} onClick={handleSendFollowUps}>
+                  {busy === 'followup' ? 'Following up...' : `Send Follow-Ups (${counts.followUpDue})`}
+                </button>
+              )}
+              <button type="button" className="btn" disabled={!!busy} onClick={handleRecoverBounced} title="Analyze bounced jobs, fix typos/emails, or move to Manual Apply">
+                <RefreshCw size={14} /> {busy === 'recover' ? 'Recovering...' : 'Recover Bounced'}
+              </button>
+            </>
+          )}
 
-        <a className="btn" href="/api/jobs/export.csv">
-          <Download size={14} /> CSV
-        </a>
+          <a className="btn" href="/api/jobs/export.csv">
+            <Download size={14} /> CSV
+          </a>
+        </div>
       </div>
 
       {/* Quick Filter Chips */}
-      <div className="chip-grid" style={{ marginBottom: 12 }}>
-        {filterTabs.map((ft) => (
-          <button
-            key={ft.id}
-            type="button"
-            className={`chip-btn ${statusFilter === ft.id ? 'active' : ''}`}
-            onClick={() => setStatusFilter(ft.id)}
-          >
-            {ft.label}
-          </button>
-        ))}
+      <div className={`jobs-extra-controls ${mobileToolsOpen ? 'open' : ''}`}>
+        <div className="chip-grid" style={{ marginBottom: 12 }}>
+          {filterTabs.map((ft) => (
+            <button
+              key={ft.id}
+              type="button"
+              className={`chip-btn ${statusFilter === ft.id ? 'active' : ''}`}
+              onClick={() => setStatusFilter(ft.id)}
+            >
+              {ft.label}
+            </button>
+          ))}
+        </div>
+      </div>
       </div>
 
       {selectedIds.length > 0 && (
@@ -1164,7 +1192,7 @@ export default function JobsTab({
         </div>
       )}
 
-      <div className="split-layout">
+      <div className={`split-layout ${mobilePane === 'detail' && detail ? 'mobile-detail' : ''}`}>
         <div className="split-left">
           <div className="list-head">
             <span>{filtered.length} matching job(s)</span>
@@ -1215,7 +1243,10 @@ export default function JobsTab({
                     <div
                       key={j.id}
                       className={`job-card ${activeId === j.id ? 'active' : ''}`}
-                      onClick={() => setActiveId(j.id)}
+                      onClick={() => {
+                        setActiveId(j.id)
+                        setMobilePane('detail')
+                      }}
                     >
                       <input
                         type="checkbox"
@@ -1298,7 +1329,17 @@ export default function JobsTab({
             </div>
           ) : (
             <div>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 12 }}>
+              <div className="mobile-back-bar">
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => setMobilePane('list')}
+                >
+                  <ArrowLeft size={14} /> Back to Jobs ({filtered.length})
+                </button>
+                <span className={`pill ${detail.score >= 60 ? 'high' : 'mid'}`}>Match {detail.score}%</span>
+              </div>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 12, marginBottom: 12, flexWrap: 'wrap' }}>
                 <div>
                   <h3 style={{ margin: '0 0 4px', fontSize: '1.15rem' }}>{detail.title}</h3>
                   <div style={{ color: 'var(--muted)', fontSize: '0.88rem' }}>

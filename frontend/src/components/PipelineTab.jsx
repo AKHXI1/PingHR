@@ -33,6 +33,8 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
   const [analyzing, setAnalyzing] = useState(false)
   const [scope, setScope] = useState('auto') // 'auto' | 'all' | 'manual' | 'replied' | 'failures'
   const [colLimits, setColLimits] = useState({})
+  const [mobileCol, setMobileCol] = useState('applied')
+  const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false)
 
   async function handleCheckReplies() {
     setChecking(true)
@@ -92,12 +94,33 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
   }, [jobs, scope])
 
   const columns = [
-    { key: 'pending_auto', title: 'Pending Auto-Apply' },
-    { key: 'applied', title: scope === 'manual' ? 'Manual Applied' : 'Auto-Applied (Sent)' },
-    { key: 'replies_interviews', title: 'Replies, Interviews & Offers' },
-    { key: 'manual_fallback', title: 'Moved to Manual Portal' },
-    { key: 'not_applied', title: 'Not Applied (Failed / Skipped)' },
+    { key: 'pending_auto', title: 'Pending Auto-Apply', shortTitle: 'Pending Auto' },
+    { key: 'applied', title: scope === 'manual' ? 'Manual Applied' : 'Auto-Applied (Sent)', shortTitle: scope === 'manual' ? 'Manual Sent' : 'Sent' },
+    { key: 'replies_interviews', title: 'Replies, Interviews & Offers', shortTitle: 'Replies' },
+    { key: 'manual_fallback', title: 'Moved to Manual Portal', shortTitle: 'Manual Portal' },
+    { key: 'not_applied', title: 'Not Applied (Failed / Skipped)', shortTitle: 'Not Applied' },
   ]
+
+  const columnBuckets = useMemo(
+    () =>
+      columns.map((col) => {
+        const items = scopedJobs
+          .filter((j) => getColumnKey(j) === col.key)
+          .sort((a, b) => {
+            const fa = a.moved_from_failure ? 2 : (a.replied_at ? 1 : 0)
+            const fb = b.moved_from_failure ? 2 : (b.replied_at ? 1 : 0)
+            if (fa !== fb) return fb - fa
+            return (b.score || 0) - (a.score || 0)
+          })
+        return { ...col, items }
+      }),
+    [scopedJobs, scope],
+  )
+
+  function selectScope(nextScope, defaultCol) {
+    setScope(nextScope)
+    setMobileCol(defaultCol)
+  }
 
   const nar = stats.not_applied_reasons || {}
   const repliedCount = jobs.filter((j) => j.replied_at).length
@@ -110,7 +133,7 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
           <div style={{ fontWeight: 700, fontSize: '0.94rem' }}>
             Application &amp; Outreach Kanban ({jobs.length} total jobs)
           </div>
-          <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
+          <div className="kanban-desc" style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
             Tracks auto-applied emails, real HR replies vs auto-acks, bounced/failure redirects moved to Manual Portal, and exact Not-Applied reasons.
           </div>
         </div>
@@ -121,11 +144,18 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
           <button type="button" className="btn primary" disabled={checking || analyzing} onClick={handleCheckReplies}>
             {checking ? <RefreshCw size={14} /> : <Inbox size={14} />} {checking ? 'Checking Inbox...' : 'Check Inbox Replies'}
           </button>
+          <button
+            type="button"
+            className="btn sm mobile-only-inline"
+            onClick={() => setMobileSummaryOpen((v) => !v)}
+          >
+            {mobileSummaryOpen ? 'Hide Stats ▴' : 'Summary Counters ▾'}
+          </button>
         </div>
       </div>
 
       {/* Applied vs Not Applied Disposition Strip */}
-      <div className="card" style={{ padding: '10px 14px', display: 'grid', gap: 8 }}>
+      <div className={`card mobile-collapsible ${mobileSummaryOpen ? 'open' : ''}`} style={{ padding: '10px 14px', display: 'grid', gap: 8 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: '0.8rem' }}>
           <strong style={{ color: 'var(--green)' }}>Applied ({stats.applied_total ?? 0}):</strong>
           <span className="pill high">Auto-Applied: {stats.applied_auto ?? 0}</span>
@@ -150,37 +180,47 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
 
       {/* Kanban Scope Filters */}
       <div className="chip-grid">
-        <button type="button" className={`chip-btn ${scope === 'auto' ? 'active' : ''}`} onClick={() => setScope('auto')}>
+        <button type="button" className={`chip-btn ${scope === 'auto' ? 'active' : ''}`} onClick={() => selectScope('auto', 'applied')}>
           Auto-Applied &amp; Replies (Default)
         </button>
-        <button type="button" className={`chip-btn ${scope === 'all' ? 'active' : ''}`} onClick={() => setScope('all')}>
+        <button type="button" className={`chip-btn ${scope === 'all' ? 'active' : ''}`} onClick={() => selectScope('all', 'applied')}>
           All Jobs ({jobs.length})
         </button>
-        <button type="button" className={`chip-btn ${scope === 'replied' ? 'active' : ''}`} onClick={() => setScope('replied')}>
+        <button type="button" className={`chip-btn ${scope === 'replied' ? 'active' : ''}`} onClick={() => selectScope('replied', 'replies_interviews')}>
           All Replies ({repliedCount})
         </button>
-        <button type="button" className={`chip-btn ${scope === 'failures' ? 'active' : ''}`} onClick={() => setScope('failures')}>
+        <button type="button" className={`chip-btn ${scope === 'failures' ? 'active' : ''}`} onClick={() => selectScope('failures', 'manual_fallback')}>
           Bounces &amp; Failure Redirects ({failureCount})
         </button>
-        <button type="button" className={`chip-btn ${scope === 'manual' ? 'active' : ''}`} onClick={() => setScope('manual')}>
+        <button type="button" className={`chip-btn ${scope === 'manual' ? 'active' : ''}`} onClick={() => selectScope('manual', 'applied')}>
           Manual Portal Only
         </button>
       </div>
 
+      {/* Mobile Stage Switcher (replaces 5-col horizontal scroll on phones) */}
+      <div className="mobile-kanban-tabs" role="tablist" aria-label="Pipeline stages">
+        {columnBuckets.map((col) => (
+          <button
+            key={col.key}
+            type="button"
+            role="tab"
+            aria-selected={mobileCol === col.key}
+            className={`chip-btn ${mobileCol === col.key ? 'active' : ''}`}
+            style={{ whiteSpace: 'nowrap' }}
+            onClick={() => setMobileCol(col.key)}
+          >
+            {col.shortTitle} ({col.items.length})
+          </button>
+        ))}
+      </div>
+
       <div className="kanban">
-        {columns.map((col) => {
-          const items = scopedJobs
-            .filter((j) => getColumnKey(j) === col.key)
-            .sort((a, b) => {
-              const fa = a.moved_from_failure ? 2 : (a.replied_at ? 1 : 0)
-              const fb = b.moved_from_failure ? 2 : (b.replied_at ? 1 : 0)
-              if (fa !== fb) return fb - fa
-              return (b.score || 0) - (a.score || 0)
-            })
+        {columnBuckets.map((col) => {
+          const items = col.items
           const limit = colLimits[col.key] || 50
           const visible = items.slice(0, limit)
           return (
-            <div key={col.key} className="kanban-col">
+            <div key={col.key} className={`kanban-col ${mobileCol === col.key ? 'mobile-active' : ''}`}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
                 <strong style={{ fontSize: '0.86rem' }}>{col.title}</strong>
                 <span className="pill">{items.length}</span>
