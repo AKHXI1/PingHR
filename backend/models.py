@@ -23,6 +23,7 @@ def utcnow() -> datetime:
 
 DEFAULT_SEARCH_TITLES = [
     "software engineer",
+    "software developer",
     "full stack developer",
     "backend developer",
     "frontend developer",
@@ -35,6 +36,7 @@ DEFAULT_SEARCH_TITLES = [
 DEFAULT_SEARCH_EXCLUDE = [
     "director",
     "principal",
+    "staff engineer",
     "unpaid",
     "sales",
     "marketing",
@@ -43,6 +45,10 @@ DEFAULT_SEARCH_EXCLUDE = [
     "telecaller",
     "accountant",
     "business development",
+    "account executive",
+    "people partner",
+    "dental",
+    "doctor",
     "hr ",
     "seo",
 ]
@@ -66,6 +72,7 @@ DEFAULT_ENABLED_SOURCES = [
     "infopark",
     "technopark",
     "cyberpark",
+    "company_careers",
     "adzuna",
     "jsearch",
     "jooble",
@@ -87,6 +94,18 @@ DEFAULT_ATS_BOARDS = {
     ],
 }
 
+DEFAULT_ATS_DEFAULTS = {
+    "work_authorized_countries": ["India"],
+    "requires_sponsorship": True,
+    "experience_years": "1",
+    "notice_period": "Immediate",
+    "willing_to_relocate": True,
+    "remote_ready": True,
+    "expected_salary": "",
+    "decline_eeo": True,
+    "privacy_consent": True,
+}
+
 
 class User(Base):
     __tablename__ = "users"
@@ -106,6 +125,7 @@ class User(Base):
     autopilot = relationship("UserAutopilotState", back_populates="user", uselist=False, cascade="all, delete-orphan")
     sessions = relationship("UserSession", back_populates="user", cascade="all, delete-orphan")
     user_jobs = relationship("UserJob", back_populates="user", cascade="all, delete-orphan")
+    dismissed_jobs = relationship("UserDismissedJob", back_populates="user", cascade="all, delete-orphan")
     feedbacks = relationship("Feedback", back_populates="user", cascade="all, delete-orphan")
 
 
@@ -143,6 +163,7 @@ class UserProfile(Base):
     resume_blob = Column(LargeBinary, nullable=True)
     resume_text = Column(Text, default="", nullable=False)
     resume_skills_json = Column(Text, default="[]", nullable=False)
+    resume_draft_json = Column(Text, default="", nullable=False)
 
     search_titles_json = Column(Text, default=lambda: json.dumps(DEFAULT_SEARCH_TITLES), nullable=False)
     search_exclude_json = Column(Text, default=lambda: json.dumps(DEFAULT_SEARCH_EXCLUDE), nullable=False)
@@ -170,6 +191,7 @@ class UserProfile(Base):
     verify_mx = Column(Boolean, default=True, nullable=False)
     dedupe_domain = Column(Boolean, default=True, nullable=False)
     excluded_domains_json = Column(Text, default="[]", nullable=False)
+    ats_defaults_json = Column(Text, default=lambda: json.dumps(DEFAULT_ATS_DEFAULTS), nullable=False)
     autopilot_interval_min = Column(Integer, default=30, nullable=False)
     autopilot_max_per_cycle = Column(Integer, default=3, nullable=False)
 
@@ -209,6 +231,7 @@ class JobListing(Base):
     company = Column(String(200), default="", nullable=False)
     location = Column(String(250), default="", nullable=False)
     url = Column(Text, default="", nullable=False)
+    apply_url = Column(Text, default="", nullable=False)
     description = Column(Text, default="", nullable=False)
     posted = Column(String(100), default="", nullable=False)
     email = Column(String(255), default="", nullable=False)
@@ -216,6 +239,7 @@ class JobListing(Base):
     fetched_at = Column(DateTime, default=utcnow, nullable=False)
 
     user_jobs = relationship("UserJob", back_populates="listing", cascade="all, delete-orphan")
+    dismissed_by = relationship("UserDismissedJob", back_populates="listing", cascade="all, delete-orphan")
 
 
 class UserJob(Base):
@@ -236,11 +260,13 @@ class UserJob(Base):
     notes = Column(Text, default="", nullable=False)
     workweek_override = Column(String(20), default="auto", nullable=False)
     applied_at = Column(DateTime, nullable=True)
+    follow_up_at = Column(DateTime, nullable=True)
     message_id = Column(String(255), default="", nullable=False)
     reply_from = Column(String(255), default="", nullable=False)
     reply_subject = Column(String(300), default="", nullable=False)
     reply_date = Column(String(100), default="", nullable=False)
     reply_snippet = Column(Text, default="", nullable=False)
+    reply_kind = Column(String(20), default="", nullable=False)
     replied_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
@@ -252,14 +278,15 @@ class UserAutopilotState(Base):
     __tablename__ = "user_autopilot_states"
 
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
-    interval_min = Column(Integer, default=30, nullable=False)
-    max_per_cycle = Column(Integer, default=3, nullable=False)
+    interval_min = Column(Integer, default=5, nullable=False)
+    max_per_cycle = Column(Integer, default=0, nullable=False)
     regions_json = Column(Text, default="[]", nullable=False)
     role = Column(String(100), default="", nullable=False)
     weekend_policy = Column(String(20), default="smart", nullable=False)
     enabled = Column(Boolean, default=False, nullable=False)
     last_run = Column(String(40), default="", nullable=False)
     next_run = Column(String(40), default="", nullable=False)
+    last_recheck_at = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)
     logs_json = Column(Text, default="[]", nullable=False)
 
@@ -275,6 +302,24 @@ class BouncedEmail(Base):
     email = Column(String(255), nullable=False)
     reason = Column(String(255), default="", nullable=False)
     created_at = Column(DateTime, default=utcnow, nullable=False)
+
+
+class UserDismissedJob(Base):
+    """Stores jobs discarded after recheck so unchanged junk doesn't return while apply-able updates re-enter."""
+    __tablename__ = "user_dismissed_jobs"
+    __table_args__ = (UniqueConstraint("user_id", "job_id", name="uq_user_dismissed_job"),)
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    job_id = Column(Integer, ForeignKey("job_listings.id", ondelete="CASCADE"), nullable=False, index=True)
+    reason = Column(String(200), default="", nullable=False)
+    email_snap = Column(String(255), default="", nullable=False)
+    apply_url_snap = Column(Text, default="", nullable=False)
+    profile_sig = Column(String(64), default="", nullable=False)
+    dismissed_at = Column(DateTime, default=utcnow, nullable=False)
+
+    user = relationship("User", back_populates="dismissed_jobs")
+    listing = relationship("JobListing", back_populates="dismissed_by")
 
 
 class SentHash(Base):

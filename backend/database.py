@@ -72,6 +72,22 @@ def init_db():
         if "email_provider" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN email_provider VARCHAR(30) NOT NULL DEFAULT 'auto'"))
+        if "resume_draft_json" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE user_profiles ADD COLUMN resume_draft_json TEXT NOT NULL DEFAULT ''"))
+        if "ats_defaults_json" not in cols:
+            default_ats_json = json.dumps(backend.models.DEFAULT_ATS_DEFAULTS)
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE user_profiles ADD COLUMN ats_defaults_json TEXT NOT NULL DEFAULT '{}'"))
+                conn.execute(
+                    text("UPDATE user_profiles SET ats_defaults_json = :val WHERE ats_defaults_json = '{}'"),
+                    {"val": default_ats_json},
+                )
+    if "job_listings" in inspector.get_table_names():
+        lcols = {c["name"] for c in inspector.get_columns("job_listings")}
+        if "apply_url" not in lcols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE job_listings ADD COLUMN apply_url TEXT NOT NULL DEFAULT ''"))
     if "user_secrets" in inspector.get_table_names():
         scols = {c["name"] for c in inspector.get_columns("user_secrets")}
         with engine.begin() as conn:
@@ -91,9 +107,13 @@ def init_db():
                 conn.execute(text("ALTER TABLE users ADD COLUMN admin_note TEXT NOT NULL DEFAULT ''"))
     if "user_jobs" in inspector.get_table_names():
         jcols = {c["name"] for c in inspector.get_columns("user_jobs")}
-        if "workweek_override" not in jcols:
-            with engine.begin() as conn:
+        with engine.begin() as conn:
+            if "workweek_override" not in jcols:
                 conn.execute(text("ALTER TABLE user_jobs ADD COLUMN workweek_override VARCHAR(20) NOT NULL DEFAULT 'auto'"))
+            if "follow_up_at" not in jcols:
+                conn.execute(text(f"ALTER TABLE user_jobs ADD COLUMN follow_up_at {dt_col} NULL"))
+            if "reply_kind" not in jcols:
+                conn.execute(text("ALTER TABLE user_jobs ADD COLUMN reply_kind VARCHAR(20) NOT NULL DEFAULT ''"))
     if "user_autopilot_states" in inspector.get_table_names():
         acols = {c["name"] for c in inspector.get_columns("user_autopilot_states")}
         bool_false = "0" if is_sqlite else "FALSE"
@@ -102,3 +122,5 @@ def init_db():
                 conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN weekend_policy VARCHAR(20) NOT NULL DEFAULT 'smart'"))
             if "enabled" not in acols:
                 conn.execute(text(f"ALTER TABLE user_autopilot_states ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT {bool_false}"))
+            if "last_recheck_at" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_recheck_at VARCHAR(40) NOT NULL DEFAULT ''"))

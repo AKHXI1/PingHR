@@ -47,6 +47,8 @@ class Client:
 
 def main():
     tmp_dir = Path(tempfile.mkdtemp(prefix="jobpilot_test_"))
+    os.environ["JOBPILOT_DATA_DIR"] = str(tmp_dir)
+    os.environ.pop("DATABASE_URL", None)
     port = _free_port()
     env = {
         **os.environ,
@@ -56,12 +58,13 @@ def main():
         "ADMIN_PASSWORD": "TestAdminPassword123!",
         "PYTHONUNBUFFERED": "1",
     }
+    log_file = (tmp_dir / "uvicorn.log").open("w", encoding="utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "uvicorn", "backend.main:app", "--host", "127.0.0.1", "--port", str(port)],
         cwd=str(ROOT),
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
         text=True,
     )
     base = f"http://127.0.0.1:{port}"
@@ -70,8 +73,9 @@ def main():
         last_err = None
         for _ in range(40):
             if proc.poll() is not None:
-                out, err = proc.communicate()
-                raise RuntimeError(f"Server exited early ({proc.returncode}):\nSTDOUT:{out}\nSTDERR:{err}")
+                log_file.flush()
+                log_txt = (tmp_dir / "uvicorn.log").read_text(encoding="utf-8", errors="replace")
+                raise RuntimeError(f"Server exited early ({proc.returncode}):\n{log_txt}")
             try:
                 st, body = alice.req("GET", "/api/health")
                 if st == 200:
@@ -82,8 +86,10 @@ def main():
             time.sleep(0.25)
         else:
             proc.terminate()
-            out, err = proc.communicate(timeout=5)
-            raise RuntimeError(f"Server failed to start in time ({last_err}).\nSTDOUT:{out}\nSTDERR:{err}")
+            proc.wait(timeout=5)
+            log_file.flush()
+            log_txt = (tmp_dir / "uvicorn.log").read_text(encoding="utf-8", errors="replace")
+            raise RuntimeError(f"Server failed to start in time ({last_err}).\n{log_txt}")
 
         # 1. Root serves built React SPA
         st, html = alice.req("GET", "/")
@@ -305,6 +311,316 @@ def main():
         assert _resolve_email_transport(fake_p, {"resend_api_key": "re_test"}) == "resend"
         assert has_email_delivery_configured(fake_p, {"gmail_bridge_url": "https://script.google.com/macros/s/x/exec"}) is True
 
+        # 7h. Resume Editor: auto-import, save draft, live ATS preview, PDF/DOCX export, Smart Tailor, and Publish
+        st, r_draft = alice.req("GET", "/api/resume/draft")
+        assert st == 200 and r_draft["ok"] is True and r_draft["draft"]["personal"]["full_name"] == "Alice Python"
+
+        edited_draft = {
+            "template": "modern",
+            "accent_color": "#1e3a8a",
+            "personal": {
+                "full_name": "Alice Python",
+                "headline": "Backend Python & FastAPI Engineer",
+                "email": "alice@example.com",
+                "phone": "+1 555 234 5678",
+                "location": "Remote",
+                "links": ["https://github.com/alicepython", "https://linkedin.com/in/alicepython"],
+            },
+            "summary": "Backend Software Engineer building scalable Python, FastAPI, PostgreSQL, and Docker services.",
+            "skills": [
+                {"category": "Backend & Cloud", "items": ["Python", "FastAPI", "Django", "PostgreSQL", "Docker", "Redis", "Git", "Linux"]},
+            ],
+            "experience": [
+                {
+                    "role": "Software Engineer",
+                    "company": "Acme Cloud",
+                    "location": "Remote",
+                    "start": "Jan 2023",
+                    "end": "Present",
+                    "bullets": [
+                        "Built FastAPI microservices serving 50,000+ daily requests and reduced latency by 35%.",
+                        "Worked on automated CI/CD pipelines with Docker and GitHub Actions cutting deploy time by 50%.",
+                        "Optimized PostgreSQL queries improving dashboard throughput by 3x across 12 modules.",
+                        "Led migration of legacy monolith endpoints to async Python workers with 99.9% uptime.",
+                    ],
+                }
+            ],
+            "projects": [
+                {
+                    "name": "PingHR Engine",
+                    "tech": "Python, FastAPI, React",
+                    "link": "https://github.com/alicepython/pinghr",
+                    "bullets": ["Architected multi-user job matching engine scoring 2,000+ listings per minute."],
+                }
+            ],
+            "education": [
+                {"degree": "B.S. in Computer Science", "school": "State University", "location": "Remote", "dates": "2019 - 2023", "details": "GPA 3.9/4.0"}
+            ],
+            "certifications": [
+                {"name": "AWS Certified Developer", "issuer": "Amazon Web Services", "date": "2024"}
+            ],
+        }
+        st, r_save = alice.req("PUT", "/api/resume/draft", {"draft": edited_draft})
+        assert st == 200 and r_save["ok"] is True and r_save["ats"]["overall_score"] >= 75
+
+        st, r_ats = alice.req("POST", "/api/resume/ats-preview", {
+            "draft": edited_draft,
+            "job_description": "Looking for a Python, FastAPI, PostgreSQL, Docker, Kubernetes engineer.",
+        })
+        assert st == 200 and r_ats["ats"]["jd_match"]["score"] >= 60
+
+        st, r_tailor = alice.req("POST", "/api/resume/ai-tailor", {
+            "draft": edited_draft,
+            "job_description": "Looking for a Python, FastAPI, PostgreSQL, Docker engineer.",
+            "mode": "tailor",
+        })
+        assert st == 200 and r_tailor["ok"] is True and isinstance(r_tailor["suggestions"]["notes"], list)
+
+        # Verify PDF & DOCX binary exports parse cleanly via pypdf / python-docx
+        from backend.services.matcher import extract_resume_text
+        from backend.services.resume_builder import draft_to_docx_bytes, draft_to_pdf_bytes
+        pdf_bytes = draft_to_pdf_bytes(edited_draft)
+        assert pdf_bytes.startswith(b"%PDF-1.4")
+        pdf_extracted = extract_resume_text(pdf_bytes, "resume.pdf")
+        assert "Alice Python" in pdf_extracted and "FastAPI" in pdf_extracted and "Acme Cloud" in pdf_extracted
+        docx_bytes = draft_to_docx_bytes(edited_draft)
+        docx_extracted = extract_resume_text(docx_bytes, "resume.docx")
+        assert "Alice Python" in docx_extracted and "FastAPI" in docx_extracted
+
+        st, r_pub = alice.req("POST", "/api/resume/publish", {"draft": edited_draft, "format": "pdf", "sync_profile": True, "rescore": True})
+        assert st == 200 and r_pub["ok"] is True and r_pub["resume_filename"].endswith(".pdf")
+        assert r_pub["ats"]["categories"]["parseability"]["score"] >= 20
+        st, prof_after = alice.req("GET", "/api/profile")
+        assert st == 200 and prof_after["resume_filename"] == r_pub["resume_filename"] and "Acme Cloud" in prof_after["resume_text"]
+
+        # 7i. ADA/non-HR email blocking, reply stage classification, & non-tech/US-only job filtering
+        from backend.services.outreach import (
+            _email_matches_site_or_company,
+            _extract_email_body,
+            _extract_links_from_job_html,
+            build_follow_up_message,
+            classify_reply_kind,
+            classify_reply_stage,
+            decode_cfemail,
+            extract_emails_from_html,
+            is_non_hr_email,
+            verify_email_deliverability,
+        )
+        from backend.services.matcher import matches_target_regions, score_job
+        from backend.services.form_filler import build_applicant_kit, _is_authorized_for_job
+        assert is_non_hr_email("accommodations-ext@figma.com") is True
+        assert is_non_hr_email("reasonableaccommodations@airbnb.com") is True
+        assert is_non_hr_email("security@linear.app") is True
+        assert is_non_hr_email("pr@canonical.com") is True
+        assert is_non_hr_email("media@abnormal.ai") is True
+        assert is_non_hr_email("careers@acme.com") is False
+        ok_ada, _ = verify_email_deliverability(None, None, "accommodations@audioeye.com", check_mx=False)
+        assert ok_ada is False
+        assert classify_reply_stage("Next Step in Your Application", "Please fill in the Application Form") == "interview"
+        assert classify_reply_stage("Update", "Unfortunately, we are not moving forward at this time.") == "rejected"
+        assert classify_reply_stage("Automatic reply", "Thank you for applying, we received your application.") is None
+        sc_nontech, _, _ = score_job(
+            {"title": "Account Executive, Enterprise", "description": "Use Figma and Git.", "location": "Berlin"},
+            ["figma", "git", "python"], ["software engineer"], [], [], max_exp=3,
+        )
+        assert sc_nontech is None
+        sc_usonly, _, _ = score_job(
+            {"title": "Software Engineer", "description": "Python FastAPI US work authorization required.", "location": "Remote"},
+            ["python", "fastapi"], ["software engineer"], [], ["india", "remote"], max_exp=3,
+        )
+        assert sc_usonly is None
+        sc_latam, _, _ = score_job(
+            {"title": "Junior Software Engineer (Brazil)", "description": "Python React", "location": "Remote (Anywhere in the World)"},
+            ["python", "react"], ["software engineer"], [], ["india", "remote"], max_exp=3,
+        )
+        assert sc_latam is None
+        from backend.services.outreach import _extract_company_urls_from_desc
+        desc_links = _extract_company_urls_from_desc("Apply via https://www.arbeitnow.com/x or https://jobs.picnic.app/en/relocation and https://github.com/org")
+        assert desc_links == ["https://jobs.picnic.app/en/relocation"]
+        st, fb_batch = alice.req("POST", "/api/jobs/find-emails-batch", {"ids": [alice_job_id], "limit": 2})
+        assert st == 200 and fb_batch["ok"] is True
+
+        # 7j. Region filtering, IMAP binary-charset safety, freemail crawl block, ATS links & ATS defaults
+        india_uae_remote = ["kochi", "bengaluru", "uae_gulf", "remote"]
+        assert matches_target_regions("Kochi, Kerala, India", regions=india_uae_remote, source="infopark") is True
+        assert matches_target_regions("Dubai, United Arab Emirates", regions=india_uae_remote, source="workday") is True
+        assert matches_target_regions("Remote (Anywhere in the World)", regions=india_uae_remote, source="weworkremotely") is True
+        assert matches_target_regions("Remote (Asia Only)", regions=india_uae_remote, source="weworkremotely") is True
+        assert matches_target_regions("EMEA", regions=india_uae_remote, source="jobicy") is True
+        assert matches_target_regions("Remote (USA Only)", regions=india_uae_remote, source="weworkremotely") is False
+        assert matches_target_regions("Remote - Croatia", regions=india_uae_remote, source="himalayas") is False
+        assert matches_target_regions("Utrecht, Utrecht, Netherlands", regions=india_uae_remote, source="arbeitnow") is False
+        assert matches_target_regions("New York, NY (HQ)", regions=india_uae_remote, source="ashby") is False
+
+        from email.message import EmailMessage
+        bin_msg = EmailMessage()
+        bin_msg.set_content(b"Hello candidate", maintype="text", subtype="plain")
+        bin_msg.replace_header("Content-Type", 'text/plain; charset="binary"')
+        assert "Hello candidate" in _extract_email_body(bin_msg)
+
+        crawled_emails = extract_emails_from_html(
+            '<a href="mailto:asxvmprobertest@gmail.com">bad</a> <a href="mailto:careers@acme.io">good</a>',
+            allow_freemail=False,
+        )
+        assert crawled_emails == ["careers@acme.io"]
+        assert _email_matches_site_or_company("careers@acme.io", "acme.io", "Acme Corp") is True
+        assert _email_matches_site_or_company("info@unrelated-agency.com", "acme.io", "Acme Corp") is False
+
+        sample_agg_html = """
+        <html><head><script type="application/ld+json">
+        {"@type":"JobPosting","hiringOrganization":{"name":"Acme","sameAs":"https://acme.io"}}
+        </script></head><body>
+          <footer><a href="https://sponsor-spam.com/offer">Sponsor</a></footer>
+          <a class="apply-btn" href="https://job-boards.greenhouse.io/acme/jobs/123">Apply Now</a>
+        </body></html>
+        """
+        parsed_apply, parsed_comp = _extract_links_from_job_html(sample_agg_html, "https://jobicy.com/jobs/123-dev")
+        assert parsed_apply == "https://job-boards.greenhouse.io/acme/jobs/123"
+        assert parsed_comp == ["https://acme.io"]
+
+        st, ad_res = alice.req("PUT", "/api/profile", {
+            "ats_defaults": {
+                "work_authorized_countries": ["India"],
+                "requires_sponsorship": True,
+                "experience_years": "1",
+                "notice_period": "Immediate",
+                "decline_eeo": True,
+            }
+        })
+        assert st == 200 and ad_res["profile"]["ats_defaults"]["notice_period"] == "Immediate"
+        kit_india = build_applicant_kit(
+            SimpleNamespace(full_name="Alice Python", email="alice@example.com"),
+            SimpleNamespace(full_name="Alice Python", contact_email="alice@example.com", smtp_user="", phone="", location="Kochi", headline="", github_user="", links_json="[]", resume_path="", resume_blob=None, resume_filename="", ats_defaults_json=json.dumps(ad_res["profile"]["ats_defaults"])),
+            SimpleNamespace(cover_letter="Hi"),
+            SimpleNamespace(url="https://jobicy.com/jobs/1", apply_url="https://job-boards.greenhouse.io/acme/jobs/1", location="Bengaluru, India"),
+        )
+        assert kit_india["apply_url"] == "https://job-boards.greenhouse.io/acme/jobs/1"
+        assert _is_authorized_for_job(kit_india) == (True, False)
+        kit_india["job_location"] = "New York, USA"
+        assert _is_authorized_for_job(kit_india) == (False, True)
+
+        # 7k. Reply kind classification, follow-up builder, action_counts, and archive-unreachable API
+        assert classify_reply_kind("Automatic reply: Application", "Thank you for applying", "careers@x.com") == "auto_ack"
+        assert classify_reply_kind("Your Adobe HR Case HRC0995750 has been received.", "", "ERC@adobe.com") == "auto_ack"
+        assert classify_reply_kind("Delivery Status Notification", "", "mailer-daemon@googlemail.com", is_bounce=True) == "bounce"
+        assert classify_reply_kind("Next Step in Your Application", "Please book a slot on Calendly", "hr@planetmedia.in") == "human"
+
+        fu_subj, fu_body = build_follow_up_message(
+            SimpleNamespace(full_name="Alice Python", availability_note="Available immediately", phone="9999999999", contact_email="alice@example.com"),
+            SimpleNamespace(company="Acme Corp", title="Python Developer"),
+            SimpleNamespace(email_subject="Application for Python Developer — Alice Python"),
+        )
+        assert fu_subj.startswith("Re: ") and "Acme Corp" in fu_body and len(fu_body.split()) <= 85
+
+        st, jobs_after = alice.req("GET", "/api/jobs")
+        assert st == 200 and "action_counts" in jobs_after["stats"] and "auto_acks" in jobs_after["stats"]
+        assert "action_bucket" in jobs_after["jobs"][0] and "blocker_reason" in jobs_after["jobs"][0]
+        st, arch_res = alice.req("POST", "/api/jobs/archive-unreachable")
+        assert st == 200 and arch_res["ok"] is True
+
+        # 7l. Cloudflare cfemail decoding, obfuscated [at]/[dot]/&#64; extraction, company freemail match, and Instant mode (max_per_cycle=0)
+        cf_hex = "2a" + "".join(f"{ord(ch) ^ 0x2a:02x}" for ch in "hr@acme.io")
+        assert decode_cfemail(cf_hex) == "hr@acme.io"
+        obf_html = (
+            f'<span data-cfemail="{cf_hex}">[email protected]</span> '
+            '<span>jobs [at] studyturtle.com</span> '
+            '<span>jason [at] withclad [dot] com</span> '
+            '<span>talent&#64;techco.dev</span>'
+        )
+        obf_emails = set(extract_emails_from_html(obf_html, allow_freemail=True))
+        assert {"hr@acme.io", "jobs@studyturtle.com", "jason@withclad.com", "talent@techco.dev"}.issubset(obf_emails)
+        assert _email_matches_site_or_company("acme.hr@gmail.com", "acme.io", "Acme Corp", allow_company_freemail=True) is True
+        assert _email_matches_site_or_company("asxvmprobertest@gmail.com", "acme.io", "Acme Corp", allow_company_freemail=True) is False
+        st, ap_inst = alice.req("POST", "/api/outreach/autopilot", {"action": "start", "interval_min": 5, "max_per_cycle": 0, "weekend_policy": "allow_all"})
+        assert st == 200 and ap_inst["autopilot"]["max_per_cycle"] == 0 and ap_inst["autopilot"]["interval_min"] == 5
+        st, _ = alice.req("POST", "/api/outreach/autopilot", {"action": "stop"})
+        assert st == 200
+
+        # 7m. Auto Apply vs Manual Apply action_bucket & action_counts separation
+        from backend.services.outreach import classify_job_action
+        tz_ok = {"autopilot_eligible": True, "label": "IST", "badge": "Open"}
+        wd_manual_b, _ = classify_job_action(
+            SimpleNamespace(email_override="", notes="", status="new"),
+            SimpleNamespace(source="workday", email="", url="https://acme.wd5.myworkdayjobs.com/jobs/1", apply_url=""),
+            tz_ok,
+        )
+        assert wd_manual_b == "auto_fill_ready"
+        wd_auto_b, _ = classify_job_action(
+            SimpleNamespace(email_override="", notes="", status="new"),
+            SimpleNamespace(source="workday", email="hr@acme.io", url="https://acme.wd5.myworkdayjobs.com/jobs/1", apply_url=""),
+            tz_ok,
+        )
+        assert wd_auto_b == "email_ready"
+        st, jobs_menu = alice.req("GET", "/api/jobs")
+        assert st == 200 and "auto_apply_queue" in jobs_menu["stats"]["action_counts"] and "manual_apply_queue" in jobs_menu["stats"]["action_counts"]
+
+        # 7n. Failure/redirect replies, form-builder blocking, u003e strip, region locks, & not_applied_reasons API
+        from backend.services.matcher import matches_target_regions
+        from backend.services.outreach import (
+            _extract_apply_url_from_reply,
+            is_closed_job_posting,
+            verify_email_deliverability,
+        )
+        assert classify_reply_kind(
+            "Automatic reply: Python Developer",
+            "Please note that Tracey is no longer with the business. Contact accounts@acme24.com.",
+            "tracey@acme24.com",
+        ) == "bounce"
+        redirect_body = "We do not accept applications via email. Please apply via our careers portal at https://careers.acme.io/jobs/42."
+        assert classify_reply_kind("Re: Software Engineer", redirect_body, "no-reply@acme.io") == "bounce"
+        assert _extract_apply_url_from_reply(redirect_body) == "https://careers.acme.io/jobs/42"
+        assert verify_email_deliverability(None, None, "hello@tally.so", check_mx=False)[0] is False
+        assert extract_emails_from_html(r"\u003ehiring@acme.dev and u003ecareers@acme.dev", allow_freemail=True) == ["hiring@acme.dev", "careers@acme.dev"] or set(extract_emails_from_html(r"\u003ehiring@acme.dev and u003ecareers@acme.dev", allow_freemail=True)) == {"hiring@acme.dev", "careers@acme.dev"}
+        assert is_closed_job_posting("UPDATE: We're no longer taking applications for these roles.", "") is True
+        target_regs = ["kochi", "uae_gulf", "remote"]
+        assert matches_target_regions("Remote - Brazil", regions=target_regs, source="himalayas") is False
+        assert matches_target_regions("Remote (Latin America Only)", regions=target_regs, source="weworkremotely") is False
+        assert matches_target_regions("Ho Chi Minh, Vietnam", regions=target_regs, source="smartrecruiters") is False
+        assert matches_target_regions("Remote (Worldwide)", title="Desenvolvedor Pleno", description="Contratação: CLT 100% remoto", regions=target_regs, source="himalayas") is False
+        assert matches_target_regions("Remote (Worldwide)", title="Backend Python Developer", description="Global engineering team", regions=target_regs, source="weworkremotely") is True
+        assert "not_applied_reasons" in jobs_menu["stats"] and "applied_auto" in jobs_menu["stats"] and "applied_manual" in jobs_menu["stats"]
+        assert "apply_channel" in jobs_menu["jobs"][0] and "moved_from_failure" in jobs_menu["jobs"][0]
+
+        # 7o. Connected Chrome Extension endpoints (stage-manual-apply, active-apply-kit, resume-file, extension.zip)
+        first_jid = jobs_menu["jobs"][0]["id"]
+        st, stg = alice.req("POST", f"/api/jobs/{first_jid}/stage-manual-apply")
+        assert st == 200 and stg["ok"] is True and stg["kit"]["user_job_id"] == first_jid
+        st, act = alice.req("GET", "/api/jobs/active-apply-kit")
+        assert st == 200 and act["ok"] is True and act["user_job_id"] == first_jid
+        with alice.opener.open(f"{alice.base_url}/api/profile/resume-file", timeout=5) as r_file:
+            assert r_file.status == 200 and r_file.read().startswith(b"%PDF")
+        with alice.opener.open(f"{alice.base_url}/api/jobs/extension.zip", timeout=5) as z_file:
+            assert z_file.status == 200 and z_file.read().startswith(b"PK")
+
+        # 7p. Mail response analyzer, _decode_mime binary charset safety, & Next-Action notes on every job
+        from backend.services.outreach import (
+            _decode_mime,
+            analyze_reply_next_step,
+            upsert_next_action_note,
+        )
+        assert _decode_mime("=?binary?b?dGVzdA==?=") == "test"
+        q_step = analyze_reply_next_step(
+            SimpleNamespace(status="applied", reply_kind="human", reply_subject="Re: Backend", reply_snippet="Could you answer a few questions before we set up a call?", reply_from="hr@acme.io", applied_at=None, replied_at=None, follow_up_at=None, email_override="hr@acme.io"),
+            SimpleNamespace(company="Acme", apply_url="", url="https://acme.io", email="hr@acme.io"),
+        )
+        assert "screening questions" in q_step.lower() or "reply to" in q_step.lower()
+        cal_step = analyze_reply_next_step(
+            SimpleNamespace(status="interview", reply_kind="human", reply_subject="Interview", reply_snippet="Book here https://calendly.com/acme/30min", reply_from="hr@acme.io", applied_at=None, replied_at=None, follow_up_at=None, email_override="hr@acme.io"),
+            SimpleNamespace(company="Acme", apply_url="", url="https://acme.io", email="hr@acme.io"),
+        )
+        assert "calendly.com/acme/30min" in cal_step
+        pitch_step = analyze_reply_next_step(
+            SimpleNamespace(status="applied", reply_kind="human", reply_subject="Training", reply_snippet="We are making IT experts through our certification course.", reply_from="info@inst.in", applied_at=None, replied_at=None, follow_up_at=None, email_override="info@inst.in"),
+            SimpleNamespace(company="Inst", apply_url="", url="https://inst.in", email="info@inst.in"),
+        )
+        assert "training/course promo" in pitch_step.lower()
+        merged_note = upsert_next_action_note("Manual note [Next Action: old step]", "Reply to recruiter today")
+        assert merged_note == "Manual note [Next Action: Reply to recruiter today]"
+        st, an_res = alice.req("POST", "/api/outreach/analyze-jobs")
+        assert st == 200 and an_res["ok"] is True and "updated_notes" in an_res
+        st, jobs_analyzed = alice.req("GET", "/api/jobs")
+        assert st == 200 and jobs_analyzed["jobs"][0].get("next_action")
+
         # Admin creates a new Premium member directly and suspends Bob
         st, vip = admin.req("POST", "/api/admin/users", {
             "full_name": "VIP User",
@@ -317,6 +633,196 @@ def main():
         assert st == 200
         st, _ = bob.req("GET", "/api/auth/me")
         assert st == 403
+
+        # 7q. Company career site parser + experience range + POST /api/jobs/import-url (Citrus Informatics screenshot case)
+        from backend.services.matcher import extract_experience
+        from backend.services.scraper import _parse_career_page_single
+
+        yrs_mid, lbl_mid = extract_experience({
+            "title": "Software Engineer/Senior Software Engineer [Angular/React.JS]",
+            "description": "Experience: 2-8 years of relevant experience in medium to large-scale software development organizations are needed.",
+        })
+        assert yrs_mid == 2 and "Early/Mid" in lbl_mid, (yrs_mid, lbl_mid)
+
+        citrus_url = "https://citrusinformatics.com/jobs/software-engineer-senior-software-engineer-angular-react-js/"
+        citrus_html = """<!doctype html><html><head>
+        <title>Software Engineer/Senior Software Engineer [Angular/React.JS] - Citrus Informatics</title>
+        <meta property="og:site_name" content="Citrus Informatics" />
+        </head><body>
+        <header><nav><a href="mailto:info@citrusinformatics.com">info@citrusinformatics.com</a></nav>
+        <h1>Software Engineer/Senior Software Engineer [Angular/React.JS]</h1></header>
+        <main><article>
+          <div>Job Code: HR/SE-005 | Job Type: Full Time | Job Location: Kochi</div>
+          <p>Experience: 2-8 years of relevant experience in medium to large-scale software development organizations are needed.</p>
+          <p>Desired Skills: AJAX, JavaScript DOM, RESTful, GraphQL, Angular/React.JS, NodeJS.</p>
+          <p>Interested candidates please send your resume to <a href="mailto:hr2026@citrusinformatics.com">hr2026@citrusinformatics.com</a>.</p>
+        </article></main>
+        <aside class="sidebar"><h3>Current Jobs</h3><ul>
+          <li><a href="/jobs/software-engineer-senior-software-engineer-python-django-mysql/">Software Engineer/Senior Software Engineer [Python/Django/MySQL]</a></li>
+          <li><a href="/jobs/software-engineer-senior-software-engineer-java-jee/">Software Engineer/Senior Software Engineer [Java/JEE]</a></li>
+        </ul></aside></body></html>"""
+
+        parsed_citrus, citrus_links = _parse_career_page_single(citrus_url, citrus_html)
+        assert parsed_citrus is not None, "Expected primary career job parsed"
+        assert parsed_citrus["email"] == "hr2026@citrusinformatics.com", parsed_citrus
+        assert parsed_citrus["company"] == "Citrus Informatics", parsed_citrus
+        assert parsed_citrus["location"] == "Kochi", parsed_citrus
+        assert "Python/Django" not in parsed_citrus["description"], parsed_citrus["description"]
+        assert any("python-django-mysql" in u for u, _ in citrus_links), citrus_links
+
+        st, imp = alice.req("POST", "/api/jobs/import-url", {
+            "url": citrus_url,
+            "html": citrus_html,
+            "scan_directory": False,
+            "auto_apply_now": False,
+            "save_career_site": True,
+        })
+        assert st == 200 and imp.get("ok"), (st, imp)
+        assert imp.get("added", 0) >= 1 and imp.get("matched", 0) >= 1, imp
+        assert imp.get("site_saved") is True, imp
+        assert imp["items"][0]["email"] == "hr2026@citrusinformatics.com", imp["items"]
+
+        st, cs_res = alice.req("GET", "/api/jobs/career-sites")
+        assert st == 200 and any("citrusinformatics.com" in s.get("url", "") for s in cs_res.get("sites", [])), cs_res
+
+        # Regression check: Elementor/WordPress widget classes & nested sidebar end tags do not collapse main content
+        wp_url = "https://wpcompany.example/en/jobs/python-developer/"
+        wp_html = """<html><body><main><div class="elementor-widget-wrap"><div class="elementor-widget-container">
+        <h1>Python Developer</h1><div>Job Location: Kochi</div>
+        <div class="sidebar"><div>Noise Python Java Angular</div></div>
+        <p>Experience: 1-3 years building Flask and FastAPI APIs. Send CV to jobs@wpcompany.example.</p>
+        </div></div></main></body></html>"""
+        parsed_wp, _ = _parse_career_page_single(wp_url, wp_html)
+        assert parsed_wp is not None and parsed_wp["email"] == "jobs@wpcompany.example", parsed_wp
+        assert "Flask" in parsed_wp["description"] and "Noise" not in parsed_wp["description"], parsed_wp
+
+        # Regression check: SSRF loopback / metadata URLs rejected on import & watch endpoints
+        st_ssrf, _ = alice.req("POST", "/api/jobs/import-url", {"url": "http://127.0.0.1:8765/api/health", "auto_apply_now": False})
+        assert st_ssrf == 400, st_ssrf
+        st_meta, _ = alice.req("POST", "/api/jobs/career-sites", {"url": "http://169.254.169.254/latest/meta-data/"})
+        assert st_meta == 400, st_meta
+
+        # Regression check: "Software Developer" matches "software engineer" title & cover letter formatting helpers
+        from types import SimpleNamespace
+        from backend.services.matcher import _availability_note, _trim_bullet, score_job
+        sc_dev, _, _ = score_job(
+            {"title": ".NET & Angular Software Developer", "description": "ERP and SQL software development", "location": "Kochi"},
+            ["erp", "sql", "python"],
+            ["software engineer"],
+            [],
+            [],
+            max_exp=3,
+        )
+        assert sc_dev is not None and sc_dev >= 40, sc_dev
+        _, avail_fmt, _ = _availability_note(SimpleNamespace(availability_note="available immediately", location="Kochi"), {})
+        assert avail_fmt == "I am available immediately.", avail_fmt
+        trimmed = _trim_bullet("Develop enterprise Odoo ERP modules tailored to client workflows including comprehensive jewellery management systems", 80)
+        assert len(trimmed) <= 81 and trimmed.endswith(".") and not trimmed.endswith("w."), trimmed
+
+        # 7r. Daily (24h) skip/fail recheck + discard + scan re-entry lifecycle
+        from datetime import timedelta
+        from backend.database import SessionLocal as _Sess
+        from backend.models import BouncedEmail, JobListing as _JL, UserAutopilotState as _UAP, UserDismissedJob as _UDJ, UserJob as _UJ, UserProfile as _UP, utcnow as _utcnow
+        from backend.services.outreach import recheck_skipped_and_failed_jobs
+        from backend.services.scraper import fetch_and_score_for_user
+
+        st_me, me_a = alice.req("GET", "/api/auth/me")
+        assert st_me == 200, st_me
+        alice_uid = me_a["user"]["id"]
+        with _Sess() as sdb:
+            prof_a = sdb.query(_UP).filter(_UP.user_id == alice_uid).first()
+            jl_rec = _JL(source="remotive", ext_id="recheck-rec-1", title="Python Developer", company="ValidHire", location="Remote", url="https://remotive.com/r/1", description="Python FastAPI SQL role", email="hr@validhire.example")
+            jl_dead = _JL(source="infopark", ext_id="recheck-dead-1", title="Python Engineer", company="DeadPark", location="Infopark Kochi", url="https://infopark.in/company-jobs/details/999", description="Python role", email="dead@deadpark.example")
+            jl_closed = _JL(source="remotive", ext_id="recheck-closed-1", title="Python Developer", company="ClosedCo", location="Remote", url="https://remotive.com/r/3", description="Applications are now closed for this role.", email="hr@closedco.example")
+            sdb.add_all([jl_rec, jl_dead, jl_closed])
+            sdb.flush()
+            sdb.add(BouncedEmail(user_id=alice_uid, email="dead@deadpark.example", reason="550 unknown"))
+            uj_rec = _UJ(user_id=alice_uid, job_id=jl_rec.id, score=70.0, status="skip", notes="[Auto-Skipped: old threshold]")
+            uj_dead = _UJ(user_id=alice_uid, job_id=jl_dead.id, score=72.0, status="bounced", notes="bounced")
+            uj_closed = _UJ(user_id=alice_uid, job_id=jl_closed.id, score=75.0, status="skip", notes="old skip")
+            sdb.add_all([uj_rec, uj_dead, uj_closed])
+            sdb.commit()
+            id_rec, id_dead, id_closed = uj_rec.id, uj_dead.id, uj_closed.id
+            jl_dead_id, jl_closed_id = jl_dead.id, jl_closed.id
+
+            # First non-forced check runs because last_recheck_at is empty
+            r1 = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=False, allow_probe=False, check_mx=False)
+            assert r1["due"] is True and r1["recovered"] >= 1 and r1["discarded"] >= 2, r1
+            assert id_rec in r1["recovered_ids"], r1
+            assert sdb.query(_UJ).filter(_UJ.id == id_rec).first().status == "new"
+            assert sdb.query(_UJ).filter(_UJ.id == id_dead).first() is None
+            assert sdb.query(_UJ).filter(_UJ.id == id_closed).first() is None
+            assert sdb.query(_UDJ).filter(_UDJ.user_id == alice_uid, _UDJ.job_id == jl_dead_id).first() is not None
+
+            # Within 24h, force=False is skipped cleanly
+            r2 = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=False, allow_probe=False, check_mx=False)
+            assert r2["due"] is False and r2["checked"] == 0, r2
+
+            # Future scan with unchanged dismissed dead job does NOT re-add it
+            es_a = json.loads(prof_a.enabled_sources_json or "[]")
+            if "infopark" not in es_a:
+                es_a.append("infopark")
+                prof_a.enabled_sources_json = json.dumps(es_a)
+            prof_a.verify_mx = False
+            sdb.commit()
+            f_unch = fetch_and_score_for_user(sdb, alice_uid, prof_a, {}, use_cache_only=True)
+            assert f_unch["diagnostics"]["dismissed_unchanged"] >= 2, f_unch
+            assert sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_id).first() is None
+
+            # Now simulate jl_dead getting a valid apply-able HR email -> next scan brings it back cleanly!
+            dead_l = sdb.query(_JL).filter(_JL.id == jl_dead_id).first()
+            dead_l.email = "careers@deadpark.example"
+            sdb.commit()
+            f_back = fetch_and_score_for_user(sdb, alice_uid, prof_a, {}, use_cache_only=True)
+            assert f_back["diagnostics"]["rechecked_returned"] >= 1, f_back
+            restored = sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_id).first()
+            assert restored is not None and restored.status == "new", restored
+
+            # Simulate jl_closed changing email while STILL closed -> evaluated, fails applyability, and stays discarded!
+            cl_l = sdb.query(_JL).filter(_JL.id == jl_closed_id).first()
+            cl_l.email = "jobs@closedco.example"
+            sdb.commit()
+            f_cl = fetch_and_score_for_user(sdb, alice_uid, prof_a, {}, use_cache_only=True)
+            assert f_cl["diagnostics"]["rechecked_discarded"] >= 1, f_cl
+            assert sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_closed_id).first() is None
+
+            # Also verify API endpoint POST /api/outreach/recheck-skipped works
+            ap_row = sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first()
+            ap_row.last_recheck_at = (_utcnow() - timedelta(hours=25)).isoformat(timespec="seconds")
+            sdb.commit()
+            r3 = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=False, allow_probe=False, check_mx=False)
+            assert r3["due"] is True, r3
+
+        st_rc, rc_api = alice.req("POST", "/api/outreach/recheck-skipped")
+        assert st_rc == 200 and rc_api.get("ok") and rc_api.get("due") is True, (st_rc, rc_api)
+
+        # Regression checks: bounced job recovered to web clears stale bounced listing email; manual skip with invalid email stays discarded; follow-ups exclude US-only & non-HR belonging@
+        from backend.services.outreach import follow_ups_today_count, get_due_followup_jobs, is_non_hr_email
+        assert is_non_hr_email("belonging@example.io") is True
+        with _Sess() as sdb:
+            prof_a = sdb.query(_UP).filter(_UP.user_id == alice_uid).first()
+            jl_web_b = _JL(source="company_careers", ext_id="web-b-1", title="Python Developer", company="PortalCo", location="Remote", url="https://portalco.example/jobs/1", apply_url="https://portalco.example/apply/1", description="Python role", email="badb@portalco.example")
+            jl_man_skip = _JL(source="company_careers", ext_id="man-sk-1", title="Python Developer", company="SkipCo", location="Remote", url="https://skipco.example/jobs/1", apply_url="https://skipco.example/apply/1", description="Python role", email="bounced@skipco.example")
+            jl_us_fu = _JL(source="remotive", ext_id="us-fu-1", title="Software Engineer - US Only", company="USOnlyCo", location="Remote", url="https://us.example/1", description="US work auth required", email="hr@usonly.example")
+            sdb.add_all([jl_web_b, jl_man_skip, jl_us_fu])
+            sdb.flush()
+            sdb.add_all([
+                BouncedEmail(user_id=alice_uid, email="badb@portalco.example", reason="bounce"),
+                BouncedEmail(user_id=alice_uid, email="bounced@skipco.example", reason="bounce"),
+            ])
+            uj_wb = _UJ(user_id=alice_uid, job_id=jl_web_b.id, score=70.0, status="bounced", notes="[Bounce-Analyzed]")
+            uj_ms = _UJ(user_id=alice_uid, job_id=jl_man_skip.id, score=70.0, status="skip", notes="manual skip")
+            uj_fu = _UJ(user_id=alice_uid, job_id=jl_us_fu.id, score=70.0, status="applied", applied_at=_utcnow() - timedelta(days=7), follow_up_at=None)
+            sdb.add_all([uj_wb, uj_ms, uj_fu])
+            sdb.commit()
+            wb_id, ms_id, fu_id = uj_wb.id, uj_ms.id, uj_fu.id
+            r_reg = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=True, allow_probe=False, check_mx=False)
+            assert wb_id in r_reg["recovered_ids"], r_reg
+            assert sdb.query(_JL).filter(_JL.id == jl_web_b.id).first().email == ""
+            assert sdb.query(_UJ).filter(_UJ.id == ms_id).first() is None
+            due_ids = [u.id for u, _ in get_due_followup_jobs(sdb, alice_uid, profile=prof_a)]
+            assert fu_id not in due_ids, due_ids
+            assert follow_ups_today_count(sdb, alice_uid) == 0
 
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
@@ -336,6 +842,15 @@ def main():
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
+        try:
+            log_file.close()
+        except Exception:
+            pass
+        try:
+            from backend.database import engine as _eng
+            _eng.dispose()
+        except Exception:
+            pass
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 

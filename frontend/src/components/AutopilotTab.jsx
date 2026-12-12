@@ -1,14 +1,14 @@
 import React, { useEffect, useRef, useState } from 'react'
-import { Activity, Crown, Pause, Play, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
+import { Activity, Crown, Pause, Play, RefreshCw, ShieldAlert, ShieldCheck, Zap } from 'lucide-react'
 import { apiFetch } from '../api'
 
 export default function AutopilotTab({ regions, roles, isPremium = false, onRequestPremium, onNotify, onReloadJobs }) {
   const [data, setData] = useState(null)
-  const [intervalMin, setIntervalMin] = useState(30)
-  const [maxCycle, setMaxCycle] = useState(3)
+  const [intervalMin, setIntervalMin] = useState(5)
+  const [maxCycle, setMaxCycle] = useState(0)
   const [apRole, setApRole] = useState('')
   const [apRegions, setApRegions] = useState([])
-  const [weekendPolicy, setWeekendPolicy] = useState('smart')
+  const [weekendPolicy, setWeekendPolicy] = useState('allow_all')
   const [busy, setBusy] = useState(false)
 
   const prevSnapRef = useRef(null)
@@ -17,11 +17,11 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
     const res = await apiFetch('/api/outreach/autopilot')
     setData(res)
     if (res?.autopilot) {
-      setIntervalMin(res.autopilot.interval_min || 30)
-      setMaxCycle(res.autopilot.max_per_cycle || 3)
+      setIntervalMin(res.autopilot.interval_min ?? 5)
+      setMaxCycle(res.autopilot.max_per_cycle ?? 0)
       setApRole(res.autopilot.role || '')
       setApRegions(res.autopilot.regions || [])
-      setWeekendPolicy(res.autopilot.weekend_policy || 'smart')
+      setWeekendPolicy(res.autopilot.weekend_policy || 'allow_all')
       prevSnapRef.current = `${res.autopilot.running}|${res.autopilot.sent_today}|${res.autopilot.last_cycle_at}`
     }
   }
@@ -83,6 +83,23 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
     }
   }
 
+  async function recheckSkipped() {
+    setBusy(true)
+    try {
+      const res = await apiFetch('/api/outreach/recheck-skipped', { method: 'POST' })
+      onNotify(
+        `24h Recheck: ${res.checked || 0} checked -> ${res.recovered || 0} recovered to queue, ${res.discarded || 0} unapply-able removed.`,
+        (res.recovered || 0) > 0 ? 'ok' : 'warn',
+      )
+      await loadAutopilot()
+      await onReloadJobs()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   async function unquarantine(email) {
     await apiFetch(`/api/outreach/bounced/${encodeURIComponent(email)}`, { method: 'DELETE' })
     onNotify(`Removed ${email} from quarantine.`, 'ok')
@@ -109,12 +126,30 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
 
           <div className="grid-2">
             <div className="field">
-              <label className="field-label">Cycle Interval (minutes)</label>
+              <label className="field-label">Refresh Interval (minutes)</label>
               <input className="input" type="number" min={5} value={intervalMin} onChange={(e) => setIntervalMin(e.target.value)} />
             </div>
             <div className="field">
-              <label className="field-label">Max Emails / Cycle</label>
-              <input className="input" type="number" min={1} max={20} value={maxCycle} onChange={(e) => setMaxCycle(e.target.value)} />
+              <label className="field-label">Apply Mode / Max Per Refresh</label>
+              <select
+                className="input"
+                value={Number(maxCycle) === 0 ? '0' : 'custom'}
+                onChange={(e) => setMaxCycle(e.target.value === '0' ? 0 : 5)}
+              >
+                <option value="0">Instant Apply All (No Wait · Up to Daily Cap)</option>
+                <option value="custom">Custom Batch Limit ({Number(maxCycle) || 5}/refresh)</option>
+              </select>
+              {Number(maxCycle) > 0 && (
+                <input
+                  className="input"
+                  style={{ marginTop: 6 }}
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={maxCycle}
+                  onChange={(e) => setMaxCycle(e.target.value)}
+                />
+              )}
             </div>
           </div>
 
@@ -175,10 +210,15 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
             <button type="button" className="btn" disabled={busy} onClick={auditMx}>
               <ShieldCheck size={14} /> Audit Queue MX
             </button>
+            <button type="button" className="btn" disabled={busy} onClick={recheckSkipped}>
+              <RefreshCw size={14} /> Recheck Skipped/Failed
+            </button>
           </div>
-          {ap.next_run && (
+          {(ap.next_run || ap.last_recheck_at || (data?.dismissed_count || 0) > 0) && (
             <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 10 }}>
-              Last run: {ap.last_run || '—'} · Next run: {ap.next_run}
+              Last run: {ap.last_run || '—'} · Next run: {ap.next_run || '—'}
+              {ap.last_recheck_at ? ` · 24h recheck: ${new Date(ap.last_recheck_at.endsWith('Z') ? ap.last_recheck_at : `${ap.last_recheck_at}Z`).toLocaleString()}` : ''}
+              {(data?.dismissed_count || 0) > 0 ? ` · Auto-cleaned: ${data.dismissed_count}` : ''}
             </div>
           )}
         </div>

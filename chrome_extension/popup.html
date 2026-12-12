@@ -1,0 +1,38 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>PingHR Chrome Auto-Fill</title>
+  <style>
+    body { width: 300px; margin: 0; padding: 14px; font-family: Inter, system-ui, sans-serif; background: #0f172a; color: #f8fafc; font-size: 13px; }
+    h3 { margin: 0 0 6px; font-size: 15px; color: #a5b4fc; }
+    .muted { color: #94a3b8; font-size: 12px; margin-bottom: 10px; }
+    input { width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 7px; border: 1px solid #334155; background: #0b1120; color: #f8fafc; margin-bottom: 8px; }
+    .btn { width: 100%; border: none; border-radius: 8px; padding: 9px 10px; font-weight: 600; cursor: pointer; margin-bottom: 7px; }
+    .btn.primary { background: #6366f1; color: #fff; }
+    .btn.green { background: #10b981; color: #052e16; }
+    .btn.teal { background: #0ea5e9; color: #082f49; }
+    .btn.alt { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; }
+    .opt-row { display: flex; gap: 10px; align-items: center; margin: 4px 0 8px; font-size: 11px; color: #cbd5e1; }
+    .opt-row label { display: flex; align-items: center; gap: 4px; cursor: pointer; }
+    .opt-row input[type="checkbox"] { width: auto; margin: 0; }
+    #status { font-size: 11.5px; color: #cbd5e1; background: #1e293b; padding: 8px; border-radius: 7px; margin-top: 6px; }
+  </style>
+</head>
+<body>
+  <h3>⚡ PingHR Chrome Auto-Fill</h3>
+  <div class="muted" id="job-label">Loading staged job or profile...</div>
+  <label style="font-size:11px;color:#94a3b8;display:block;margin-bottom:3px;">PingHR App URL</label>
+  <input id="origin" value="http://127.0.0.1:8765" />
+  <button class="btn primary" id="fill-btn">⚡ Auto-Fill This Tab Now</button>
+  <button class="btn teal" id="import-btn">🚀 Scan &amp; Auto-Apply Page in PingHR</button>
+  <div class="opt-row">
+    <label><input type="checkbox" id="scan-dir" checked /> Scan sibling jobs</label>
+    <label><input type="checkbox" id="watch-site" checked /> Watch career site</label>
+  </div>
+  <button class="btn green" id="mark-btn" style="display:none;">✓ Mark Job Applied in PingHR</button>
+  <button class="btn alt" id="sync-btn">↻ Sync Latest Profile &amp; Job from PingHR</button>
+  <div id="status">Uses your current signed-in Chrome profile.</div>
+  <script src="popup.js"></script>
+</body>
+</html>

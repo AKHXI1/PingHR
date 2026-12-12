@@ -1,13 +1,13 @@
 import json
 from pathlib import Path
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, Response, UploadFile
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.config import MAX_RESUME_BYTES, PREMIUM_SOURCES, UPLOADS_DIR
 from backend.database import db_write_lock, get_db, safe_commit
-from backend.models import User, UserProfile, UserSecrets
+from backend.models import DEFAULT_ATS_DEFAULTS, User, UserProfile, UserSecrets
 from backend.security import decrypt_secret, effective_daily_cap, encrypt_secret, get_current_user, is_user_premium
 from backend.services.matcher import (
     SKILLS,
@@ -40,6 +40,18 @@ def _get_or_init_secrets(db: Session, user: User) -> UserSecrets:
         db.commit()
         db.refresh(sec)
     return sec
+
+
+def _load_ats_defaults(prof: UserProfile) -> dict:
+    try:
+        raw = json.loads(getattr(prof, "ats_defaults_json", "") or "{}")
+    except Exception:
+        raw = {}
+    if not isinstance(raw, dict):
+        raw = {}
+    merged = dict(DEFAULT_ATS_DEFAULTS)
+    merged.update(raw)
+    return merged
 
 
 def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
@@ -96,6 +108,7 @@ def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
             "dedupe_domain": prof.dedupe_domain,
             "excluded_domains": json.loads(prof.excluded_domains_json or "[]"),
         },
+        "ats_defaults": _load_ats_defaults(prof),
         "onboarding_completed": prof.onboarding_completed,
         "keys": {
             "smtp_password_set": bool(sec.smtp_password_enc),
@@ -135,6 +148,7 @@ class ProfileUpdateIn(BaseModel):
     apply: dict | None = None
     ai: dict | None = None
     safety: dict | None = None
+    ats_defaults: dict | None = None
     onboarding_completed: bool | None = None
     rescore: bool = False
 
@@ -238,6 +252,29 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
         if "excluded_domains" in sf:
             prof.excluded_domains_json = json.dumps([str(x).strip().lower() for x in sf["excluded_domains"] if str(x).strip()])
 
+    if payload.ats_defaults is not None and isinstance(payload.ats_defaults, dict):
+        cur = _load_ats_defaults(prof)
+        ad = payload.ats_defaults
+        if "work_authorized_countries" in ad and isinstance(ad["work_authorized_countries"], list):
+            cur["work_authorized_countries"] = [str(x).strip() for x in ad["work_authorized_countries"] if str(x).strip()]
+        if "requires_sponsorship" in ad:
+            cur["requires_sponsorship"] = bool(ad["requires_sponsorship"])
+        if "experience_years" in ad:
+            cur["experience_years"] = str(ad["experience_years"]).strip()[:16]
+        if "notice_period" in ad:
+            cur["notice_period"] = str(ad["notice_period"]).strip()[:60]
+        if "willing_to_relocate" in ad:
+            cur["willing_to_relocate"] = bool(ad["willing_to_relocate"])
+        if "remote_ready" in ad:
+            cur["remote_ready"] = bool(ad["remote_ready"])
+        if "expected_salary" in ad:
+            cur["expected_salary"] = str(ad["expected_salary"]).strip()[:80]
+        if "decline_eeo" in ad:
+            cur["decline_eeo"] = bool(ad["decline_eeo"])
+        if "privacy_consent" in ad:
+            cur["privacy_consent"] = bool(ad["privacy_consent"])
+        prof.ats_defaults_json = json.dumps(cur)
+
     if payload.onboarding_completed is not None:
         prof.onboarding_completed = bool(payload.onboarding_completed)
 
@@ -288,6 +325,35 @@ async def upload_resume(
         "all_skills": get_profile_skills(prof),
         "char_count": len(text),
     }
+
+
+@router.get("/resume-file")
+def download_resume_file(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Serve the user's uploaded resume binary for local browser auto-fill & Chrome extension attachment."""
+    prof = _get_or_init_profile(db, current_user)
+    raw = bytes(prof.resume_blob) if prof.resume_blob else b""
+    if not raw and prof.resume_path:
+        p = Path(prof.resume_path)
+        if p.is_file():
+            raw = p.read_bytes()
+    if not raw:
+        raise HTTPException(status_code=404, detail="No resume file uploaded yet.")
+    fname = Path(prof.resume_filename or "resume.pdf").name
+    ext = Path(fname).suffix.lower()
+    mime = {
+        ".pdf": "application/pdf",
+        ".docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ".txt": "text/plain; charset=utf-8",
+        ".md": "text/markdown; charset=utf-8",
+    }.get(ext, "application/octet-stream")
+    return Response(
+        content=raw,
+        media_type=mime,
+        headers={
+            "Content-Disposition": f'inline; filename="{fname}"',
+            "X-Resume-Filename": fname,
+        },
+    )
 
 
 @router.post("/github-sync")

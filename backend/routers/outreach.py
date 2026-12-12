@@ -3,10 +3,17 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from backend.database import get_db, safe_commit
-from backend.models import BouncedEmail, User, UserProfile, UserSecrets
+from backend.models import BouncedEmail, User, UserDismissedJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, effective_daily_cap, get_current_user, is_user_premium
 from backend.services.autopilot import autopilot_manager
-from backend.services.outreach import apply_user_jobs_batch, check_user_replies, get_radar_hubs
+from backend.services.outreach import (
+    apply_user_jobs_batch,
+    check_user_replies,
+    get_radar_hubs,
+    recheck_skipped_and_failed_jobs,
+    refresh_job_next_step_notes,
+    send_follow_ups_batch,
+)
 
 router = APIRouter(prefix="/api/outreach", tags=["outreach"])
 
@@ -68,6 +75,31 @@ def check_replies(current_user: User = Depends(get_current_user), db: Session = 
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@router.post("/analyze-jobs")
+def analyze_jobs_next_steps(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Check mail responses if configured, analyze every job, and save [Next Action: ...] notes."""
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+    secrets_dict = _secrets_dict(sec)
+    inbox_res = {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
+    imap_err = ""
+    if prof and (prof.smtp_user or prof.contact_email) and secrets_dict.get("smtp_password"):
+        try:
+            inbox_res = check_user_replies(db, current_user.id, prof, secrets_dict)
+        except Exception as e:
+            imap_err = str(e)
+    ap_st = autopilot_manager.get_worker(current_user.id).status()
+    updated = refresh_job_next_step_notes(
+        db, current_user.id, weekend_policy=ap_st.get("weekend_policy", "smart"), only_replied=False
+    )
+    return {
+        "ok": True,
+        "updated_notes": updated,
+        "imap_error": imap_err,
+        **inbox_res,
+    }
+
+
 @router.get("/autopilot")
 def get_autopilot_state(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     worker = autopilot_manager.get_worker(current_user.id)
@@ -75,9 +107,11 @@ def get_autopilot_state(current_user: User = Depends(get_current_user), db: Sess
         {"email": b.email, "reason": b.reason}
         for b in db.query(BouncedEmail).filter(BouncedEmail.user_id == current_user.id).order_by(BouncedEmail.email).all()
     ]
+    dismissed_count = db.query(UserDismissedJob).filter(UserDismissedJob.user_id == current_user.id).count()
     return {
         "autopilot": worker.status(),
         "bounced": bounced,
+        "dismissed_count": dismissed_count,
         "radar": get_radar_hubs(),
     }
 
@@ -120,6 +154,46 @@ def control_autopilot(payload: AutopilotActionIn, current_user: User = Depends(g
         )
         return {"ok": True, **res, "autopilot": worker.status()}
     return {"ok": True, "autopilot": worker.status()}
+
+
+class FollowUpIn(BaseModel):
+    limit: int = 5
+
+
+@router.post("/follow-up-due")
+def send_follow_ups_endpoint(payload: FollowUpIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    premium = is_user_premium(current_user)
+    cap = max(1, min(15 if premium else 1, int(payload.limit or 5)))
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+    try:
+        res = send_follow_ups_batch(
+            db,
+            current_user.id,
+            prof,
+            _secrets_dict(sec),
+            limit=cap,
+            max_per_day_override=effective_daily_cap(current_user, prof.max_per_day if prof else None),
+        )
+        return {"ok": True, **res}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/recheck-skipped")
+def recheck_skipped_failed(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Immediately recheck all skipped & bounced jobs: promote apply-able ones to queue and purge unapply-able ones."""
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+    res = recheck_skipped_and_failed_jobs(
+        db,
+        current_user.id,
+        prof,
+        secrets_dict=_secrets_dict(sec),
+        force=True,
+        allow_probe=True,
+    )
+    return {"ok": True, **res}
 
 
 @router.delete("/bounced/{email_addr}")

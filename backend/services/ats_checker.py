@@ -195,7 +195,7 @@ def analyze_resume_ats(
 
     # 3. Impact, Action Verbs & Formatting (0-25)
     imp_score = 0
-    metrics = re.findall(r"(?:\b\d+(?:\.\d+)?%|\$\s?\d+[\d,.kKmMbB]*|₹\s?\d+[\d,.kKlLcC]*|\b\d+(?:\+|x)\b|\b\d{2,}\s*(?:ms|sec|users|clients|requests|repos|students|modules|projects)\b)", txt, re.I)
+    metrics = re.findall(r"(?:\b\d+(?:\.\d+)?%|\$\s?\d+[\d,.kKmMbB]*|₹\s?\d+[\d,.kKlLcC]*|\b\d+(?:\+(?!\w)|x\b)|\b\d{2,}\s*(?:ms|sec|users|clients|requests|repos|students|modules|projects|schools|colleges|integrations)\b)", txt, re.I)
     metric_cnt = len(metrics)
     if metric_cnt >= 4:
         imp_score += 10

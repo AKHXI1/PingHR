@@ -1,6 +1,7 @@
 import base64
 import email as email_pkg
 import hashlib
+import html as html_lib
 import imaplib
 import json
 import os
@@ -20,10 +21,11 @@ from email.message import EmailMessage
 from email.utils import make_msgid, parseaddr, parsedate_to_datetime
 from pathlib import Path
 
+from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from backend.database import safe_commit
-from backend.models import BouncedEmail, JobListing, SentHash, UserJob, UserProfile, utcnow
+from backend.models import BouncedEmail, JobListing, SentHash, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, utcnow
 from backend.services.matcher import generate_cover_letter, strip_html
 
 try:
@@ -37,8 +39,23 @@ EMAIL_SCAN_RE = re.compile(r"[A-Za-z0-9_.+-]+@[A-Za-z0-9-]+\.[A-Za-z0-9-.]+")
 BLOCKED_PREFIXES = {
     "noreply", "no-reply", "donotreply", "do-not-reply", "postmaster",
     "abuse", "mailer-daemon", "root", "webmaster", "privacy", "compliance",
-    "bounce", "spam", "unsubscribe",
+    "bounce", "spam", "unsubscribe", "security", "infosec", "legal", "gdpr",
+    "dpo", "dmca", "support", "helpdesk", "sales", "billing", "press", "pr",
+    "media", "publicrelations", "comms", "editorial", "marketing", "newsletter", "notifications",
 }
+
+_NON_HR_LOCAL_RE = re.compile(
+    r"(?:accommodat|accessib|eeo|diversity|inclusion|belonging|recruiting-?support|"
+    r"candidate-?support|talent-?support|helpdesk|servicedesk|infosec|"
+    r"whistleblower|unsubscribe|newsletter|no[-_.]?reply|donotreply|"
+    r"press|public[-_.]?relations|mediarelations)",
+    re.I,
+)
+
+_FORM_BUILDER_HOSTS = (
+    "tally.so", "typeform.com", "airtable.com", "forms.gle",
+    "docs.google.com", "jotform.com", "calendly.com", "notion.site",
+)
 
 BLOCKED_DOMAINS = {
     "example.com", "example.org", "domain.com", "email.com", "test.com",
@@ -49,7 +66,19 @@ BLOCKED_DOMAINS = {
     "jobicy.com", "remoteok.com", "remoteok.io", "remotive.com", "remotive.io",
     "indeed.com", "linkedin.com", "glassdoor.com", "monster.com",
     "ziprecruiter.com", "wellfound.com", "angel.co", "simplyhired.com",
+    *_FORM_BUILDER_HOSTS,
 }
+
+_CLOSED_POSTING_RE = re.compile(
+    r"\b(no longer taking applications|no longer accepting applications|"
+    r"applications are (?:now )?closed|position has been filled|role has been filled)\b",
+    re.I,
+)
+
+
+def is_closed_job_posting(title: str = "", description: str = "") -> bool:
+    head = f"{title or ''} {(description or '')[:500]}"
+    return bool(_CLOSED_POSTING_RE.search(head))
 
 _FREEMAIL_DOMAINS = {
     "gmail.com", "googlemail.com", "yahoo.com", "yahoo.co.in", "outlook.com",
@@ -106,12 +135,23 @@ def get_mx_records(domain: str, timeout: float = 4.0) -> list[str]:
     return mx_hosts
 
 
+def is_non_hr_email(email_addr: str) -> bool:
+    clean = (email_addr or "").strip().lower().rstrip(".")
+    if "@" not in clean:
+        return True
+    user_part = clean.split("@", 1)[0]
+    if user_part in BLOCKED_PREFIXES or user_part.startswith(("no-reply", "noreply", "donotreply")):
+        return True
+    return bool(_NON_HR_LOCAL_RE.search(user_part))
+
+
 def verify_email_deliverability(
     db: Session | None,
     user_id: int | None,
     email_addr: str,
     excluded_domains: list[str] | None = None,
     check_mx: bool = True,
+    allow_freemail: bool = True,
 ) -> tuple[bool, str]:
     clean = (email_addr or "").strip().lower().rstrip(".")
     if not clean or not EMAIL_STRICT_RE.match(clean):
@@ -124,10 +164,12 @@ def verify_email_deliverability(
         bounced = db.query(BouncedEmail).filter(BouncedEmail.user_id == user_id, BouncedEmail.email == clean).first()
         if bounced:
             return False, f"Email '{clean}' is quarantined (previous bounce)"
-    if user_part in BLOCKED_PREFIXES or user_part.startswith(("no-reply", "noreply", "donotreply")):
-        return False, f"Blocked unmonitored prefix: {user_part}@"
+    if is_non_hr_email(clean):
+        return False, f"Blocked non-HR / ADA / automated prefix: {user_part}@"
     if domain in BLOCKED_DOMAINS:
         return False, f"Blocked or aggregator domain: {domain}"
+    if not allow_freemail and domain in _FREEMAIL_DOMAINS:
+        return False, f"Skipped freemail domain during web crawl: {domain}"
     for exc in (excluded_domains or []):
         ex = (exc or "").strip().lower()
         if ex and (ex == domain or domain.endswith("." + ex)):
@@ -139,6 +181,38 @@ def verify_email_deliverability(
             return False, f"Domain '{domain}' has no active MX/A mail records"
         return True, f"Deliverable (MX/A: {mx[0]})"
     return True, "Syntax & blocklist checks passed"
+
+
+def _root_domain(host: str) -> str:
+    h = (host or "").lower().removeprefix("www.").strip(".")
+    parts = [p for p in h.split(".") if p]
+    if len(parts) >= 3 and parts[-2] in ("co", "com", "org", "net", "ac", "gov") and len(parts[-1]) == 2:
+        return ".".join(parts[-3:])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else h
+
+
+def _email_matches_site_or_company(
+    email_addr: str,
+    site_host: str,
+    company: str = "",
+    allow_company_freemail: bool = False,
+) -> bool:
+    if "@" not in email_addr:
+        return False
+    local_part, em_dom = email_addr.lower().split("@", 1)
+    comp_key = normalize_company_key(company)
+    if em_dom in _FREEMAIL_DOMAINS:
+        if allow_company_freemail and comp_key and len(comp_key) >= 4:
+            clean_local = re.sub(r"[^a-z0-9]+", "", local_part)
+            return comp_key in clean_local
+        return False
+    site_root = _root_domain(site_host)
+    em_root = _root_domain(em_dom)
+    if site_root and em_root and em_root == site_root:
+        return True
+    if comp_key and len(comp_key) >= 4 and comp_key in re.sub(r"[^a-z0-9]+", "", em_root):
+        return True
+    return False
 
 
 def _score_email(email_addr: str) -> int:
@@ -154,33 +228,101 @@ def _score_email(email_addr: str) -> int:
     return 25
 
 
-def extract_emails_from_html(raw_html: str) -> list[str]:
+def decode_cfemail(hex_str: str) -> str:
+    """Decode Cloudflare's hex-encoded data-cfemail string into an email address."""
+    clean = re.sub(r"[^0-9a-fA-F]", "", hex_str or "")
+    if len(clean) < 4 or len(clean) % 2 != 0:
+        return ""
+    try:
+        key = int(clean[:2], 16)
+        decoded = "".join(chr(int(clean[i : i + 2], 16) ^ key) for i in range(2, len(clean), 2))
+        return decoded.strip() if "@" in decoded else ""
+    except Exception:
+        return ""
+
+
+def normalize_obfuscated_emails(raw_text: str) -> str:
+    """Decode HTML entities, unicode escapes, Cloudflare cfemail, and [at]/[dot] obfuscations."""
+    if not raw_text:
+        return ""
+    s = re.sub(r"(?:\\?u003[ce])+", " ", raw_text, flags=re.I)
+    s = html_lib.unescape(s)
+    s = re.sub(
+        r'data-cfemail=["\']([0-9a-fA-F]+)["\']',
+        lambda m: f" {decode_cfemail(m.group(1))} ",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(
+        r"/cdn-cgi/l/email-protection#([0-9a-fA-F]+)",
+        lambda m: f" {decode_cfemail(m.group(1))} ",
+        s,
+        flags=re.I,
+    )
+    s = re.sub(r"\s*(?:\[at\]|\(at\)|\{at\}|\[@\])\s*", "@", s, flags=re.I)
+    s = re.sub(r"\s*(?:\[dot\]|\(dot\)|\{dot\})\s*", ".", s, flags=re.I)
+    return s
+
+
+def extract_emails_from_html(raw_html: str, allow_freemail: bool = True) -> list[str]:
+    raw = raw_html or ""
     found = set()
-    for m in re.findall(r"mailto:([^\"'\s>?]+)", raw_html or "", re.I):
-        ok, _ = verify_email_deliverability(None, None, m, check_mx=False)
+    for hex_str in re.findall(r'(?:data-cfemail=["\']|/cdn-cgi/l/email-protection#)([0-9a-fA-F]+)', raw, re.I):
+        dec = decode_cfemail(hex_str).strip().rstrip(".,;:!?").lower()
+        if dec:
+            ok, _ = verify_email_deliverability(None, None, dec, check_mx=False, allow_freemail=allow_freemail)
+            if ok:
+                found.add(dec)
+    norm = normalize_obfuscated_emails(raw)
+    for m in re.findall(r"mailto:([^\"'\s>?&#]+)", norm, re.I):
+        clean_m = urllib.parse.unquote(m).strip().rstrip(".,;:!?").lower()
+        ok, _ = verify_email_deliverability(None, None, clean_m, check_mx=False, allow_freemail=allow_freemail)
         if ok:
-            found.add(m.strip().lower())
-    for m in EMAIL_SCAN_RE.findall(raw_html or ""):
-        ok, _ = verify_email_deliverability(None, None, m, check_mx=False)
+            found.add(clean_m)
+    plain = re.sub(r"<[^>]+>", " ", norm)
+    for m in EMAIL_SCAN_RE.findall(plain):
+        clean_m = m.strip().rstrip(".,;:!?").lower()
+        ok, _ = verify_email_deliverability(None, None, clean_m, check_mx=False, allow_freemail=allow_freemail)
         if ok:
-            found.add(m.strip().lower())
+            found.add(clean_m)
     return sorted(found, key=_score_email, reverse=True)
 
-def find_emails_for_website(base_url: str, timeout: int = 5) -> list[str]:
+
+def find_emails_for_website(
+    base_url: str,
+    timeout: int = 5,
+    allow_freemail: bool = False,
+    company: str = "",
+    allow_company_freemail: bool = True,
+) -> list[str]:
     if not base_url:
         return []
     url = base_url if base_url.startswith(("http://", "https://")) else f"https://{base_url}"
     parsed = urllib.parse.urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if not host or any(skip in host for skip in _SKIP_CRAWL_HOSTS):
+        return []
     root = f"{parsed.scheme}://{parsed.netloc}"
     found = set()
-    for path in ("", "/careers", "/jobs", "/contact", "/contact-us", "/join-us"):
+    for path in ("", "/careers", "/jobs", "/contact", "/contact-us", "/about", "/about-us", "/join-us"):
         try:
-            req = urllib.request.Request(urllib.parse.urljoin(root, path), headers={"User-Agent": "Mozilla/5.0"})
+            req = urllib.request.Request(
+                urllib.parse.urljoin(root, path),
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                },
+            )
             with urllib.request.urlopen(req, timeout=timeout) as r:
                 if "text/html" not in (r.headers.get("Content-Type") or "").lower():
                     continue
-                for e in extract_emails_from_html(r.read().decode("utf-8", "replace")):
-                    found.add(e)
+                final_host = (urllib.parse.urlparse(r.geturl()).netloc or host).lower()
+                raw_html = r.read().decode("utf-8", "replace")[:250000]
+                for e in extract_emails_from_html(raw_html, allow_freemail=allow_freemail or allow_company_freemail):
+                    if allow_freemail or _email_matches_site_or_company(
+                        e, final_host, company=company, allow_company_freemail=allow_company_freemail
+                    ):
+                        found.add(e)
                 if any(_score_email(e) >= 90 for e in found):
                     break
         except Exception:
@@ -282,9 +424,18 @@ def analyze_and_recover_bounced_jobs(
         bad_email = (uj.email_override or listing.email or "").strip().lower()
         bad_dom = extract_domain(bad_email)
         recovered = False
+        reply_ctx = f"{uj.reply_subject or ''} {uj.reply_snippet or ''}"
+        portal_redirect_only = bool(
+            re.search(
+                r"do not accept applications|not accept(?:ing)? applications|"
+                r"please apply (?:online )?(?:at|via|through) our|use our careers portal",
+                reply_ctx,
+                re.I,
+            )
+        )
 
         # 1. Try domain typo auto-fix (e.g. prompttechgobal.com -> prompttechglobal.com)
-        fixed_email = _try_fix_typo_email(bad_email)
+        fixed_email = "" if portal_redirect_only else _try_fix_typo_email(bad_email)
         if fixed_email and fixed_email != bad_email and fixed_email not in bounced_set:
             ok, _ = verify_email_deliverability(db, user_id, fixed_email, excluded_domains=excluded, check_mx=check_mx)
             if ok:
@@ -297,14 +448,14 @@ def analyze_and_recover_bounced_jobs(
                 recovered = True
 
         # 2. Try crawling company website (or email's domain if listing URL is an aggregator)
-        if not recovered and bad_dom not in BLOCKED_DOMAINS:
+        if not recovered and not portal_redirect_only and bad_dom not in BLOCKED_DOMAINS:
             probe_urls = []
             if listing.url and not any(h in listing.url.lower() for h in _SKIP_CRAWL_HOSTS):
                 probe_urls.append(listing.url)
             if bad_dom:
                 probe_urls.extend([f"https://{bad_dom}", f"https://www.{bad_dom}"])
             for purl in probe_urls:
-                for cand in find_emails_for_website(purl, timeout=4):
+                for cand in find_emails_for_website(purl, timeout=4, allow_freemail=False, company=listing.company):
                     clow = cand.strip().lower()
                     if not clow or clow == bad_email or clow in bounced_set:
                         continue
@@ -321,17 +472,24 @@ def analyze_and_recover_bounced_jobs(
                 if recovered:
                     break
 
-        # 3. Fallback: convert to Web-Apply if a valid external URL exists
-        if not recovered and (listing.url or "").strip():
-            uj.email_override = ""
-            if (listing.email or "").strip().lower() == bad_email:
-                listing.email = ""
-            uj.status = "new"
-            uj.reply_subject = ""
-            uj.notes = f"[Bounce-Analyzed] [Web-Apply-Fallback: cleared {bad_email or 'bad email'}]"
-            stats["converted_web_apply"] += 1
-            stats["details"].append({"id": uj.id, "company": listing.company, "action": "converted_web_apply", "url": listing.url})
-            recovered = True
+        # 3. Fallback: convert to Manual Apply only if a real external ATS/portal URL exists
+        if not recovered:
+            snippet_url = _extract_apply_url_from_reply(f"{uj.reply_subject or ''} {uj.reply_snippet or ''}")
+            if snippet_url and not getattr(listing, "apply_url", ""):
+                listing.apply_url = snippet_url
+            target_fallback_url = (getattr(listing, "apply_url", "") or listing.url or "").strip()
+            if _is_real_external_form_url(listing.source, listing.url, getattr(listing, "apply_url", ""), uj.notes or ""):
+                uj.email_override = ""
+                listing_em = (listing.email or "").strip().lower()
+                if listing_em == bad_email or listing_em in bounced_set:
+                    listing.email = ""
+                uj.status = "new"
+                uj.notes = (
+                    f"[Bounce-Analyzed] [Auto-Fill Ready: Email issue ({bad_email or 'failed reply'}) — Apply manually via link]"
+                )
+                stats["converted_web_apply"] += 1
+                stats["details"].append({"id": uj.id, "company": listing.company, "action": "converted_web_apply", "url": target_fallback_url})
+                recovered = True
 
         if not recovered:
             if "[Bounce-Analyzed]" not in (uj.notes or ""):
@@ -346,11 +504,369 @@ def analyze_and_recover_bounced_jobs(
 _SKIP_CRAWL_HOSTS = (
     "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
     "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
-    "remotive.com", "remoteok.com", "arbeitnow.com", "jobicy.com",
+    "remotive.com", "remoteok.com", "arbeitnow.", "jobicy.com",
     "weworkremotely.com", "himalayas.app", "workingnomads.com",
-    "ycombinator.com", "technopark.in", "infopark.in", "ulcyberpark.com",
+    "ycombinator.com", "news.ycombinator.com", "technopark.in", "infopark.in", "ulcyberpark.com",
     "cyberparkkerala.org", "adzuna.", "jooble.", "glassdoor.com", "wellfound.com",
+    *_FORM_BUILDER_HOSTS,
 )
+
+_DIRECT_ATS_HOSTS = (
+    "greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com",
+    "myworkdayjobs.com", "workable.com", "breezy.hr", "recruitee.com",
+    "pinpointhq.com", "bamboohr.com", "dover.com", "rippling.com",
+    *_FORM_BUILDER_HOSTS,
+)
+
+_NOISE_URL_HOSTS = (
+    "github.com", "youtube.com", "youtu.be", "twitter.com", "x.com",
+    "instagram.com", "facebook.com", "fonts.googleapis.com", "fonts.gstatic.com",
+    "googletagmanager.com", "google-analytics.com", "cdn.", "cloudflare.com",
+    "w3.org", "schema.org", "gravatar.com", "sentry.io", "stripe.com",
+    "apple.com", "play.google.com", "apps.apple.com", "trustpilot.com",
+    "products.office.com", "support.google.com", "aka.ms", "schemas.microsoft.com",
+)
+
+_AGGREGATOR_FOLLOW_HOSTS = (
+    "arbeitnow.", "weworkremotely.com", "jobicy.com", "himalayas.app", "remoteok.com", "workingnomads.com",
+)
+
+_REPLY_NON_APPLY_URL_RE = re.compile(r"(unsubscribe|optout|preferences|privacy|terms|support\.google|aka\.ms|help\.)", re.I)
+
+
+def _extract_apply_url_from_reply(text: str) -> str:
+    """Extract a valid external career/application link from an HR auto-reply or bounce notice."""
+    candidates: list[tuple[int, str]] = []
+    for raw_u in re.findall(r"https?://[^\s)>'\"\\<]+", text or ""):
+        clean = raw_u.rstrip(".,;:!?]>")
+        if _REPLY_NON_APPLY_URL_RE.search(clean) or not _is_valid_external_url(clean, allow_ats=True):
+            continue
+        low = clean.lower()
+        sc = 0
+        if any(ats in low for ats in _DIRECT_ATS_HOSTS):
+            sc += 50
+        if any(kw in low for kw in ("career", "job", "apply", "hiring", "talent", "recruit", "join")):
+            sc += 35
+        parsed = urllib.parse.urlparse(clean)
+        if parsed.path and parsed.path != "/":
+            sc += 10
+        if sc >= 20:
+            candidates.append((sc, clean))
+    if not candidates:
+        return ""
+    candidates.sort(key=lambda x: x[0], reverse=True)
+    return candidates[0][1]
+
+
+def _is_valid_external_url(clean: str, allow_ats: bool = False) -> bool:
+    if not clean or not clean.startswith(("http://", "https://")):
+        return False
+    low = clean.lower()
+    if any(low.endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".svg", ".webp", ".css", ".js", ".ico", ".woff", ".woff2", ".pdf")):
+        return False
+    host = (urllib.parse.urlparse(clean).netloc or "").lower()
+    if not host or any(bad in host for bad in _NOISE_URL_HOSTS):
+        return False
+    is_ats = any(ats in host for ats in _DIRECT_ATS_HOSTS)
+    if is_ats:
+        return allow_ats
+    if any(skip in host for skip in _SKIP_CRAWL_HOSTS):
+        return False
+    return True
+
+
+def _extract_company_urls_from_desc(text: str, include_ats: bool = False) -> list[str]:
+    urls = []
+    for u in re.findall(r"https?://[^\s)>'\"\\<]+", text or ""):
+        clean = u.rstrip(".,;:!?")
+        if not _is_valid_external_url(clean, allow_ats=include_ats):
+            continue
+        if clean not in urls:
+            urls.append(clean)
+        if len(urls) >= 4:
+            break
+    return urls
+
+
+def _follow_redirect_url(url: str, timeout: int = 6) -> str:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.geturl() or url
+    except Exception:
+        return url
+
+
+def _extract_links_from_job_html(raw_html: str, page_url: str) -> tuple[str, list[str]]:
+    """Extract (external_apply_url, company_website_urls) from JSON-LD JobPosting & Apply links."""
+    import lxml.html as lh
+
+    apply_url = ""
+    company_urls: list[str] = []
+    base_host = (urllib.parse.urlparse(page_url).netloc or "").lower()
+
+    # 1. JSON-LD JobPosting metadata (hiringOrganization.sameAs/url + external url)
+    for m in re.findall(r'<script[^>]+type=["\']application/ld\+json["\'][^>]*>(.*?)</script>', raw_html or "", re.S | re.I):
+        try:
+            obj = json.loads(m.strip())
+        except Exception:
+            continue
+        nodes = obj if isinstance(obj, list) else ([obj] + list(obj.get("@graph") or []) if isinstance(obj, dict) else [])
+        for node in nodes:
+            if not isinstance(node, dict):
+                continue
+            org = node.get("hiringOrganization")
+            if isinstance(org, dict):
+                for k in ("sameAs", "url"):
+                    val = org.get(k)
+                    cand_list = val if isinstance(val, list) else ([val] if isinstance(val, str) else [])
+                    for cu in cand_list:
+                        cu_clean = str(cu or "").strip()
+                        if _is_valid_external_url(cu_clean, allow_ats=False) and cu_clean not in company_urls:
+                            company_urls.append(cu_clean)
+            for k in ("url", "applyUrl", "applicationContact"):
+                uval = str(node.get(k) or "").strip()
+                if not apply_url and _is_valid_external_url(uval, allow_ats=True):
+                    if (urllib.parse.urlparse(uval).netloc or "").lower() != base_host:
+                        apply_url = uval
+
+    # 2. Explicit Apply / Company Website links only (never random footer/sponsor links)
+    try:
+        doc = lh.fromstring(raw_html or "")
+    except Exception:
+        return apply_url, company_urls
+
+    apply_candidates: list[tuple[int, str]] = []
+    for a in doc.xpath("//a[@href]"):
+        href = (a.get("href") or "").strip()
+        if not href or href.startswith(("#", "mailto:", "javascript:", "tel:")):
+            continue
+        full = urllib.parse.urljoin(page_url, href)
+        txt = re.sub(r"\s+", " ", (a.text_content() or "")).strip().lower()
+        attrs = " ".join(filter(None, [a.get("class"), a.get("id"), a.get("aria-label"), a.get("data-testid")])).lower()
+        h_low = full.lower()
+        host = (urllib.parse.urlparse(full).netloc or "").lower()
+        is_same_agg = host == base_host or _root_domain(host) == _root_domain(base_host)
+
+        if any(k in txt for k in ("company website", "visit website", "employer website", "homepage", "about company", "learn more")) and not is_same_agg:
+            if _is_valid_external_url(full, allow_ats=False) and full not in company_urls:
+                company_urls.append(full)
+            continue
+
+        # Logo links on ATS/job pages pointing directly to the employer root homepage
+        if not is_same_agg and _is_valid_external_url(full, allow_ats=False):
+            parsed_f = urllib.parse.urlparse(full)
+            if (parsed_f.path or "/") in ("", "/") and a.xpath(".//img"):
+                if full not in company_urls:
+                    company_urls.append(full)
+                continue
+
+        score = 0
+        if any(k in txt for k in ("apply for this job", "apply now", "apply on company", "apply externally", "apply")):
+            score += 50
+        if any(k in attrs for k in ("apply", "job-apply", "application")):
+            score += 35
+        if any(ats in host for ats in _DIRECT_ATS_HOSTS):
+            score += 45
+        if is_same_agg and any(seg in h_low for seg in ("/apply", "/go/", "/l/", "/redirect", "/outbound")):
+            score += 30
+        elif not is_same_agg and _is_valid_external_url(full, allow_ats=True) and ("career" in h_low or "job" in h_low or "apply" in h_low):
+            score += 20
+        if score >= 35:
+            apply_candidates.append((score, full))
+
+    apply_candidates.sort(key=lambda x: x[0], reverse=True)
+    for _, cand_url in apply_candidates[:3]:
+        resolved = _follow_redirect_url(cand_url) if _root_domain(urllib.parse.urlparse(cand_url).netloc) == _root_domain(base_host) else cand_url
+        if _is_valid_external_url(resolved, allow_ats=True):
+            if not apply_url:
+                apply_url = resolved
+            if _is_valid_external_url(resolved, allow_ats=False) and resolved not in company_urls:
+                company_urls.append(resolved)
+            break
+
+    return apply_url, company_urls
+
+
+def _fetch_html_simple(url: str, timeout: int = 6) -> tuple[str, str]:
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            if "text/html" not in (r.headers.get("Content-Type") or "").lower():
+                return "", r.geturl() or url
+            return r.read().decode("utf-8", "replace")[:250000], r.geturl() or url
+    except Exception:
+        return "", url
+
+
+def _fetch_html_playwright(url: str, timeout_ms: int = 15000) -> tuple[str, str]:
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        return "", url
+    try:
+        with sync_playwright() as p:
+            try:
+                browser = p.chromium.launch(channel="chrome", headless=True)
+            except Exception:
+                browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page()
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
+                page.wait_for_timeout(1200)
+                return (page.content() or "")[:250000], page.url or url
+            finally:
+                browser.close()
+    except Exception:
+        return "", url
+
+
+def resolve_job_destination_url(
+    listing_url: str,
+    description: str = "",
+    timeout: int = 6,
+    use_browser_fallback: bool = False,
+) -> dict:
+    """Resolve an aggregator or ATS listing URL into {'apply_url': str, 'company_urls': list[str], 'inline_emails': list[str]}."""
+    url = (listing_url or "").strip()
+    apply_url = ""
+    company_urls: list[str] = []
+    inline_emails: list[str] = []
+
+    for u in _extract_company_urls_from_desc(description or "", include_ats=True):
+        host = (urllib.parse.urlparse(u).netloc or "").lower()
+        if any(ats in host for ats in _DIRECT_ATS_HOSTS):
+            if not apply_url:
+                apply_url = u
+        elif u not in company_urls:
+            company_urls.append(u)
+
+    if url:
+        host = (urllib.parse.urlparse(url).netloc or "").lower()
+        if any(ats in host for ats in _DIRECT_ATS_HOSTS):
+            apply_url = apply_url or url
+        elif not any(skip in host for skip in _SKIP_CRAWL_HOSTS):
+            if not apply_url:
+                apply_url = url
+            if url not in company_urls:
+                company_urls.append(url)
+
+        is_agg_or_ats = any(agg in host for agg in _AGGREGATOR_FOLLOW_HOSTS) or any(
+            ats in host for ats in ("greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com")
+        )
+        is_job_portal = any(p in host for p in ("infopark.in", "technopark.in", "ulcyberpark.com", "cyberparkkerala.org", "linkedin.com"))
+        fetch_target = url
+        if "linkedin.com/jobs/view/" in url.lower():
+            m_li = re.search(r"(\d{6,})", url)
+            if m_li:
+                fetch_target = f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{m_li.group(1)}"
+
+        if is_agg_or_ats or is_job_portal:
+            raw_html, final_u = _fetch_html_simple(fetch_target, timeout=timeout)
+            if not raw_html and use_browser_fallback and is_agg_or_ats:
+                raw_html, final_u = _fetch_html_playwright(url)
+            if raw_html:
+                if is_job_portal or any(ats in host for ats in ("greenhouse.io", "lever.co", "ashbyhq.com", "smartrecruiters.com")):
+                    inline_emails.extend(extract_emails_from_html(raw_html, allow_freemail=is_job_portal))
+                found_apply, found_comp = _extract_links_from_job_html(raw_html, final_u or url)
+                if found_apply and (not apply_url or any(agg in apply_url.lower() for agg in _AGGREGATOR_FOLLOW_HOSTS)):
+                    apply_url = found_apply
+                for cu in found_comp:
+                    if cu not in company_urls:
+                        company_urls.append(cu)
+
+    return {"apply_url": apply_url, "company_urls": company_urls[:4], "inline_emails": inline_emails[:5]}
+
+
+def _extract_company_urls_from_aggregator(page_url: str, timeout: int = 5) -> list[str]:
+    """Fetch a single aggregator job page to find the employer's external Apply/Website URL."""
+    res = resolve_job_destination_url(page_url, "", timeout=timeout)
+    out = list(res["company_urls"])
+    if res["apply_url"] and _is_valid_external_url(res["apply_url"], allow_ats=False) and res["apply_url"] not in out:
+        out.insert(0, res["apply_url"])
+    return out
+
+
+def probe_hr_email_data(
+    primary_url: str,
+    listing_url: str,
+    description: str,
+    company: str = "",
+    use_browser_fallback: bool = True,
+) -> dict:
+    """Thread-safe pure-network probe returning candidate emails and resolved URLs without touching a DB session."""
+    desc_emails = extract_emails_from_html(description or "", allow_freemail=True)
+    primary = (primary_url or listing_url or "").strip()
+    resolved = resolve_job_destination_url(primary, description or "", use_browser_fallback=use_browser_fallback)
+    if (not resolved["company_urls"] and not resolved["inline_emails"]) and listing_url and listing_url != primary:
+        resolved_orig = resolve_job_destination_url(listing_url, description or "", use_browser_fallback=use_browser_fallback)
+        if resolved_orig["apply_url"] and not resolved["apply_url"]:
+            resolved["apply_url"] = resolved_orig["apply_url"]
+        for cu in resolved_orig["company_urls"]:
+            if cu not in resolved["company_urls"]:
+                resolved["company_urls"].append(cu)
+        for ie in resolved_orig["inline_emails"]:
+            if ie not in resolved["inline_emails"]:
+                resolved["inline_emails"].append(ie)
+
+    probe_urls = list(resolved["company_urls"])
+    site_emails: list[str] = []
+    for purl in probe_urls[:3]:
+        site_emails.extend(find_emails_for_website(purl, allow_freemail=False, company=company, allow_company_freemail=True))
+    return {
+        "desc_emails": desc_emails,
+        "inline_emails": resolved.get("inline_emails") or [],
+        "site_emails": site_emails,
+        "apply_url": resolved.get("apply_url") or "",
+        "had_probe_urls": bool(probe_urls),
+    }
+
+
+def apply_probe_result_to_job(
+    db: Session,
+    user_id: int,
+    uj: UserJob,
+    listing: JobListing,
+    probe: dict,
+    excluded_domains: list[str] | None = None,
+    check_mx: bool = True,
+    mark_attempted: bool = False,
+) -> str:
+    """Validate probe candidates on the main DB session and update JobListing / UserJob."""
+    if probe.get("apply_url") and not getattr(listing, "apply_url", ""):
+        listing.apply_url = probe["apply_url"]
+
+    all_cands = list(probe.get("desc_emails") or []) + list(probe.get("inline_emails") or []) + list(probe.get("site_emails") or [])
+    for cand in all_cands:
+        ok, _ = verify_email_deliverability(
+            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx, allow_freemail=True
+        )
+        if ok:
+            uj.email_override = cand
+            if not listing.email:
+                listing.email = cand
+            safe_commit(db)
+            return cand
+
+    if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
+        tag = "[Email-Probe: none]" if probe.get("had_probe_urls") else "[Email-Probe: ats-portal]"
+        uj.notes = ((uj.notes or "") + f" {tag}").strip()
+        safe_commit(db)
+    elif probe.get("apply_url"):
+        safe_commit(db)
+    return ""
 
 
 def discover_and_assign_hr_email(
@@ -361,36 +877,37 @@ def discover_and_assign_hr_email(
     excluded_domains: list[str] | None = None,
     check_mx: bool = True,
     mark_attempted: bool = False,
+    use_browser_fallback: bool = True,
 ) -> str:
-    """Crawl a job listing's website for a deliverable HR email and assign it."""
-    url = (listing.url or "").strip()
-    if not url:
-        return ""
-    host = (urllib.parse.urlparse(url).netloc or "").lower()
-    if any(skip in host for skip in _SKIP_CRAWL_HOSTS):
-        if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
-            uj.notes = ((uj.notes or "") + " [Email-Probe: ats-portal]").strip()
-            safe_commit(db)
-        return ""
-    found = find_emails_for_website(url)
-    picked = ""
-    for cand in found:
+    """Resolve external Apply/company links, decode obfuscated emails, and crawl company pages for HR emails."""
+    desc_emails = extract_emails_from_html(listing.description or "", allow_freemail=True)
+    for cand in desc_emails:
         ok, _ = verify_email_deliverability(
-            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx
+            db, user_id, cand, excluded_domains=excluded_domains or [], check_mx=check_mx, allow_freemail=True
         )
         if ok:
-            picked = cand
-            break
-    if picked:
-        uj.email_override = picked
-        if not listing.email:
-            listing.email = picked
-        safe_commit(db)
-        return picked
-    if mark_attempted and "[Email-Probe:" not in (uj.notes or ""):
-        uj.notes = ((uj.notes or "") + " [Email-Probe: none]").strip()
-        safe_commit(db)
-    return ""
+            uj.email_override = cand
+            if not listing.email:
+                listing.email = cand
+            safe_commit(db)
+            return cand
+    probe = probe_hr_email_data(
+        (getattr(listing, "apply_url", "") or listing.url or "").strip(),
+        listing.url or "",
+        listing.description or "",
+        company=listing.company or "",
+        use_browser_fallback=use_browser_fallback,
+    )
+    return apply_probe_result_to_job(
+        db,
+        user_id,
+        uj,
+        listing,
+        probe,
+        excluded_domains=excluded_domains,
+        check_mx=check_mx,
+        mark_attempted=mark_attempted,
+    )
 
 
 # ----------------------------------------------------------------- timezone radar
@@ -441,6 +958,24 @@ def classify_company_workweek(
     return "five_day"
 
 
+_TZ_OBJ_CACHE: dict[str, object] = {}
+
+
+def _get_tz_obj(iana_name: str, offset_hrs: float):
+    tz = _TZ_OBJ_CACHE.get(iana_name)
+    if tz is not None:
+        return tz
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo(iana_name)
+        except Exception:
+            tz = None
+    if tz is None:
+        tz = timezone(timedelta(hours=offset_hrs), name=iana_name)
+    _TZ_OBJ_CACHE[iana_name] = tz
+    return tz
+
+
 def _resolve_tz(location_str: str):
     low = (location_str or "").lower()
     key = "remote"
@@ -464,12 +999,7 @@ def _resolve_tz(location_str: str):
         key = "australia"
 
     iana_name, offset_hrs, label, weekend_days, workweek_rule = _TZ_INFO_MAP[key]
-    if ZoneInfo is not None:
-        try:
-            return key, ZoneInfo(iana_name), label, weekend_days, workweek_rule
-        except Exception:
-            pass
-    return key, timezone(timedelta(hours=offset_hrs), name=iana_name), label, weekend_days, workweek_rule
+    return key, _get_tz_obj(iana_name, offset_hrs), label, weekend_days, workweek_rule
 
 
 def get_region_schedule_info(
@@ -704,6 +1234,18 @@ def applied_today_count(db: Session, user_id: int) -> int:
     )
 
 
+def follow_ups_today_count(db: Session, user_id: int) -> int:
+    today_start = datetime.combine(date.today(), datetime.min.time())
+    return (
+        db.query(UserJob)
+        .filter(
+            UserJob.user_id == user_id,
+            UserJob.follow_up_at >= today_start,
+        )
+        .count()
+    )
+
+
 def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
     """Return (bytes, filename, ext) from disk or DB resume_blob fallback."""
     filename = (profile.resume_filename or "").strip()
@@ -733,8 +1275,10 @@ def send_user_email(
     letter: str,
     subject: str | None = None,
     smtp_conn: tuple | None = None,
+    in_reply_to: str = "",
+    attach_resume: bool = True,
 ) -> str:
-    resume_bytes, attach_name, ext = _get_resume_attachment(profile)
+    resume_bytes, attach_name, ext = _get_resume_attachment(profile) if attach_resume else (b"", "", "")
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
     sender_name = (profile.full_name or "Applicant").strip()
@@ -749,20 +1293,20 @@ def send_user_email(
             "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
             "txt": "text/plain",
         }.get(ext, "application/octet-stream")
-        res = _https_email_request(
-            bridge_url,
-            {},
-            payload={
-                "action": "send",
-                "to": recipient.strip(),
-                "subject": final_subj,
-                "body": letter,
-                "sender_name": sender_name,
+        payload_data = {
+            "action": "send",
+            "to": recipient.strip(),
+            "subject": final_subj,
+            "body": letter,
+            "sender_name": sender_name,
+        }
+        if attach_resume and resume_bytes:
+            payload_data.update({
                 "attachment_name": attach_name,
                 "attachment_mime": mime_type,
                 "attachment_b64": base64.b64encode(resume_bytes).decode("ascii"),
-            },
-        )
+            })
+        res = _https_email_request(bridge_url, {}, payload=payload_data)
         if not res.get("ok"):
             raise RuntimeError(f"Gmail Apps Script error: {res}")
         _record_sent_hash(db, user_id, final_subj, letter)
@@ -772,18 +1316,16 @@ def send_user_email(
         key = (secrets_dict.get("brevo_api_key") or "").strip()
         if not (sender_email and key):
             raise RuntimeError("Brevo not configured: save your Sender Email & Brevo API Key in Settings & Keys.")
-        res = _https_email_request(
-            "https://api.brevo.com/v3/smtp/email",
-            {"api-key": key},
-            payload={
-                "sender": {"name": sender_name, "email": sender_email},
-                "to": [{"email": recipient.strip()}],
-                "replyTo": {"email": sender_email, "name": sender_name},
-                "subject": final_subj,
-                "textContent": letter,
-                "attachment": [{"name": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}],
-            },
-        )
+        b_payload = {
+            "sender": {"name": sender_name, "email": sender_email},
+            "to": [{"email": recipient.strip()}],
+            "replyTo": {"email": sender_email, "name": sender_name},
+            "subject": final_subj,
+            "textContent": letter,
+        }
+        if attach_resume and resume_bytes:
+            b_payload["attachment"] = [{"name": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}]
+        res = _https_email_request("https://api.brevo.com/v3/smtp/email", {"api-key": key}, payload=b_payload)
         _record_sent_hash(db, user_id, final_subj, letter)
         return str(res.get("messageId") or make_msgid())
 
@@ -791,18 +1333,16 @@ def send_user_email(
         key = (secrets_dict.get("resend_api_key") or "").strip()
         if not (sender_email and key):
             raise RuntimeError("Resend not configured: save your Sender Email & Resend API Key in Settings & Keys.")
-        res = _https_email_request(
-            "https://api.resend.com/emails",
-            {"Authorization": f"Bearer {key}"},
-            payload={
-                "from": f"{sender_name} <{sender_email}>",
-                "to": [recipient.strip()],
-                "reply_to": sender_email,
-                "subject": final_subj,
-                "text": letter,
-                "attachments": [{"filename": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}],
-            },
-        )
+        r_payload = {
+            "from": f"{sender_name} <{sender_email}>",
+            "to": [recipient.strip()],
+            "reply_to": sender_email,
+            "subject": final_subj,
+            "text": letter,
+        }
+        if attach_resume and resume_bytes:
+            r_payload["attachments"] = [{"filename": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}]
+        res = _https_email_request("https://api.resend.com/emails", {"Authorization": f"Bearer {key}"}, payload=r_payload)
         _record_sent_hash(db, user_id, final_subj, letter)
         return str(res.get("id") or make_msgid())
 
@@ -815,17 +1355,21 @@ def send_user_email(
         msg["From"] = f"{profile.full_name or 'Applicant'} <{smtp_user}>"
         msg["To"] = recipient.strip()
         msg["Subject"] = final_subj
+        if in_reply_to:
+            msg["In-Reply-To"] = in_reply_to
+            msg["References"] = in_reply_to
         msg.set_content(letter)
-        subtype = {
-            "pdf": "pdf",
-            "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document",
-        }.get(ext, "octet-stream")
-        msg.add_attachment(
-            resume_bytes,
-            maintype="application",
-            subtype=subtype,
-            filename=attach_name,
-        )
+        if attach_resume and resume_bytes:
+            subtype = {
+                "pdf": "pdf",
+                "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document",
+            }.get(ext, "octet-stream")
+            msg.add_attachment(
+                resume_bytes,
+                maintype="application",
+                subtype=subtype,
+                filename=attach_name,
+            )
         s.send_message(msg)
         _record_sent_hash(db, user_id, final_subj, letter)
         return msg_id
@@ -1007,8 +1551,211 @@ def _decode_mime(val: str) -> str:
         return ""
     parts = []
     for chunk, enc in decode_header(val):
-        parts.append(chunk.decode(enc or "utf-8", "replace") if isinstance(chunk, bytes) else chunk)
+        if isinstance(chunk, bytes):
+            try:
+                parts.append(chunk.decode(enc or "utf-8", "replace"))
+            except (LookupError, Exception):
+                parts.append(chunk.decode("utf-8", "replace"))
+        else:
+            parts.append(chunk)
     return re.sub(r"\s+", " ", "".join(parts)).strip()
+
+
+_NEXT_ACTION_TAG_RE = re.compile(r"\s*\[Next Action:[^\]]*\]", re.I)
+_TRAINING_PITCH_RE = re.compile(
+    r"\b(making\s+it\s+experts|training\s+(?:institute|program|academy|course)|"
+    r"internship\s+program\s+fee|course\s+details|workshop|certification\s+course)\b",
+    re.I,
+)
+_SCREENING_QUESTION_RE = re.compile(
+    r"(answer\s+a\s+few\s+questions|before\s+we\s+(?:set\s+up|schedule)|"
+    r"let\s+us\s+know\s+your|share\s+your\s+(?:expected|current|notice|availability|cv|portfolio)|"
+    r"could\s+you\s+(?:answer|confirm|share|tell)|what\s+is\s+your\s+(?:expected|current|notice|ctc))",
+    re.I,
+)
+_WHATSAPP_CONTACT_RE = re.compile(r"(whatsapp|wa\.me|call\s+me|reach\s+(?:me|out)\s+on)\s*[:\-]?\s*([+\d][\d\s\-()]{6,18})?", re.I)
+_SCHEDULING_URL_RE = re.compile(r"https?://[^\s)>'\"\\<]*(?:calendly\.com|cal\.com|meet\.google\.com|zoom\.us|teams\.microsoft\.com)[^\s)>'\"\\<]*", re.I)
+_TICKET_ID_RE = re.compile(r"\b(HRC\d{5,}|INC\d{5,}|REQ\d{5,}|#[A-Z0-9-]{5,})\b")
+
+
+def extract_next_action_from_notes(notes: str) -> str:
+    m = re.search(r"\[Next Action:\s*([^\]]+)\]", notes or "", re.I)
+    return m.group(1).strip() if m else ""
+
+
+def upsert_next_action_note(notes: str, action_text: str) -> str:
+    clean_action = re.sub(r"[\[\]\r\n]+", " ", (action_text or "")).strip()
+    clean_action = re.sub(r"\s+", " ", clean_action)[:200]
+    base = _NEXT_ACTION_TAG_RE.sub("", notes or "").strip()
+    if not clean_action:
+        return base
+    tag = f"[Next Action: {clean_action}]"
+    return f"{base} {tag}".strip() if base else tag
+
+
+def analyze_reply_next_step(
+    uj: UserJob,
+    listing: JobListing,
+    subject: str = "",
+    body: str = "",
+    sender_email: str = "",
+) -> str:
+    """Analyze a mail response and produce a crisp, actionable next step for the candidate."""
+    subj = subject or uj.reply_subject or ""
+    txt = body or uj.reply_snippet or ""
+    snd = sender_email or uj.reply_from or ""
+    combined = f"{subj}\n{txt}"
+    rkind = getattr(uj, "reply_kind", "") or classify_reply_kind(subj, txt, snd, is_bounce=(uj.status == "bounced"))
+    stage = classify_reply_stage(subj, txt)
+    target_url = (getattr(listing, "apply_url", "") or listing.url or "").strip()
+
+    if rkind == "bounce" or uj.status == "bounced":
+        portal_u = _extract_apply_url_from_reply(combined) or target_url
+        low = combined.lower()
+        if "no longer with" in low or "no longer works" in low:
+            return f"Contact left company ({snd or 'HR'}) — apply via {portal_u or 'company website'} in Manual Apply."
+        if any(k in low for k in ("do not accept applications", "apply via", "apply through", "careers portal", "apply online")):
+            return f"Company requires web portal — open {portal_u or 'career site'} in Manual Apply and submit."
+        if portal_u:
+            return f"Email bounced ({snd or 'undeliverable'}) — use Manual Apply link ({portal_u}) or add a verified email."
+        return "Email bounced with no fallback link — search company Careers page or mark Skipped."
+
+    if uj.status == "offer" or stage == "offer":
+        return f"OFFER RECEIVED from {snd or listing.company} — review offer details and respond promptly!"
+
+    sched_m = _SCHEDULING_URL_RE.search(combined)
+    if uj.status == "interview" or stage == "interview":
+        if sched_m:
+            return f"INTERVIEW SCHEDULING: Book your slot using {sched_m.group(0)} ({snd or listing.company})."
+        if re.search(r"\b(application\s+form|assessment|coding\s+(?:test|challenge)|questionnaire)\b", combined, re.I):
+            portal_u = _extract_apply_url_from_reply(combined)
+            extra = f" ({portal_u})" if portal_u else " from email"
+            return f"INTERVIEW NEXT STEP: Complete the requested form/assessment{extra} sent by {snd or listing.company}."
+        return f"INTERVIEW INVITE: Reply to {snd or listing.company} with your availability right away."
+
+    if uj.status == "rejected" or stage == "rejected":
+        return f"Closed / rejected by {listing.company} — no further action needed."
+
+    if rkind == "auto_ack":
+        ref_dt = uj.applied_at or uj.replied_at
+        days_old = ((utcnow() - ref_dt).days) if ref_dt else 0
+        if days_old >= 5 and not getattr(uj, "follow_up_at", None) and (uj.email_override or listing.email):
+            return f"Auto-ack received {days_old}d ago — send 1 polite follow-up email or apply via portal link."
+        return f"Auto-acknowledgement logged by {listing.company} — wait 5 business days before follow-up."
+
+    if _TRAINING_PITCH_RE.search(combined):
+        return f"Looks like a training/course promo reply from {snd or listing.company} — review carefully or skip."
+    wa_m = _WHATSAPP_CONTACT_RE.search(combined)
+    if wa_m:
+        detail = (wa_m.group(2) or wa_m.group(1) or "").strip()
+        return f"Recruiter requested contact via {wa_m.group(1)} ({detail}) — verify company legitimacy before messaging."
+    if _SCREENING_QUESTION_RE.search(combined) or "?" in txt:
+        return f"ACTION NEEDED: Reply to {snd or 'recruiter'} answering their screening questions to schedule an interview."
+    tkt_m = _TICKET_ID_RE.search(combined)
+    if tkt_m:
+        return f"HR ticket logged ({tkt_m.group(1)}) — wait for recruiter review; follow up in 7 days if silent."
+    return f"Recruiter replied ({snd or listing.company}) — read full inbox email and respond within 24h."
+
+
+def compute_job_next_step_note(
+    uj: UserJob,
+    listing: JobListing,
+    tz_info: dict | None = None,
+    now_naive: datetime | None = None,
+) -> str:
+    """Determine the single clearest next step note for any job based on replies and pipeline state."""
+    now_dt = now_naive or utcnow()
+    if uj.replied_at or uj.status == "bounced" or getattr(uj, "reply_kind", "") == "bounce":
+        return analyze_reply_next_step(uj, listing)
+
+    tz = tz_info or {"autopilot_eligible": True, "label": "Target TZ", "badge": "Open"}
+    bucket, blocker = classify_job_action(uj, listing, tz, now_naive=now_dt)
+    em = (uj.email_override or listing.email or "").strip()
+    target_u = (getattr(listing, "apply_url", "") or listing.url or "").strip()
+
+    if uj.status == "applied":
+        if getattr(uj, "follow_up_at", None):
+            return "Follow-up sent — monitor inbox for recruiter reply (or try portal link if urgent)."
+        if uj.applied_at and (now_dt - uj.applied_at).days >= 5 and em and not is_non_hr_email(em):
+            return f"5+ days with no reply from {em} — send 1 polite follow-up email now."
+        return "Application sent — Autopilot checks inbox automatically and follows up at 5 days."
+
+    if uj.status == "interview":
+        return f"Interview active with {listing.company} — prepare notes & reply promptly."
+    if uj.status == "offer":
+        return f"Offer stage with {listing.company} — review terms & respond."
+    if uj.status == "rejected":
+        return f"Closed / rejected by {listing.company} — no action needed."
+    if uj.status == "skip":
+        notes_low = (uj.notes or "").lower()
+        if "outside target regions" in notes_low:
+            return "Skipped automatically — outside India / UAE / Remote target regions."
+        if "experience >" in notes_low:
+            return "Skipped automatically — seniority above profile experience cap."
+        if "closed posting" in notes_low:
+            return "Skipped automatically — job posting says applications are closed."
+        if "already applied" in notes_low:
+            return "Skipped — already applied to this company/role within 15 days."
+        if "unreachable" in notes_low or "dead aggregator" in notes_low:
+            return "Archived — aggregator post had no HR email or external ATS link."
+        return "Skipped / below match threshold — no action needed."
+
+    if bucket == "email_ready":
+        return f"Ready to auto-send email + resume to {em} on next Autopilot dispatch."
+    if bucket == "waiting_hr_hours":
+        return f"Email ready ({em}) — waiting for {tz.get('label', 'HR')} business hours ({tz.get('badge', '')})."
+    if bucket == "needs_probe":
+        return f"Queued for automatic HR email discovery on {listing.company} site."
+    if bucket == "auto_fill_ready":
+        if "[bounce-analyzed]" in (uj.notes or "").lower():
+            return f"Previous email failed — open {target_u or 'job link'} in signed-in Chrome & apply manually."
+        return f"Open {target_u or 'job link'} in signed-in Chrome, run PingHR auto-fill, then mark Applied."
+    if bucket == "unreachable":
+        return "No HR email or external form found — click Archive Dead or skip."
+    return blocker or "Review job status in queue."
+
+
+def refresh_job_next_step_notes(
+    db: Session,
+    user_id: int,
+    weekend_policy: str = "smart",
+    only_replied: bool = False,
+) -> int:
+    """Ensure jobs carry an up-to-date structured [Next Action: ...] note in UserJob.notes."""
+    q = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id)
+    )
+    if only_replied:
+        q = q.filter(or_(UserJob.replied_at.isnot(None), UserJob.status.in_(["applied", "interview", "offer", "bounced"])))
+    rows = q.all()
+    now_naive = utcnow()
+    tz_cache: dict = {}
+    updated = 0
+    for uj, listing in rows:
+        ww = getattr(uj, "workweek_override", "auto") or "auto"
+        ck = (listing.location or "", listing.source or "", listing.company or "", ww, weekend_policy)
+        tz = tz_cache.get(ck)
+        if tz is None:
+            tz = get_region_schedule_info(
+                listing.location or "",
+                source=listing.source,
+                company=listing.company,
+                description="",
+                workweek_override=ww,
+                weekend_policy=weekend_policy,
+                now_utc=datetime.now(timezone.utc),
+            )
+            tz_cache[ck] = tz
+        action_txt = compute_job_next_step_note(uj, listing, tz_info=tz, now_naive=now_naive)
+        new_notes = upsert_next_action_note(uj.notes or "", action_txt)
+        if new_notes != (uj.notes or ""):
+            uj.notes = new_notes
+            updated += 1
+    if updated:
+        safe_commit(db)
+    return updated
 
 
 def _extract_email_body(msg) -> str:
@@ -1022,12 +1769,289 @@ def _extract_email_body(msg) -> str:
         payload = part.get_payload(decode=True)
         if payload is None:
             continue
-        text = payload.decode(part.get_content_charset() or "utf-8", "replace")
+        charset = (part.get_content_charset() or "utf-8").strip().lower()
+        try:
+            text = payload.decode(charset, "replace")
+        except LookupError:
+            text = payload.decode("utf-8", "replace")
         if part.get_content_type() == "text/plain":
             plain.append(text)
         elif part.get_content_type() == "text/html":
             html_parts.append(strip_html(text))
     return re.sub(r"\s+", " ", "\n".join(plain) if plain else "\n".join(html_parts)).strip()
+
+
+_NOISE_REPLY_DOMAINS = {
+    "linkedin.com", "indeed.com", "match.indeed.com", "glassdoor.com",
+    "unstop.news", "redbus.in", "myfonts.com", "mail.myfonts.com",
+    "email.openai.com", "openai.com", "google.com", "myclaw.ai",
+    "naukri.com", "foundit.in", "internshala.com", "wellfound.com",
+    "em1.cloudflare.com",
+}
+
+_INTERVIEW_REPLY_RE = re.compile(
+    r"\b(interview|shortlist(?:ed)?|next\s+step|calendly\.com|meet\.google\.com|zoom\.us|"
+    r"teams\.microsoft\.com|schedule\s+a\s+(?:call|chat|meeting|time)|your\s+availability|"
+    r"time\s+slot|technical\s+round|coding\s+(?:test|challenge|assessment)|"
+    r"online\s+assessment|application\s+form|take\s+the\s+hiring\s+process\s+forward)\b",
+    re.I,
+)
+_OFFER_REPLY_RE = re.compile(
+    r"\b(offer\s+letter|pleased\s+to\s+offer|formal\s+offer|job\s+offer|extend\s+an\s+offer)\b",
+    re.I,
+)
+_REJECT_REPLY_RE = re.compile(
+    r"\b(unfortunately|regret\s+to\s+inform|not\s+(?:be\s+)?moving\s+forward|"
+    r"decided\s+not\s+to\s+proceed|pursue\s+other\s+candidates|more\s+closely\s+align|"
+    r"position\s+has\s+been\s+filled|role\s+has\s+been\s+(?:filled|closed)|"
+    r"not\s+shortlisted|not\s+selected)\b",
+    re.I,
+)
+_AUTO_ACK_RE = re.compile(
+    r"\b(automated\s+acknowledg|automatic\s+reply|auto[- ]?reply|out\s+of\s+office|"
+    r"this\s+is\s+an\s+auto|received\s+your\s+application|thank\s+you\s+for\s+applying|"
+    r"case\s+(?:[a-z0-9-]+\s+)?(?:has\s+been\s+)?received|update\s+to\s+your\s+.+?\s+application)\b",
+    re.I,
+)
+
+
+def classify_reply_stage(subject: str, body: str) -> str | None:
+    """Classify an incoming HR/recruiter reply into 'offer', 'interview', 'rejected', or None (keep as applied)."""
+    text = f"{subject or ''}\n{(body or '')[:1500]}"
+    if _OFFER_REPLY_RE.search(text):
+        return "offer"
+    if _REJECT_REPLY_RE.search(text):
+        return "rejected"
+    if _INTERVIEW_REPLY_RE.search(text):
+        if _AUTO_ACK_RE.search(text) and not re.search(r"\b(next\s+step|interview|application\s+form|calendly|assessment|schedule)\b", text, re.I):
+            return None
+        return "interview"
+    return None
+
+
+_FAILURE_REPLY_RE = re.compile(
+    r"\b(address not found|couldn['’]t be delivered|could not be delivered|delivery incomplete|"
+    r"delivery status notification|mail delivery failed|undeliverable|recipient address rejected|"
+    r"user unknown|no such user|mailbox unavailable|not set up to receive|"
+    r"no longer with the business|no longer with (?:our |the )?company|no longer works (?:here|at|with)|"
+    r"this (?:email|mailbox|inbox) is (?:not|un)monitored|unmonitored (?:email|mailbox|inbox)|"
+    r"do not accept applications (?:via|by) email|not accept(?:ing)? applications (?:via|by) email|"
+    r"(?:please )?apply (?:online )?(?:at|via|through) our (?:career|careers|job|jobs|recruitment)? ?(?:portal|website|site|page)|"
+    r"use our careers portal|submit your application (?:at|via|through) our (?:portal|website))\b",
+    re.I,
+)
+
+
+def classify_reply_kind(subject: str, body: str, sender_email: str = "", is_bounce: bool = False) -> str:
+    """Distinguish 'bounce' (delivery failure / dead mailbox / portal redirect), 'auto_ack', and 'human'."""
+    if is_bounce:
+        return "bounce"
+    stage = classify_reply_stage(subject, body)
+    if stage in ("interview", "offer", "rejected"):
+        return "human"
+    text = f"{subject or ''}\n{(body or '')[:1400]}"
+    if _FAILURE_REPLY_RE.search(text):
+        return "bounce"
+    if _AUTO_ACK_RE.search(text) or (sender_email and is_non_hr_email(sender_email)):
+        return "auto_ack"
+    return "human"
+
+
+def build_follow_up_message(profile: UserProfile, listing: JobListing, uj: UserJob) -> tuple[str, str]:
+    """Generate a concise, polite 5-day follow-up email referencing the prior application."""
+    name = (profile.full_name or "Applicant").strip()
+    co = (listing.company or "your team").strip()
+    title = (listing.title or "the role").strip()
+    base_subj = (uj.email_subject or f"Application for {title} — {name}").strip()
+    subj = base_subj if base_subj.lower().startswith("re:") else f"Re: {base_subj}"
+    avail = (profile.availability_note or "I am available immediately").strip().rstrip(".")
+    body = (
+        f"Hi {co} Hiring Team,\n\n"
+        f"Following up briefly on my application for the {title} opening from a few days ago. "
+        f"I'm still very interested in joining {co}, and {avail.lower() if avail.startswith('I ') else avail} "
+        f"for a quick chat if the role is still open.\n\n"
+        f"Best regards,\n{name}"
+        + (f"\n{profile.phone}" if profile.phone else "")
+        + (f"\n{profile.contact_email}" if profile.contact_email else "")
+    )
+    return subj, body
+
+
+def get_due_followup_jobs(
+    db: Session,
+    user_id: int,
+    min_days: int = 5,
+    max_days: int = 21,
+    profile: UserProfile | None = None,
+) -> list[tuple[UserJob, JobListing]]:
+    """Return applied direct-HR jobs older than min_days with no reply, excluding closed or clearly mismatched jobs."""
+    from backend.services.matcher import extract_experience
+
+    now = utcnow()
+    older_than = now - timedelta(days=min_days)
+    newer_than = now - timedelta(days=max_days)
+    bounced_set = {
+        b[0].strip().lower()
+        for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
+        if b[0]
+    }
+    exclude = json.loads(profile.search_exclude_json or "[]") if profile else []
+    locations = json.loads(profile.search_locations_json or "[]") if profile else []
+    max_exp = int(profile.max_experience_years if profile and profile.max_experience_years is not None else 3)
+    wants_us = any(k in (l or "").lower() for l in locations for k in ("usa", "united states", "north america"))
+
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(
+            UserJob.user_id == user_id,
+            UserJob.status == "applied",
+            UserJob.replied_at.is_(None),
+            UserJob.follow_up_at.is_(None),
+            UserJob.applied_at.isnot(None),
+            UserJob.applied_at <= older_than,
+            UserJob.applied_at >= newer_than,
+        )
+        .order_by(UserJob.score.desc(), UserJob.applied_at.asc())
+        .all()
+    )
+    due = []
+    for uj, listing in rows:
+        em = (uj.email_override or listing.email or "").strip().lower()
+        if not em or em in bounced_set or is_non_hr_email(em):
+            continue
+        t_low = (listing.title or "").lower()
+        if is_closed_job_posting(listing.title or "", listing.description or ""):
+            continue
+        if exclude and any(x.lower() in t_low for x in exclude if x):
+            continue
+        if not wants_us and re.search(r"\b(?:us only|u\.s\. only|united states only|us work authorization)\b", f"{listing.title or ''} {(listing.location or '')}", re.I):
+            continue
+        if max_exp <= 3:
+            exp_yrs, _ = extract_experience({"title": listing.title or "", "description": listing.description or ""})
+            if exp_yrs > max_exp:
+                continue
+        due.append((uj, listing))
+    return due
+
+
+def classify_job_action(uj: UserJob, listing: JobListing, tz_info: dict, now_naive: datetime | None = None) -> tuple[str, str]:
+    """Return (action_bucket, plain_english_blocker_reason) for clear UI status badges."""
+    now_dt = now_naive or utcnow()
+    em = (uj.email_override or listing.email or "").strip()
+    notes_low = (uj.notes or "").lower()
+    st = uj.status
+
+    if st == "new":
+        if em and not is_non_hr_email(em):
+            if tz_info.get("autopilot_eligible"):
+                return "email_ready", "Ready to send email + resume now"
+            return "waiting_hr_hours", f"Email ready — waiting for {tz_info.get('label', 'HR')} hours ({tz_info.get('badge', '')})"
+        target_low = (getattr(listing, "apply_url", "") or listing.url or "").strip().lower()
+        is_manual_portal = listing.source in ("linkedin", "workday", "indeed", "naukri", "glassdoor", "wellfound") or any(
+            h in target_low
+            for h in ("linkedin.com", "myworkdayjobs.com", "indeed.com", "naukri.com", "glassdoor.com", "wellfound.com")
+        )
+        if is_manual_portal or any(k in notes_low for k in ("auto-fill ready:", "captcha", "login", "[web-apply-fallback:")):
+            return "auto_fill_ready", "Manual browser apply ready — Open Link or use 1-Click Chrome Auto-Fill"
+        if "aggregator listing did not expose" in notes_low or "[auto-archived:" in notes_low or (
+            "[email-probe:" in notes_low and "[web-auto-apply:" in notes_low
+        ):
+            return "unreachable", "No HR email or open external ATS form found"
+        if "[email-probe:" not in notes_low:
+            return "needs_probe", "Queued for HR email & Apply link discovery"
+        return "auto_fill_ready", "External career page — Open Link or use 1-Click Chrome Auto-Fill"
+
+    if st == "applied":
+        if uj.replied_at:
+            rkind = getattr(uj, "reply_kind", "") or "human"
+            if rkind == "auto_ack":
+                return "auto_ack", "Automated acknowledgement received"
+            return "replied", "Recruiter reply received"
+        if (
+            not getattr(uj, "follow_up_at", None)
+            and uj.applied_at
+            and (now_dt - uj.applied_at).days >= 5
+            and em
+            and not is_non_hr_email(em)
+        ):
+            return "followup_due", "5+ days with no reply — polite follow-up ready"
+        if getattr(uj, "follow_up_at", None):
+            return "followed_up", "Follow-up sent — awaiting reply"
+        return "applied", "Application sent — awaiting response"
+
+    if st == "bounced":
+        return "bounced", "Email bounced — click Recover Bounced or use Web URL"
+    if st == "interview":
+        return "interview", "Interview stage"
+    if st == "offer":
+        return "offer", "Offer stage"
+    if st == "rejected":
+        return "rejected", "Closed / Rejected"
+    if st == "skip":
+        if "outside target regions" in notes_low:
+            return "skip", "Skipped: outside selected target regions"
+        if "dead aggregator" in notes_low or "unreachable" in notes_low:
+            return "skip", "Archived: no HR email or external ATS form"
+        if "already applied" in notes_low:
+            return "skip", "Skipped: already applied within 15 days"
+        return "skip", "Skipped / filtered out"
+    return st, ""
+
+
+def send_follow_ups_batch(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    limit: int = 2,
+    max_per_day_override: int | None = None,
+) -> dict:
+    """Send up to `limit` polite 5-day follow-up emails within remaining daily total & follow-up caps."""
+    if not has_email_delivery_configured(profile, secrets_dict):
+        return {"sent": [], "errors": []}
+    max_day = max_per_day_override if max_per_day_override is not None else int(profile.max_per_day or 25)
+    rem_total = max(0, max_day - applied_today_count(db, user_id) - follow_ups_today_count(db, user_id))
+    rem_followup_daily = max(0, min(max_day, 15) - follow_ups_today_count(db, user_id))
+    cap = min(max(0, int(limit)), rem_total, rem_followup_daily)
+    if cap <= 0:
+        return {"sent": [], "errors": []}
+
+    due = get_due_followup_jobs(db, user_id, profile=profile)[:cap]
+    sent, errors = [], []
+    smtp_conn = None
+    transport = _resolve_email_transport(profile, secrets_dict)
+    try:
+        for uj, listing in due:
+            em = (uj.email_override or listing.email or "").strip()
+            subj, body = build_follow_up_message(profile, listing, uj)
+            try:
+                if transport == "smtp":
+                    if smtp_conn is None:
+                        smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
+                    send_user_email(
+                        db, user_id, profile, secrets_dict, em, listing.title, body,
+                        subject=subj, smtp_conn=smtp_conn, in_reply_to=uj.message_id or "", attach_resume=False,
+                    )
+                else:
+                    send_user_email(
+                        db, user_id, profile, secrets_dict, em, listing.title, body,
+                        subject=subj, in_reply_to=uj.message_id or "", attach_resume=False,
+                    )
+                uj.follow_up_at = utcnow()
+                uj.notes = ((uj.notes or "") + f" [Follow-Up Sent: {date.today().isoformat()}]").strip()
+                safe_commit(db)
+                sent.append({"id": uj.id, "company": listing.company, "email": em, "title": listing.title})
+            except Exception as e:
+                errors.append({"id": uj.id, "error": str(e)})
+                break
+    finally:
+        if smtp_conn is not None:
+            try:
+                smtp_conn[0].quit()
+            except Exception:
+                pass
+    return {"sent": sent, "errors": errors}
 
 
 def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, days: int = 30) -> dict:
@@ -1042,11 +2066,17 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
     tracked = (
         db.query(UserJob, JobListing)
         .join(JobListing, UserJob.job_id == JobListing.id)
-        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "rejected", "offer", "bounced"]))
+        .filter(
+            UserJob.user_id == user_id,
+            or_(
+                UserJob.status.in_(["applied", "interview", "rejected", "offer", "bounced"]),
+                UserJob.message_id != "",
+            ),
+        )
         .all()
     )
     if not tracked:
-        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "matches": []}
+        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "matches": []}
 
     dates = [uj.applied_at.date() for uj, _ in tracked if uj.applied_at]
     since_date = (min(dates) - timedelta(days=1)) if dates else (date.today() - timedelta(days=days))
@@ -1058,33 +2088,47 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
         mail.select("INBOX", readonly=True)
         status, data = mail.search(None, f'(SINCE "{since_str}")')
         if status != "OK" or not data or not data[0]:
-            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "matches": []}
-        for num in data[0].split()[-250:]:
-            st, msg_data = mail.fetch(num, "(BODY.PEEK[])")
-            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
-                continue
+            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "matches": []}
+        for num in data[0].split()[-400:]:
             checked += 1
-            msg = email_pkg.message_from_bytes(msg_data[0][1])
-            _, sender_email = parseaddr(msg.get("From", ""))
+            st_h, hdr_data = mail.fetch(num, "(BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO SUBJECT DATE IN-REPLY-TO REFERENCES)])")
+            if st_h != "OK" or not hdr_data or not isinstance(hdr_data[0], tuple):
+                continue
+            hdr_msg = email_pkg.message_from_bytes(hdr_data[0][1])
+            _, sender_email = parseaddr(hdr_msg.get("From", ""))
             if sender_email.lower() == user.lower():
                 continue
-            _, reply_to_email = parseaddr(msg.get("Reply-To", ""))
-            subject = _decode_mime(msg.get("Subject", ""))
-            from_display = _decode_mime(msg.get("From", ""))
-            date_hdr = msg.get("Date", "")
-            try:
-                dt_iso = parsedate_to_datetime(date_hdr).isoformat(timespec="seconds") if date_hdr else ""
-            except Exception:
-                dt_iso = date_hdr
-            body = _extract_email_body(msg)
+            _, reply_to_email = parseaddr(hdr_msg.get("Reply-To", ""))
+            subject = _decode_mime(hdr_msg.get("Subject", ""))
+            from_display = _decode_mime(hdr_msg.get("From", ""))
+            date_hdr = hdr_msg.get("Date", "")
             sender_low = sender_email.lower()
             reply_low = reply_to_email.lower()
             sender_dom = sender_low.split("@")[-1] if "@" in sender_low else ""
             reply_dom = reply_low.split("@")[-1] if "@" in reply_low else ""
             subj_low = subject.lower()
-            refs = f"{msg.get('In-Reply-To', '')} {msg.get('References', '')}".lower()
-            body_low = body.lower()
+            refs = f"{hdr_msg.get('In-Reply-To', '')} {hdr_msg.get('References', '')}".lower()
             is_bounce = any(k in sender_low for k in ("mailer-daemon", "postmaster")) or "delivery status notification" in subj_low
+
+            if not is_bounce:
+                if sender_dom in _NOISE_REPLY_DOMAINS or any(sender_dom.endswith("." + d) for d in _NOISE_REPLY_DOMAINS):
+                    continue
+                if any(k in sender_low for k in ("newsletter", "jobalerts", "accommodat", "accessib", "recruiting-support")):
+                    continue
+
+            st, msg_data = mail.fetch(num, "(BODY.PEEK[])")
+            if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
+                continue
+            msg = email_pkg.message_from_bytes(msg_data[0][1])
+            try:
+                dt_iso = parsedate_to_datetime(date_hdr).isoformat(timespec="seconds") if date_hdr else ""
+            except Exception:
+                dt_iso = date_hdr
+            body = _extract_email_body(msg)
+            body_low = body.lower()
+
+            if not is_bounce and "donotreply" in sender_low and not _FAILURE_REPLY_RE.search(f"{subject}\n{body[:1200]}"):
+                continue
 
             best, best_score = None, 0
             for uj, listing in tracked:
@@ -1097,18 +2141,21 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                 if j_mid and j_mid in refs:
                     sc += 100
                 if j_email and (sender_low == j_email or reply_low == j_email):
-                    sc += 50
+                    sc += 65
                 elif j_dom and j_dom not in _FREEMAIL_DOMAINS and j_dom in (sender_dom, reply_dom):
-                    sc += 30
-                elif is_bounce and j_email and j_email in body_low:
                     sc += 45
-                if j_title and len(j_title) >= 6 and (j_title in subj_low or j_title in body_low[:800]):
-                    sc += 25
-                elif j_comp:
-                    cw = next((w for w in re.findall(r"[a-z0-9]{4,}", j_comp) if w not in ("pvt", "ltd", "private", "limited", "solutions", "technologies", "software")), "")
-                    if cw and (cw in subj_low or cw in body_low[:1000]):
-                        sc += 25 if cw in subj_low else 15
-                if sc >= 25 and sc > best_score:
+                    if j_title and len(j_title) >= 6 and (j_title in subj_low or j_title in body_low[:800]):
+                        sc += 20
+                elif is_bounce and j_email and j_email in body_low:
+                    sc += 55
+                elif j_comp and len(j_comp) >= 4:
+                    clean_comp = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp)\b\.?", "", j_comp).strip()
+                    if clean_comp and len(clean_comp) >= 4 and clean_comp in subj_low:
+                        has_title = bool(j_title and len(j_title) >= 6 and j_title in subj_low)
+                        has_app_ctx = any(k in subj_low for k in ("application", "interview", "resume", "candidate", "shortlist", "vacancy", "opening"))
+                        if has_title or has_app_ctx:
+                            sc += 45
+                if sc >= 40 and sc > best_score:
                     best_score = sc
                     best = (uj, listing)
             if not best:
@@ -1117,23 +2164,432 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
             subj_saved = f"[Delivery Notice] {subject}" if is_bounce and not subject.startswith("[Delivery") else subject
             snippet = body[:500]
             was_empty = uj.replied_at is None
-            if is_bounce:
-                quarantine_email(db, user_id, uj.email_override or listing.email, reason=subject)
+            rkind = classify_reply_kind(subj_saved, body, sender_email=sender_email, is_bounce=is_bounce)
+            is_failure = (rkind == "bounce")
+            if is_failure:
+                found_portal = _extract_apply_url_from_reply(body)
+                if found_portal and not getattr(listing, "apply_url", ""):
+                    listing.apply_url = found_portal
+                if is_bounce or any(k in body_low for k in ("address not found", "no such user", "user unknown", "no longer with")):
+                    quarantine_email(db, user_id, uj.email_override or listing.email, reason=subject or "delivery/inbox failure")
+                uj.reply_kind = "bounce"
                 if uj.status != "bounced":
                     uj.status = "bounced"
                     bounces += 1
-            if uj.reply_date != dt_iso or uj.reply_subject != subj_saved:
+            else:
+                uj.reply_kind = rkind
+                next_stage = classify_reply_stage(subj_saved, body)
+                if next_stage == "offer":
+                    uj.status = "offer"
+                elif next_stage == "interview" and uj.status in ("applied", "new"):
+                    uj.status = "interview"
+                elif next_stage == "rejected" and uj.status in ("applied", "new"):
+                    uj.status = "rejected"
+            if (from_display or sender_email or subj_saved or snippet) and (uj.reply_date != dt_iso or uj.reply_subject != subj_saved):
                 uj.reply_from = from_display or sender_email
                 uj.reply_subject = subj_saved
                 uj.reply_date = dt_iso
                 uj.reply_snippet = snippet
                 uj.replied_at = utcnow()
-                if was_empty and not is_bounce:
+                if was_empty and not is_failure and getattr(uj, "reply_kind", "human") == "human":
                     new_replies += 1
+            next_step = analyze_reply_next_step(uj, listing, subject=subj_saved, body=body, sender_email=from_display or sender_email)
+            uj.notes = upsert_next_action_note(uj.notes or "", next_step)
             matches.append({
                 "job_id": uj.id, "title": listing.title, "company": listing.company,
                 "from": uj.reply_from, "subject": subj_saved, "date": dt_iso,
-                "is_bounce": is_bounce, "snippet": snippet[:180],
+                "is_bounce": is_failure, "next_action": next_step, "snippet": snippet[:180],
             })
     safe_commit(db)
-    return {"checked": checked, "matched": len(matches), "new_replies": new_replies, "bounces": bounces, "matches": matches}
+    recovered = analyze_and_recover_bounced_jobs(db, user_id, profile, limit=25, force=False) if bounces > 0 else {"checked": 0, "converted_web_apply": 0, "found_alt_email": 0, "fixed_typo": 0}
+    analyzed = refresh_job_next_step_notes(db, user_id, weekend_policy="smart", only_replied=False)
+    return {"checked": checked, "matched": len(matches), "new_replies": new_replies, "bounces": bounces, "analyzed": analyzed, "recovered": recovered, "matches": matches}
+
+
+_AGGREGATOR_ONLY_SOURCES = {
+    "remotive", "remoteok", "arbeitnow", "jobicy",
+    "weworkremotely", "himalayas", "workingnomads", "hn_hiring",
+}
+_EMAIL_PARK_SOURCES = {"infopark", "technopark", "cyberpark"}
+_AGGREGATOR_OR_PARK_DOMAINS = (
+    "remotive.com", "remoteok.com", "arbeitnow.", "jobicy.com",
+    "weworkremotely.com", "himalayas.app", "workingnomads.com",
+    "ycombinator.com", "news.ycombinator.com",
+    "infopark.in", "technopark.in", "ulcyberpark.com", "cyberparkkerala.org",
+)
+_MANUAL_PORTAL_ONLY_SOURCES = ("linkedin", "workday", "indeed", "naukri", "glassdoor", "wellfound")
+_SKIP_NOISE_TAG_RE = re.compile(
+    r"\s*\[(?:Auto-Skipped|Auto-Archived|MX-Guard):[^\]]*\]",
+    re.I,
+)
+
+
+def _is_real_external_form_url(source: str, url: str, apply_url: str, notes: str = "") -> bool:
+    nl = (notes or "").lower()
+    if "aggregator listing did not expose" in nl or "[auto-archived:" in nl:
+        return False
+    aurl = (apply_url or "").strip()
+    if aurl:
+        return not any(d in aurl.lower() for d in _AGGREGATOR_OR_PARK_DOMAINS)
+    u = (url or "").strip()
+    if not u:
+        return False
+    src_low = (source or "").strip().lower()
+    if src_low in _AGGREGATOR_ONLY_SOURCES or src_low in _EMAIL_PARK_SOURCES:
+        return not any(d in u.lower() for d in _AGGREGATOR_OR_PARK_DOMAINS)
+    if "[web-auto-apply:" in nl and "could not verify" in nl and src_low not in (
+        "linkedin", "workday", "greenhouse", "lever", "ashby", "smartrecruiters",
+    ):
+        return False
+    return True
+
+
+def compute_profile_match_sig(profile: UserProfile | None, regions: list[str] | None = None) -> str:
+    """Stable hash of profile/region filters so dismissed jobs only re-enter if matching rules change."""
+    from backend.services.matcher import get_profile_skills
+
+    if not profile:
+        return ""
+    payload = {
+        "skills": sorted(get_profile_skills(profile)),
+        "titles": sorted(str(x).lower() for x in json.loads(profile.search_titles_json or "[]")),
+        "exclude": sorted(str(x).lower() for x in json.loads(profile.search_exclude_json or "[]")),
+        "locations": sorted(str(x).lower() for x in json.loads(profile.search_locations_json or "[]")),
+        "regions": sorted(str(x).lower() for x in (regions or [])),
+        "min_score": int(profile.min_score if profile.min_score is not None else 40),
+        "max_exp": int(profile.max_experience_years if profile.max_experience_years is not None else 3),
+    }
+    raw = json.dumps(payload, sort_keys=True)
+    return hashlib.sha1(raw.encode("utf-8")).hexdigest()[:20]
+
+
+def _build_eval_ctx(db: Session, user_id: int, profile: UserProfile | None, regions: list[str] | None = None) -> dict:
+    from backend.services.matcher import get_profile_skills
+
+    recent = recent_applied_keys(db, user_id, days=15) if (profile and bool(profile.dedupe_domain)) else {"role_company_keys": set()}
+    bounced_set = {
+        b[0].strip().lower()
+        for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
+        if b[0]
+    }
+    return {
+        "skills": get_profile_skills(profile) if profile else [],
+        "titles": json.loads(profile.search_titles_json or "[]") if profile else [],
+        "exclude": json.loads(profile.search_exclude_json or "[]") if profile else [],
+        "locations": json.loads(profile.search_locations_json or "[]") if profile else [],
+        "max_exp": int(profile.max_experience_years if profile and profile.max_experience_years is not None else 3),
+        "base_min": float(profile.min_score if profile and profile.min_score is not None else 40),
+        "excluded_domains": json.loads(profile.excluded_domains_json or "[]") if profile else [],
+        "verify_mx": bool(profile.verify_mx) if profile else True,
+        "regions": list(regions or []),
+        "recent_role_keys": recent.get("role_company_keys", set()),
+        "bounced_set": bounced_set,
+    }
+
+
+def evaluate_job_applyability(
+    db: Session,
+    user_id: int,
+    profile: UserProfile | None,
+    listing: JobListing,
+    uj: UserJob | None = None,
+    regions: list[str] | None = None,
+    check_mx: bool | None = None,
+    ctx: dict | None = None,
+) -> dict:
+    """Shared check deciding whether a skipped, failed, or re-scanned job is genuinely apply-able now."""
+    from backend.services.matcher import extract_experience, matches_target_regions, score_job
+
+    c = ctx if ctx is not None else _build_eval_ctx(db, user_id, profile, regions=regions)
+    eff_regions = c["regions"] if ctx is not None else list(regions or c["regions"])
+    use_mx = c["verify_mx"] if check_mx is None else bool(check_mx)
+
+    if is_closed_job_posting(listing.title or "", listing.description or ""):
+        return {"applyable": False, "channel": "", "reason": "closed_posting", "score": 0.0, "matched": [], "exp_label": ""}
+
+    if eff_regions and not matches_target_regions(
+        listing.location or "",
+        description=listing.description or "",
+        title=listing.title or "",
+        regions=eff_regions,
+        source=listing.source or "",
+    ):
+        return {"applyable": False, "channel": "", "reason": "outside_regions", "score": 0.0, "matched": [], "exp_label": ""}
+
+    j_dict = {
+        "source": listing.source or "",
+        "title": listing.title or "",
+        "company": listing.company or "",
+        "location": listing.location or "",
+        "description": listing.description or "",
+        "email": (uj.email_override if uj else "") or listing.email or "",
+    }
+    sc, matched, exp_label = score_job(
+        j_dict,
+        c["skills"],
+        c["titles"] or ["software engineer", "software developer", "developer"],
+        c["exclude"],
+        [] if eff_regions else c["locations"],
+        max_exp=c["max_exp"],
+    )
+    if sc is None or float(sc) <= 0:
+        return {"applyable": False, "channel": "", "reason": "excluded_or_non_matching", "score": 0.0, "matched": [], "exp_label": ""}
+
+    sc_val = float(sc)
+    exp_yrs, parsed_exp_lbl = extract_experience(j_dict)
+    exp_lbl = exp_label or parsed_exp_lbl
+    if c["max_exp"] <= 3 and exp_yrs > c["max_exp"]:
+        return {"applyable": False, "channel": "", "reason": "experience_too_high", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+    rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+    if rk[0] and rk[1] and rk in c["recent_role_keys"]:
+        return {"applyable": False, "channel": "", "reason": "duplicate_cooldown", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+    em = ((uj.email_override if uj else "") or listing.email or "").strip()
+    em_low = em.lower()
+    src_low = (listing.source or "").strip().lower()
+    notes_str = (uj.notes if uj else "") or ""
+
+    eff_email_min = max(15.0, min(float(c["base_min"]), 35.0) - (5.0 if src_low in _EMAIL_PARK_SOURCES else 0.0))
+    has_valid_email = False
+    if em_low and em_low not in c["bounced_set"]:
+        ok_em, mx_reason = verify_email_deliverability(
+            db, user_id, em, excluded_domains=c["excluded_domains"], check_mx=use_mx, allow_freemail=True
+        )
+        if ok_em and sc_val >= eff_email_min:
+            has_valid_email = True
+            return {
+                "applyable": True,
+                "channel": "email",
+                "reason": "valid_hr_email",
+                "score": sc_val,
+                "matched": matched,
+                "exp_label": exp_lbl,
+                "email": em,
+            }
+        if not ok_em:
+            if uj and uj.email_override and uj.email_override.strip().lower() == em_low:
+                uj.email_override = ""
+    elif not em_low and sc_val < c["base_min"]:
+        return {"applyable": False, "channel": "", "reason": "low_score", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+    if _is_real_external_form_url(src_low, listing.url or "", getattr(listing, "apply_url", "") or "", notes_str):
+        notes_low = notes_str.lower()
+        # Do not resurrect web-only links (or broken-MX skips) that the user explicitly skipped unless recovered from bounce/fallback
+        manual_web_skip = (
+            uj is not None
+            and uj.status == "skip"
+            and not has_valid_email
+            and not any(
+                tag in notes_low
+                for tag in ("[auto-skipped:", "[auto-archived:", "[web-apply-fallback:", "[bounce-analyzed]")
+            )
+        )
+        if manual_web_skip:
+            return {"applyable": False, "channel": "", "reason": "manual_skip", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+        if sc_val >= c["base_min"]:
+            return {
+                "applyable": True,
+                "channel": "web",
+                "reason": "external_portal",
+                "score": sc_val,
+                "matched": matched,
+                "exp_label": exp_lbl,
+                "email": "",
+            }
+        return {"applyable": False, "channel": "", "reason": "low_score", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+    if sc_val < c["base_min"]:
+        return {"applyable": False, "channel": "", "reason": "low_score", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+    reason_key = "bounced_unrecoverable" if (uj and uj.status == "bounced") or em_low in c["bounced_set"] else "no_email_or_portal"
+    return {"applyable": False, "channel": "", "reason": reason_key, "score": sc_val, "matched": matched, "exp_label": exp_lbl}
+
+
+def record_dismissed_job(
+    db: Session,
+    user_id: int,
+    listing: JobListing,
+    reason: str,
+    profile_sig: str,
+) -> UserDismissedJob:
+    existing = (
+        db.query(UserDismissedJob)
+        .filter(UserDismissedJob.user_id == user_id, UserDismissedJob.job_id == listing.id)
+        .first()
+    )
+    em_snap = (listing.email or "").strip()[:255]
+    aurl_snap = (getattr(listing, "apply_url", "") or "").strip()
+    if existing:
+        existing.reason = (reason or "")[:200]
+        existing.email_snap = em_snap
+        existing.apply_url_snap = aurl_snap
+        existing.profile_sig = profile_sig[:64]
+        existing.dismissed_at = utcnow()
+        return existing
+    row = UserDismissedJob(
+        user_id=user_id,
+        job_id=listing.id,
+        reason=(reason or "")[:200],
+        email_snap=em_snap,
+        apply_url_snap=aurl_snap,
+        profile_sig=profile_sig[:64],
+    )
+    db.add(row)
+    return row
+
+
+def recheck_skipped_and_failed_jobs(
+    db: Session,
+    user_id: int,
+    profile: UserProfile | None,
+    secrets_dict: dict | None = None,
+    regions: list[str] | None = None,
+    role: str = "",
+    force: bool = False,
+    allow_probe: bool = True,
+    check_mx: bool | None = None,
+) -> dict:
+    """Within 24h, recheck skipped and failed jobs: promote apply-able ones back to 'new' and purge dead/unapply-able ones."""
+    from collections import Counter
+
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if not ap_st:
+        ap_st = UserAutopilotState(user_id=user_id)
+        db.add(ap_st)
+        safe_commit(db)
+
+    now_dt = utcnow()
+    if not force and (ap_st.last_recheck_at or "").strip():
+        try:
+            last_dt = datetime.fromisoformat(ap_st.last_recheck_at.strip())
+            if (now_dt - last_dt).total_seconds() < 86400:
+                return {
+                    "due": False,
+                    "checked": 0,
+                    "recovered": 0,
+                    "discarded": 0,
+                    "recovered_ids": [],
+                    "discard_reasons": {},
+                    "last_recheck_at": ap_st.last_recheck_at,
+                }
+        except ValueError:
+            pass
+
+    eff_regions = list(regions) if regions is not None else json.loads(ap_st.regions_json or "[]")
+    use_mx = (bool(profile.verify_mx) if profile else True) if check_mx is None else bool(check_mx)
+
+    pre_bounced_ids = [
+        r[0] for r in db.query(UserJob.id).filter(UserJob.user_id == user_id, UserJob.status == "bounced").all()
+    ]
+    # Run bounce recovery on bounced jobs first if probing allowed; include their IDs below so region/score filters still run
+    if allow_probe and pre_bounced_ids:
+        try:
+            analyze_and_recover_bounced_jobs(db, user_id, profile, limit=40, force=True)
+        except Exception:
+            pass
+
+    q_filter = UserJob.status.in_(("skip", "bounced"))
+    if pre_bounced_ids:
+        q_filter = or_(UserJob.status.in_(("skip", "bounced")), UserJob.id.in_(pre_bounced_ids))
+
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, q_filter)
+        .order_by(UserJob.score.desc())
+        .all()
+    )
+    ctx = _build_eval_ctx(db, user_id, profile, regions=eff_regions)
+    prof_sig = compute_profile_match_sig(profile, eff_regions)
+
+    checked = 0
+    recovered_ids: list[int] = []
+    discarded = 0
+    discard_reasons: Counter = Counter()
+    probe_used = 0
+    _MAX_PROBES = 15
+
+    for uj, listing in rows:
+        checked += 1
+        ev = evaluate_job_applyability(
+            db, user_id, profile, listing, uj=uj, regions=eff_regions, check_mx=use_mx, ctx=ctx
+        )
+
+        # Optionally try a fast HR email probe on qualifying URLs not probed yet
+        if (
+            not ev["applyable"]
+            and allow_probe
+            and probe_used < _MAX_PROBES
+            and ev["reason"] in ("no_email_or_portal", "bounced_unrecoverable")
+            and "[email-probe:" not in (uj.notes or "").lower()
+            and (listing.source or "").lower() not in _MANUAL_PORTAL_ONLY_SOURCES
+            and (getattr(listing, "apply_url", "") or listing.url or "").strip()
+        ):
+            probe_used += 1
+            try:
+                pdata = probe_hr_email_data(
+                    getattr(listing, "apply_url", "") or listing.url or "",
+                    listing.url or "",
+                    listing.description or "",
+                    listing.company or "",
+                    False,
+                )
+                found_em = apply_probe_result_to_job(
+                    db,
+                    user_id,
+                    uj,
+                    listing,
+                    pdata,
+                    excluded_domains=ctx["excluded_domains"],
+                    check_mx=use_mx,
+                    mark_attempted=True,
+                )
+                if found_em:
+                    ev = evaluate_job_applyability(
+                        db, user_id, profile, listing, uj=uj, regions=eff_regions, check_mx=use_mx, ctx=ctx
+                    )
+            except Exception:
+                pass
+
+        if ev["applyable"]:
+            if ev["channel"] == "web":
+                # Clear bounced/stale email so classify_job_action routes to Manual Apply instead of Email Queue
+                if uj.email_override and uj.email_override.strip().lower() in ctx["bounced_set"]:
+                    uj.email_override = ""
+                if listing.email and listing.email.strip().lower() in ctx["bounced_set"]:
+                    listing.email = ""
+            uj.status = "new"
+            uj.score = ev["score"]
+            uj.matched_skills_json = json.dumps(ev["matched"])
+            if ev["exp_label"]:
+                uj.exp_label = ev["exp_label"]
+            uj.notes = _SKIP_NOISE_TAG_RE.sub("", uj.notes or "").strip()
+            db.query(UserDismissedJob).filter(
+                UserDismissedJob.user_id == user_id,
+                UserDismissedJob.job_id == listing.id,
+            ).delete(synchronize_session=False)
+            recovered_ids.append(uj.id)
+        else:
+            # Transition failed/unapply-able jobs through skip cleanly, record dismissal snapshot, and remove from user_jobs
+            uj.status = "skip"
+            record_dismissed_job(db, user_id, listing, ev["reason"], prof_sig)
+            discard_reasons[ev["reason"]] += 1
+            discarded += 1
+            db.delete(uj)
+
+    ap_st.last_recheck_at = now_dt.isoformat(timespec="seconds")
+    safe_commit(db)
+
+    if recovered_ids:
+        refresh_job_next_step_notes(db, user_id, only_replied=False)
+
+    return {
+        "due": True,
+        "checked": checked,
+        "recovered": len(recovered_ids),
+        "discarded": discarded,
+        "recovered_ids": recovered_ids,
+        "discard_reasons": dict(discard_reasons),
+        "last_recheck_at": ap_st.last_recheck_at,
+    }

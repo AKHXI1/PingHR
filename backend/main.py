@@ -8,7 +8,7 @@ from fastapi.staticfiles import StaticFiles
 
 from backend.config import ADMIN_PASSWORD_GENERATED, ADMIN_USERNAME, DATA_DIR, FRONTEND_ORIGINS, ROOT_DIR
 from backend.database import init_db
-from backend.routers import admin, ats, auth, feedback, jobs, outreach, profile
+from backend.routers import admin, ats, auth, feedback, jobs, outreach, profile, resume
 from backend.services.autopilot import autopilot_manager
 
 
@@ -27,6 +27,7 @@ app = FastAPI(title="PingHR Multi-User API", version="2.0.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
+    allow_origin_regex=r"^chrome-extension://.*$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -37,6 +38,7 @@ app.include_router(profile.router)
 app.include_router(jobs.router)
 app.include_router(outreach.router)
 app.include_router(ats.router)
+app.include_router(resume.router)
 app.include_router(feedback.router)
 app.include_router(admin.router)
 

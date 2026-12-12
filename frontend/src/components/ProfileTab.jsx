@@ -1,8 +1,8 @@
 import React, { useEffect, useState } from 'react'
-import { FileUp, Github, Plus, Save } from 'lucide-react'
+import { FilePenLine, FileUp, Github, Plus, Save } from 'lucide-react'
 import { apiFetch } from '../api'
 
-export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onNotify }) {
+export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onNotify, onOpenResumeEditor }) {
   const [fullName, setFullName] = useState('')
   const [contactEmail, setContactEmail] = useState('')
   const [phone, setPhone] = useState('')
@@ -15,6 +15,14 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
   const [customSkills, setCustomSkills] = useState([])
   const [newSkill, setNewSkill] = useState('')
   const [resumeText, setResumeText] = useState('')
+  const [authCountries, setAuthCountries] = useState('India')
+  const [reqSponsorship, setReqSponsorship] = useState(true)
+  const [expYears, setExpYears] = useState('1')
+  const [noticePeriod, setNoticePeriod] = useState('Immediate')
+  const [expectedSalary, setExpectedSalary] = useState('')
+  const [willingRelocate, setWillingRelocate] = useState(true)
+  const [declineEeo, setDeclineEeo] = useState(true)
+  const [privacyConsent, setPrivacyConsent] = useState(true)
   const [busy, setBusy] = useState('')
 
   useEffect(() => {
@@ -30,6 +38,15 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
     setLinksText((profile.links || []).join('\n'))
     setCustomSkills(profile.custom_skills || [])
     setResumeText(profile.resume_text || '')
+    const ad = profile.ats_defaults || {}
+    setAuthCountries((ad.work_authorized_countries || ['India']).join(', '))
+    setReqSponsorship(ad.requires_sponsorship ?? true)
+    setExpYears(String(ad.experience_years ?? '1'))
+    setNoticePeriod(ad.notice_period ?? 'Immediate')
+    setExpectedSalary(ad.expected_salary ?? '')
+    setWillingRelocate(ad.willing_to_relocate ?? true)
+    setDeclineEeo(ad.decline_eeo ?? true)
+    setPrivacyConsent(ad.privacy_consent ?? true)
   }, [profile])
 
   async function handleSave(rescore = false) {
@@ -49,6 +66,16 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
           links: linksText.split('\n').map((s) => s.trim()).filter(Boolean),
           custom_skills: customSkills,
           resume_text_override: resumeText,
+          ats_defaults: {
+            work_authorized_countries: authCountries.split(',').map((s) => s.trim()).filter(Boolean),
+            requires_sponsorship: reqSponsorship,
+            experience_years: expYears,
+            notice_period: noticePeriod,
+            expected_salary: expectedSalary,
+            willing_to_relocate: willingRelocate,
+            decline_eeo: declineEeo,
+            privacy_consent: privacyConsent,
+          },
           rescore,
         },
       })
@@ -163,6 +190,11 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
               <FileUp size={14} /> {busy === 'upload' ? 'Parsing...' : 'Upload New Resume'}
               <input type="file" accept=".pdf,.docx,.txt,.md" style={{ display: 'none' }} onChange={(e) => handleUpload(e.target.files?.[0])} />
             </label>
+            {onOpenResumeEditor && (
+              <button type="button" className="btn" onClick={onOpenResumeEditor}>
+                <FilePenLine size={14} /> Open Resume Editor
+              </button>
+            )}
             <span className="pill">{profile?.resume_filename || 'No file uploaded yet'}</span>
           </div>
 
@@ -199,6 +231,56 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
           <div className="field">
             <label className="field-label">Parsed Resume Text (editable)</label>
             <textarea className="input" rows={9} value={resumeText} onChange={(e) => setResumeText(e.target.value)} />
+          </div>
+        </div>
+      </div>
+
+      <div className="card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 12 }}>
+          <h3 style={{ margin: 0 }}>ATS Form Auto-Fill Defaults</h3>
+          <button type="button" className="btn primary" disabled={!!busy} onClick={() => handleSave(false)}>
+            <Save size={14} /> Save ATS Defaults
+          </button>
+        </div>
+        <p style={{ margin: '0 0 12px', fontSize: '0.82rem', color: 'var(--muted)' }}>
+          Used by Playwright Web-Auto-Apply to answer required Greenhouse, Lever, and SmartRecruiters screening questions automatically.
+        </p>
+        <div className="grid-3">
+          <div className="field">
+            <label className="field-label">Authorized Work Countries</label>
+            <input className="input" value={authCountries} onChange={(e) => setAuthCountries(e.target.value)} placeholder="India" />
+          </div>
+          <div className="field">
+            <label className="field-label">Years of Experience</label>
+            <input className="input" value={expYears} onChange={(e) => setExpYears(e.target.value)} placeholder="1" />
+          </div>
+          <div className="field">
+            <label className="field-label">Notice Period / Availability</label>
+            <input className="input" value={noticePeriod} onChange={(e) => setNoticePeriod(e.target.value)} placeholder="Immediate" />
+          </div>
+        </div>
+        <div className="grid-2" style={{ alignItems: 'center' }}>
+          <div className="field">
+            <label className="field-label">Expected Salary (optional, leave blank to skip)</label>
+            <input className="input" value={expectedSalary} onChange={(e) => setExpectedSalary(e.target.value)} placeholder="e.g. 6 LPA or leave blank" />
+          </div>
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, paddingTop: 10, fontSize: '0.84rem' }}>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input type="checkbox" checked={reqSponsorship} onChange={(e) => setReqSponsorship(e.target.checked)} />
+              Needs sponsorship outside authorized countries
+            </label>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input type="checkbox" checked={willingRelocate} onChange={(e) => setWillingRelocate(e.target.checked)} />
+              Willing to relocate / remote
+            </label>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input type="checkbox" checked={declineEeo} onChange={(e) => setDeclineEeo(e.target.checked)} />
+              Decline EEO disclosures
+            </label>
+            <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+              <input type="checkbox" checked={privacyConsent} onChange={(e) => setPrivacyConsent(e.target.checked)} />
+              Accept privacy/terms consent
+            </label>
           </div>
         </div>
       </div>

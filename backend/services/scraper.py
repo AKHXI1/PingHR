@@ -1,5 +1,11 @@
+import hashlib
+from html.parser import HTMLParser
+import ipaddress
 import json
 import re
+import socket
+import threading
+import time
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
@@ -9,12 +15,15 @@ from sqlalchemy.orm import Session
 
 from backend.config import PREMIUM_SOURCES, ROOT_DIR
 from backend.database import db_write_lock, safe_commit
-from backend.models import JobListing, SentHash, UserJob, UserProfile, utcnow
+from backend.models import JobListing, SentHash, UserDismissedJob, UserJob, UserProfile, utcnow
 from backend.services.matcher import (
+    REGION_DEFS,
+    extract_experience,
     find_skills,
     generate_cover_letter,
     get_profile_skills,
     http_json,
+    matches_target_regions,
     score_job,
     strip_html,
 )
@@ -41,22 +50,16 @@ ALL_SOURCES = (
     "jooble",
     "linkedin",
     "partners",
+    "company_careers",
 )
 
-REGION_DEFS = {
-    "kochi": {"label": "Kochi (Infopark)", "keywords": ["kochi", "infopark", "ernakulam", "kakkanad"], "sources": ["infopark", "linkedin", "jsearch", "jooble"]},
-    "trivandrum": {"label": "Trivandrum (Technopark)", "keywords": ["trivandrum", "thiruvananthapuram", "technopark"], "sources": ["technopark", "linkedin", "jsearch", "jooble"]},
-    "kozhikode": {"label": "Kozhikode (CyberPark)", "keywords": ["kozhikode", "calicut", "cyberpark"], "sources": ["cyberpark", "linkedin", "jsearch", "jooble"]},
-    "bengaluru": {"label": "Bengaluru", "keywords": ["bengaluru", "bangalore"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "arbeitnow", "remotive"], "adzuna_where": "Bengaluru"},
-    "chennai": {"label": "Chennai", "keywords": ["chennai"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Chennai"},
-    "hyderabad": {"label": "Hyderabad", "keywords": ["hyderabad"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Hyderabad"},
-    "pune_mumbai_ncr": {"label": "Pune / Mumbai / Delhi", "keywords": ["pune", "mumbai", "delhi", "ncr", "noida", "gurgaon", "gurugram"], "sources": ["linkedin", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"]},
-    "uae_gulf": {"label": "UAE / Saudi / Gulf", "keywords": ["uae", "dubai", "emirates", "abu dhabi", "saudi", "riyadh", "qatar", "oman"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "jobicy", "remotive", "remoteok", "himalayas"]},
-    "europe_uk": {"label": "Europe / UK", "keywords": ["switzerland", "germany", "united kingdom", "uk", "london", "netherlands", "belgium", "france", "europe"], "sources": ["linkedin", "arbeitnow", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "jobicy", "remotive", "weworkremotely", "himalayas"]},
-    "north_america": {"label": "USA / Canada", "keywords": ["united states", "usa", "canada", "north america"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "remotive", "remoteok", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring"]},
-    "apac": {"label": "Singapore / Australia", "keywords": ["singapore", "australia", "apac"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "remotive", "remoteok", "jobicy", "himalayas"]},
-    "remote": {"label": "Remote / Worldwide", "keywords": ["remote", "worldwide", "anywhere", "homeoffice", "global", "work from home"], "sources": ["linkedin", "remotive", "remoteok", "arbeitnow", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring", "greenhouse", "lever", "ashby", "workday", "smartrecruiters", "jsearch", "jooble"]},
-}
+DEFAULT_CAREER_SITES = [
+    {
+        "url": "https://www.citrusinformatics.com/jobs/",
+        "company": "Citrus Informatics",
+        "location": "Kochi, Kerala, India",
+    },
+]
 
 ROLE_PRESETS = {
     "python": ["python developer", "django developer", "fastapi developer"],
@@ -97,52 +100,63 @@ _INFOPARK_IT_WORDS = {
 
 
 def find_email_in_text(text: str) -> str:
-    valid = []
-    for m in EMAIL_RE.findall(text or ""):
-        if re.search(r"(noreply|no-reply|example\.|@(infopark\.in|ulcyberpark\.com|technopark\.in)$)", m, re.I):
-            continue
-        if re.search(r"\.(png|jpe?g|gif|svg|webp|css|js)$", m, re.I):
-            continue
-        valid.append(m)
-    preferred = [m for m in valid if re.search(r"^(jobs|careers?|hr|recruit|talent|hiring|joinus)@", m, re.I)]
-    if preferred:
-        return preferred[-1]
-    return valid[-1] if valid else ""
+    from backend.services.outreach import extract_emails_from_html
+
+    raw = text or ""
+    body = re.sub(r"<(header|nav|footer|script|style)\b[^>]*>.*?</\1>", " ", raw, flags=re.S | re.I)
+    for candidate_text in (body, raw):
+        for m in extract_emails_from_html(candidate_text, allow_freemail=True):
+            if re.search(r"@(infopark\.in|ulcyberpark\.com|technopark\.in|cyberparkkerala\.org)$", m, re.I):
+                continue
+            return m
+    return ""
 
 
-def _http_get_text(url: str, headers: dict | None = None, timeout: int = 20) -> str:
+_SOURCE_CACHE_TTL = 240.0  # 4 minutes so 5-minute refresh cycles fetch live jobs
+_SOURCE_CACHE_LOCK = threading.Lock()
+_SOURCE_CACHE: dict[tuple, tuple[float, list[dict]]] = {}
+
+
+def _http_get_text(url: str, headers: dict | None = None, timeout: int = 10) -> str:
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", **(headers or {})})
     with urllib.request.urlopen(req, timeout=timeout) as r:
         return r.read().decode("utf-8", "replace")
 
 
 def _src_remotive(queries: list[str], **_):
-    seen = {}
-    for q in queries[:3]:
+    def _one(q: str):
         try:
-            data = http_json("https://remotive.com/api/remote-jobs?search=" + urllib.parse.quote(q), timeout=15)
+            return http_json("https://remotive.com/api/remote-jobs?search=" + urllib.parse.quote(q), timeout=10).get("jobs", [])
         except Exception:
-            continue
-        for j in data.get("jobs", []):
-            seen[str(j["id"])] = dict(
-                source="remotive",
-                ext_id=str(j["id"]),
-                title=j["title"],
-                company=j["company_name"],
-                location=j.get("candidate_required_location", "Remote"),
-                url=j["url"],
-                description=strip_html(j.get("description")),
-                posted=j.get("publication_date", ""),
-            )
+            return []
+
+    seen = {}
+    qs = queries[:3]
+    with ThreadPoolExecutor(max_workers=max(1, len(qs))) as pool:
+        for batch in pool.map(_one, qs):
+            for j in batch:
+                raw_desc = j.get("description") or ""
+                seen[str(j["id"])] = dict(
+                    source="remotive",
+                    ext_id=str(j["id"]),
+                    title=j["title"],
+                    company=j["company_name"],
+                    location=j.get("candidate_required_location", "Remote"),
+                    url=j["url"],
+                    description=strip_html(raw_desc),
+                    email=find_email_in_text(raw_desc),
+                    posted=j.get("publication_date", ""),
+                )
     return list(seen.values())
 
 
 def _src_remoteok(queries: list[str], **_):
-    data = http_json("https://remoteok.com/api")
+    data = http_json("https://remoteok.com/api", timeout=10)
     out = []
     for j in data:
         if not isinstance(j, dict) or "position" not in j:
             continue
+        raw_desc = j.get("description") or ""
         out.append(dict(
             source="remoteok",
             ext_id=str(j["id"]),
@@ -150,51 +164,60 @@ def _src_remoteok(queries: list[str], **_):
             company=j.get("company", ""),
             location=j.get("location") or "Remote",
             url=j.get("url", ""),
-            description=strip_html(j.get("description")) + " " + " ".join(j.get("tags", [])),
+            description=strip_html(raw_desc) + " " + " ".join(j.get("tags", [])),
+            email=find_email_in_text(raw_desc),
             posted=j.get("date", ""),
         ))
     return out
 
 
 def _src_arbeitnow(queries: list[str], **_):
-    data = http_json("https://www.arbeitnow.com/api/job-board-api")
-    return [
-        dict(
+    data = http_json("https://www.arbeitnow.com/api/job-board-api", timeout=10)
+    out = []
+    for j in data.get("data", []):
+        raw_desc = j.get("description") or ""
+        out.append(dict(
             source="arbeitnow",
             ext_id=j["slug"],
             title=j["title"],
             company=j["company_name"],
             location=("Remote - " if j.get("remote") else "") + j.get("location", ""),
             url=j["url"],
-            description=strip_html(j.get("description")) + " " + " ".join(j.get("tags", [])),
+            description=strip_html(raw_desc) + " " + " ".join(j.get("tags", [])),
+            email=find_email_in_text(raw_desc),
             posted=str(j.get("created_at", "")),
-        )
-        for j in data.get("data", [])
-    ]
+        ))
+    return out
 
 
 def _src_jobicy(queries: list[str], **_):
-    seen = {}
     tags = ["python", "dev", "react"]
-    for tag in tags:
+
+    def _one(tag: str):
         try:
-            data = http_json(f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={tag}")
+            return http_json(f"https://jobicy.com/api/v2/remote-jobs?count=30&tag={tag}", timeout=10).get("jobs", [])
         except Exception:
-            continue
-        for j in data.get("jobs", []):
-            jid = str(j.get("id") or j.get("url") or "")
-            if not jid:
-                continue
-            seen[jid] = dict(
-                source="jobicy",
-                ext_id=jid,
-                title=j.get("jobTitle", ""),
-                company=j.get("companyName", ""),
-                location=j.get("jobGeo") or "Remote",
-                url=j.get("url", ""),
-                description=strip_html(j.get("jobDescription")),
-                posted=j.get("pubDate", ""),
-            )
+            return []
+
+    seen = {}
+    with ThreadPoolExecutor(max_workers=len(tags)) as pool:
+        for batch in pool.map(_one, tags):
+            for j in batch:
+                jid = str(j.get("id") or j.get("url") or "")
+                if not jid:
+                    continue
+                raw_desc = j.get("jobDescription") or ""
+                seen[jid] = dict(
+                    source="jobicy",
+                    ext_id=jid,
+                    title=j.get("jobTitle", ""),
+                    company=j.get("companyName", ""),
+                    location=j.get("jobGeo") or "Remote",
+                    url=j.get("url", ""),
+                    description=strip_html(raw_desc),
+                    email=find_email_in_text(raw_desc),
+                    posted=j.get("pubDate", ""),
+                )
     return list(seen.values())
 
 
@@ -202,25 +225,34 @@ def _src_adzuna(queries: list[str], adzuna_cfg: dict | None = None, **_):
     a = adzuna_cfg or {}
     if not a.get("app_id") or not a.get("app_key"):
         return []
-    seen = {}
-    for q in queries[:6]:
+
+    def _one(q: str):
         url = (
             f"https://api.adzuna.com/v1/api/jobs/{a.get('country', 'in')}/search/1"
             f"?app_id={urllib.parse.quote(a['app_id'])}&app_key={urllib.parse.quote(a['app_key'])}"
             f"&results_per_page=50&what={urllib.parse.quote(q)}"
             + (f"&where={urllib.parse.quote(a['where'])}" if a.get("where") else "")
         )
-        for j in http_json(url).get("results", []):
-            seen[str(j["id"])] = dict(
-                source="adzuna",
-                ext_id=str(j["id"]),
-                title=j["title"],
-                company=j.get("company", {}).get("display_name", ""),
-                location=j.get("location", {}).get("display_name", ""),
-                url=j["redirect_url"],
-                description=strip_html(j.get("description")),
-                posted=j.get("created", ""),
-            )
+        try:
+            return http_json(url, timeout=10).get("results", [])
+        except Exception:
+            return []
+
+    seen = {}
+    qs = queries[:4]
+    with ThreadPoolExecutor(max_workers=max(1, len(qs))) as pool:
+        for batch in pool.map(_one, qs):
+            for j in batch:
+                seen[str(j["id"])] = dict(
+                    source="adzuna",
+                    ext_id=str(j["id"]),
+                    title=j["title"],
+                    company=j.get("company", {}).get("display_name", ""),
+                    location=j.get("location", {}).get("display_name", ""),
+                    url=j["redirect_url"],
+                    description=strip_html(j.get("description")),
+                    posted=j.get("created", ""),
+                )
     return list(seen.values())
 
 
@@ -254,46 +286,65 @@ def _not_expired(deadline_str: str) -> bool:
     return True
 
 
-def _src_infopark(queries: list[str], exclude: list[str] | None = None, **_):
+def _src_infopark(queries: list[str], exclude: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
     excl = [x.lower() for x in (exclude or [])]
     title_words = {w.lower() for q in queries for w in q.split() if len(w) > 1} | _INFOPARK_IT_WORDS
+    known = known_ext_ids or set()
     candidates = {}
     campuses = (
         ("https://infopark.in/companies-job/infopark-kochi-phase-1", "Infopark Kochi Phase 1, Kerala, India"),
         ("https://infopark.in/companies-job/infopark-kochi-phase-2", "Infopark Kochi Phase 2, Kerala, India"),
         ("https://infopark.in/companies-job/i-by-infopark-ernakulam-south-metro-station", "i by Infopark, Kochi, Kerala, India"),
     )
-    for campus_url, campus_loc in campuses:
+
+    def _fetch_campus(pair):
+        campus_url, campus_loc = pair
+        rows_out = []
         try:
-            first_html = _http_get_text(campus_url)
+            first_html = _http_get_text(campus_url, timeout=9)
             for row in _parse_infopark_rows(first_html):
                 row["location"] = campus_loc
-                candidates.setdefault(row["url"], row)
+                rows_out.append(row)
             page_nums = [int(p) for p in re.findall(r"page=(\d+)", first_html)]
-            max_page = min(max(page_nums, default=1), 5)
+            max_page = min(max(page_nums, default=1), 10)
             if max_page > 1:
-                with ThreadPoolExecutor(max_workers=5) as pool:
-                    for page_rows in pool.map(lambda p: _parse_infopark_rows(_http_get_text(f"{campus_url}?page={p}", timeout=12)), range(2, max_page + 1)):
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    for page_rows in pool.map(
+                        lambda p: _parse_infopark_rows(_http_get_text(f"{campus_url}?page={p}", timeout=8)),
+                        range(2, max_page + 1),
+                    ):
                         for row in page_rows:
                             row["location"] = campus_loc
-                            candidates.setdefault(row["url"], row)
+                            rows_out.append(row)
         except Exception:
             pass
+        return rows_out
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        for batch in pool.map(_fetch_campus, campuses):
+            for row in batch:
+                candidates.setdefault(row["url"], row)
 
     filtered = [
         row for row in candidates.values()
         if not any(x in row["title"].lower() for x in excl)
         and _not_expired(row["deadline"])
         and any(re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", row["title"].lower()) for w in title_words)
+        and row["url"].rstrip("/").split("/")[-1] not in known
     ]
 
     def _detail(row):
         ext_id = row["url"].rstrip("/").split("/")[-1]
         desc = f"Deadline: {row['deadline']}."
+        email_addr = ""
+        apply_u = ""
         try:
-            raw = _http_get_text(row["url"])
+            raw = _http_get_text(row["url"], timeout=8)
+            email_addr = find_email_in_text(raw)
             body_m = re.search(r"<body[^>]*>(.*?)(?:<footer|$)", raw, re.S | re.I)
             body = re.sub(r"<(header|nav|script|style).*?</\1>", " ", body_m.group(1) if body_m else raw, flags=re.S | re.I)
+            if not email_addr:
+                email_addr = find_email_in_text(body)
             detail_text = strip_html(re.sub(r"<img[^>]*>", " ", body, flags=re.I))
             if detail_text:
                 desc = f"Deadline: {row['deadline']}. {detail_text}"
@@ -302,30 +353,34 @@ def _src_infopark(queries: list[str], exclude: list[str] | None = None, **_):
         return dict(
             source="infopark", ext_id=ext_id, title=row["title"], company=row["company"],
             location=row.get("location", "Infopark, Kochi, Kerala, India"),
-            url=row["url"], description=desc, posted=row["posted"],
+            url=row["url"], apply_url=apply_u, description=desc, posted=row["posted"], email=email_addr,
         )
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        return list(pool.map(_detail, filtered[:35]))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(_detail, filtered[:60]))
 
 
-def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
+def _src_technopark(queries: list[str], exclude: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
     import html
     excl = [x.lower() for x in (exclude or [])]
     title_words = {w.lower() for q in queries for w in q.split() if len(w) > 1} | _INFOPARK_IT_WORDS
-    first_page = json.loads(_http_get_text("https://technopark.in/api/paginated-jobs?page=1&search=&type=", timeout=15))
-    last_page = min(int(first_page.get("last_page", 1)), 5)
+    known = known_ext_ids or set()
+    first_page = json.loads(_http_get_text("https://technopark.in/api/paginated-jobs?page=1&search=&type=", timeout=10))
+    last_page = min(int(first_page.get("last_page", 1)), 10)
     raw_jobs = list(first_page.get("data", []))
     if last_page > 1:
-        with ThreadPoolExecutor(max_workers=6) as pool:
-            for items in pool.map(lambda p: json.loads(_http_get_text(f"https://technopark.in/api/paginated-jobs?page={p}&search=&type=")).get("data", []), range(2, last_page + 1)):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            for items in pool.map(
+                lambda p: json.loads(_http_get_text(f"https://technopark.in/api/paginated-jobs?page={p}&search=&type=", timeout=8)).get("data", []),
+                range(2, last_page + 1),
+            ):
                 raw_jobs.extend(items)
 
     candidates = []
     for item in raw_jobs:
         jid = str(item.get("id", ""))
         title = item.get("job_title", "")
-        if not jid or not _not_expired(item.get("closing_date") or ""):
+        if not jid or jid in known or not _not_expired(item.get("closing_date") or ""):
             continue
         t_low = title.lower()
         if any(x in t_low for x in excl):
@@ -340,14 +395,17 @@ def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
         email_addr = ""
         desc = f"Closing date: {item.get('closing_date', '')}."
         try:
-            raw = _http_get_text(f"https://technopark.in/job-details/{jid}")
+            raw = _http_get_text(f"https://technopark.in/job-details/{jid}", timeout=8)
             m = re.search(r'data-page="([^"]+)"', raw)
             if m:
                 jl = (json.loads(html.unescape(m.group(1))).get("props", {}) or {}).get("jobListing") or {}
-                email_addr = jl.get("contact_email") or ""
-                body_txt = strip_html(jl.get("job_description") or "")
+                raw_body = jl.get("job_description") or ""
+                email_addr = (jl.get("contact_email") or "").strip() or find_email_in_text(raw_body)
+                body_txt = strip_html(raw_body)
                 if body_txt:
                     desc = f"Closing date: {item.get('closing_date', '')}. Email: {email_addr}. {body_txt}"
+            if not email_addr:
+                email_addr = find_email_in_text(raw)
         except Exception:
             pass
         return dict(
@@ -356,21 +414,22 @@ def _src_technopark(queries: list[str], exclude: list[str] | None = None, **_):
             description=desc, posted=item.get("posted_date", ""), email=email_addr,
         )
 
-    with ThreadPoolExecutor(max_workers=5) as pool:
-        return list(pool.map(_detail, candidates[:35]))
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        return list(pool.map(_detail, candidates[:60]))
 
 
-def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
+def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
     excl = [x.lower() for x in (exclude or [])]
     title_words = {w.lower() for q in queries for w in q.split() if len(w) > 1} | _INFOPARK_IT_WORDS
-    raw = _http_get_text("https://ulcyberpark.com/jobs")
+    known = known_ext_ids or set()
+    raw = _http_get_text("https://ulcyberpark.com/jobs", timeout=10)
     candidates = []
     for tr in re.findall(r"<tr>(.*?)</tr>", raw, re.S | re.I):
         tds = re.findall(r"<td[^>]*>(.*?)</td>", tr, re.S | re.I)
         if len(tds) < 3:
             continue
         m_url = re.search(r'href=["\']([^"\']*job_vacancy\?job_id=(\d+))["\']', tds[2], re.I)
-        if not m_url:
+        if not m_url or m_url.group(2) in known:
             continue
         title_block = strip_html(tds[0])
         m_date = re.search(r"closing date:\s*([0-9-]+)", title_block, re.I)
@@ -386,8 +445,10 @@ def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
 
     def _detail(item):
         desc = f"Closing date: {item['closing']}."
+        email_addr = ""
         try:
-            d_html = _http_get_text(item["url"])
+            d_html = _http_get_text(item["url"], timeout=8)
+            email_addr = find_email_in_text(d_html)
             idx = d_html.find("Job Details")
             body = re.sub(r"<(script|style).*?</\1>", " ", d_html[idx:] if idx != -1 else d_html, flags=re.S | re.I)
             txt = strip_html(body)
@@ -398,11 +459,11 @@ def _src_cyberpark(queries: list[str], exclude: list[str] | None = None, **_):
         return dict(
             source="cyberpark", ext_id=item["ext_id"], title=item["title"], company=item["company"],
             location="UL CyberPark, Kozhikode (Calicut), Kerala, India",
-            url=item["url"], description=desc, posted="",
+            url=item["url"], description=desc, posted="", email=email_addr,
         )
 
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        return list(pool.map(_detail, candidates[:30]))
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(_detail, candidates[:40]))
 
 
 def _src_weworkremotely(**_):
@@ -414,73 +475,85 @@ def _src_weworkremotely(**_):
         "https://weworkremotely.com/categories/remote-front-end-programming-jobs.rss",
         "https://weworkremotely.com/categories/remote-devops-sysadmin-jobs.rss",
     )
-    seen = {}
-    for feed_url in feeds:
+
+    def _one(feed_url: str):
         try:
-            raw_xml = _http_get_text(feed_url, timeout=15)
-            root = ET.fromstring(raw_xml)
+            raw_xml = _http_get_text(feed_url, timeout=9)
+            return ET.fromstring(raw_xml).findall("./channel/item")
         except Exception:
-            continue
-        for item in root.findall("./channel/item"):
-            link = (item.findtext("link") or item.findtext("guid") or "").strip()
-            raw_title = (item.findtext("title") or "").strip()
-            if not link or not raw_title:
-                continue
-            if ":" in raw_title:
-                company, title = [x.strip() for x in raw_title.split(":", 1)]
-            else:
-                company, title = "", raw_title
-            ext_id = link.rstrip("/").split("/")[-1]
-            region = (item.findtext("region") or "Remote").strip() or "Remote"
-            seen[ext_id] = dict(
-                source="weworkremotely",
-                ext_id=ext_id,
-                title=title,
-                company=company,
-                location=f"Remote ({region})",
-                url=link,
-                description=strip_html(item.findtext("description") or ""),
-                posted=(item.findtext("pubDate") or "").strip(),
-            )
+            return []
+
+    seen = {}
+    with ThreadPoolExecutor(max_workers=len(feeds)) as pool:
+        for items in pool.map(_one, feeds):
+            for item in items:
+                link = (item.findtext("link") or item.findtext("guid") or "").strip()
+                clean_link = link.split("?", 1)[0].strip()
+                raw_title = (item.findtext("title") or "").strip()
+                if not clean_link or not raw_title:
+                    continue
+                if ":" in raw_title:
+                    company, title = [x.strip() for x in raw_title.split(":", 1)]
+                else:
+                    company, title = "", raw_title
+                ext_id = clean_link.rstrip("/").split("/")[-1]
+                region = (item.findtext("region") or "Remote").strip() or "Remote"
+                raw_desc = item.findtext("description") or ""
+                seen[ext_id] = dict(
+                    source="weworkremotely",
+                    ext_id=ext_id,
+                    title=title,
+                    company=company,
+                    location=f"Remote ({region})",
+                    url=clean_link,
+                    description=strip_html(raw_desc),
+                    email=find_email_in_text(raw_desc),
+                    posted=(item.findtext("pubDate") or "").strip(),
+                )
     return list(seen.values())
 
 
 def _src_himalayas(**_):
-    seen = {}
-    for offset in (0, 50):
+    def _one(offset: int):
         try:
-            data = http_json(f"https://himalayas.app/jobs/api?limit=50&offset={offset}")
+            return http_json(f"https://himalayas.app/jobs/api?limit=50&offset={offset}", timeout=10).get("jobs", [])
         except Exception:
-            continue
-        for j in data.get("jobs", []):
-            ext_id = str(j.get("guid") or j.get("applicationLink") or "").rstrip("/").split("/")[-1]
-            if not ext_id:
-                continue
-            locs = [str(x).strip() for x in (j.get("locationRestrictions") or []) if x]
-            loc_str = "Remote - " + ", ".join(locs[:3]) if locs else "Remote (Worldwide)"
-            cats = " ".join(j.get("categories") or [])
-            seen[ext_id] = dict(
-                source="himalayas",
-                ext_id=ext_id,
-                title=j.get("title") or "",
-                company=j.get("companyName") or "",
-                location=loc_str,
-                url=j.get("applicationLink") or j.get("guid") or "",
-                description=strip_html(j.get("description") or j.get("excerpt") or "") + (f" {cats}" if cats else ""),
-                posted=str(j.get("pubDate") or ""),
-            )
+            return []
+
+    seen = {}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for batch in pool.map(_one, (0, 50)):
+            for j in batch:
+                ext_id = str(j.get("guid") or j.get("applicationLink") or "").rstrip("/").split("/")[-1]
+                if not ext_id:
+                    continue
+                locs = [str(x).strip() for x in (j.get("locationRestrictions") or []) if x]
+                loc_str = "Remote - " + ", ".join(locs[:3]) if locs else "Remote (Worldwide)"
+                cats = " ".join(j.get("categories") or [])
+                raw_desc = j.get("description") or j.get("excerpt") or ""
+                seen[ext_id] = dict(
+                    source="himalayas",
+                    ext_id=ext_id,
+                    title=j.get("title") or "",
+                    company=j.get("companyName") or "",
+                    location=loc_str,
+                    url=j.get("applicationLink") or j.get("guid") or "",
+                    description=strip_html(raw_desc) + (f" {cats}" if cats else ""),
+                    email=find_email_in_text(raw_desc),
+                    posted=str(j.get("pubDate") or ""),
+                )
     return list(seen.values())
 
 
 def _src_hn_hiring(**_):
-    data = http_json("https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=1")
+    data = http_json("https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=1", timeout=10)
     hits = data.get("hits") or []
     if not hits:
         return []
     story_id = str(hits[0].get("objectID") or "")
     if not story_id:
         return []
-    thread = http_json(f"https://hn.algolia.com/api/v1/items/{story_id}")
+    thread = http_json(f"https://hn.algolia.com/api/v1/items/{story_id}", timeout=10)
     out = []
     for child in (thread.get("children") or [])[:160]:
         raw_html = child.get("text") or ""
@@ -505,7 +578,7 @@ def _src_hn_hiring(**_):
             url=f"https://news.ycombinator.com/item?id={cid}",
             description=text,
             posted=str(child.get("created_at") or ""),
-            email=find_email_in_text(text),
+            email=find_email_in_text(raw_html) or find_email_in_text(text),
         ))
     return out
 
@@ -520,6 +593,7 @@ def _src_greenhouse(ats_boards: dict | None = None, **_):
             data = http_json(f"https://boards-api.greenhouse.io/v1/boards/{urllib.parse.quote(clean)}/jobs?content=true", timeout=12)
             for j in (data.get("jobs") or [])[:40]:
                 loc = (j.get("location") or {}).get("name") or ""
+                raw_content = j.get("content") or ""
                 items.append(dict(
                     source="greenhouse",
                     ext_id=f"{clean}-{j.get('id')}",
@@ -527,7 +601,8 @@ def _src_greenhouse(ats_boards: dict | None = None, **_):
                     company=j.get("company_name") or clean.capitalize(),
                     location=loc,
                     url=j.get("absolute_url") or "",
-                    description=strip_html(j.get("content") or ""),
+                    description=strip_html(raw_content),
+                    email=find_email_in_text(raw_content),
                     posted=str(j.get("updated_at") or j.get("first_published") or ""),
                 ))
         except Exception:
@@ -553,6 +628,7 @@ def _src_lever(ats_boards: dict | None = None, **_):
                 for j in items[:40]:
                     cats = j.get("categories") or {}
                     loc = cats.get("location") or ", ".join(cats.get("allLocations") or []) or j.get("workplaceType") or ""
+                    raw_desc = j.get("description") or j.get("descriptionPlain") or ""
                     items_out.append(dict(
                         source="lever",
                         ext_id=f"{clean}-{j.get('id')}",
@@ -560,7 +636,9 @@ def _src_lever(ats_boards: dict | None = None, **_):
                         company=clean.capitalize(),
                         location=loc,
                         url=j.get("hostedUrl") or j.get("applyUrl") or "",
-                        description=strip_html(j.get("description") or j.get("descriptionPlain") or ""),
+                        apply_url=j.get("applyUrl") or "",
+                        description=strip_html(raw_desc),
+                        email=find_email_in_text(raw_desc),
                         posted=str(j.get("createdAt") or ""),
                     ))
         except Exception:
@@ -584,6 +662,8 @@ def _src_ashby(ats_boards: dict | None = None, **_):
             data = http_json(f"https://api.ashbyhq.com/posting-api/job-board/{urllib.parse.quote(clean)}", timeout=12)
             for j in (data.get("jobs") or [])[:40]:
                 loc = j.get("location") or ("Remote" if j.get("isRemote") else "")
+                raw_html_desc = j.get("descriptionHtml") or ""
+                plain_desc = j.get("descriptionPlain") or ""
                 items_out.append(dict(
                     source="ashby",
                     ext_id=f"{clean}-{j.get('id')}",
@@ -591,7 +671,9 @@ def _src_ashby(ats_boards: dict | None = None, **_):
                     company=clean.capitalize(),
                     location=loc,
                     url=j.get("jobUrl") or j.get("applyUrl") or "",
-                    description=j.get("descriptionPlain") or strip_html(j.get("descriptionHtml") or ""),
+                    apply_url=j.get("applyUrl") or "",
+                    description=plain_desc or strip_html(raw_html_desc),
+                    email=find_email_in_text(raw_html_desc) or find_email_in_text(plain_desc),
                     posted=str(j.get("publishedAt") or ""),
                 ))
         except Exception:
@@ -605,7 +687,7 @@ def _src_ashby(ats_boards: dict | None = None, **_):
     return out
 
 
-def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 18):
+def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeout: int = 10):
     body = json.dumps(payload).encode("utf-8")
     req = urllib.request.Request(
         url,
@@ -623,7 +705,7 @@ def _http_post_json(url: str, payload: dict, headers: dict | None = None, timeou
 
 
 def _src_workingnomads(**_):
-    data = http_json("https://www.workingnomads.com/api/exposed_jobs/")
+    data = http_json("https://www.workingnomads.com/api/exposed_jobs/", timeout=10)
     out = []
     for j in (data if isinstance(data, list) else [])[:150]:
         url = j.get("url") or ""
@@ -644,23 +726,31 @@ def _src_workingnomads(**_):
     return out
 
 
-def _src_smartrecruiters(ats_boards: dict | None = None, queries: list[str] | None = None, **_):
-    slugs = (ats_boards or {}).get("smartrecruiters") or ["BoschGroup", "ServiceNow"]
+def _src_smartrecruiters(ats_boards: dict | None = None, queries: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
+    slugs = [str(s).strip() for s in ((ats_boards or {}).get("smartrecruiters") or ["BoschGroup", "ServiceNow"])[:10] if str(s).strip()]
     q_words = {w.lower() for q in (queries or []) for w in q.split() if len(w) > 2}
-    raw_candidates = []
-    for slug in slugs[:12]:
-        clean = str(slug).strip()
-        if not clean:
-            continue
+    known = known_ext_ids or set()
+
+    def _fetch_board(clean: str):
+        found = []
         try:
-            data = http_json(f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(clean)}/postings?limit=50", timeout=15)
+            data = http_json(f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(clean)}/postings?limit=50", timeout=9)
         except Exception:
-            continue
+            return found
         for item in data.get("content") or []:
+            pid = item.get("id") or ""
+            if f"{clean}-{pid}" in known:
+                continue
             title = item.get("name") or ""
             if q_words and not any(w in title.lower() for w in q_words):
                 continue
-            raw_candidates.append((clean, item))
+            found.append((clean, item))
+        return found
+
+    raw_candidates = []
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(slugs)))) as pool:
+        for batch in pool.map(_fetch_board, slugs):
+            raw_candidates.extend(batch)
 
     def _detail(pair):
         slug, item = pair
@@ -672,15 +762,14 @@ def _src_smartrecruiters(ats_boards: dict | None = None, queries: list[str] | No
         comp = (item.get("company") or {}).get("name") or slug
         url = f"https://jobs.smartrecruiters.com/{slug}/{pid}"
         desc = ""
+        raw_parts_html = ""
         try:
-            det = http_json(f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}/postings/{pid}", timeout=12)
+            det = http_json(f"https://api.smartrecruiters.com/v1/companies/{urllib.parse.quote(slug)}/postings/{pid}", timeout=8)
             url = det.get("applyUrl") or det.get("postingUrl") or url
             secs = (det.get("jobAd") or {}).get("sections") or {}
-            parts = [
-                strip_html((secs.get(k) or {}).get("text") or "")
-                for k in ("jobDescription", "qualifications", "additionalInformation")
-            ]
-            desc = " ".join(p for p in parts if p)
+            raw_parts = [(secs.get(k) or {}).get("text") or "" for k in ("jobDescription", "qualifications", "additionalInformation")]
+            raw_parts_html = " ".join(raw_parts)
+            desc = " ".join(strip_html(p) for p in raw_parts if p)
         except Exception:
             pass
         return dict(
@@ -691,11 +780,12 @@ def _src_smartrecruiters(ats_boards: dict | None = None, queries: list[str] | No
             location=loc,
             url=url,
             description=desc or item.get("name") or "",
+            email=find_email_in_text(raw_parts_html),
             posted=str(item.get("releasedDate") or ""),
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, raw_candidates[:25]))
+        return list(pool.map(_detail, raw_candidates[:20]))
 
 
 def _parse_workday_base(board_url: str):
@@ -711,7 +801,7 @@ def _parse_workday_base(board_url: str):
     return origin, tenant, site
 
 
-def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = None, **_):
+def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
     urls = (ats_boards or {}).get("workday") or [
         "https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite",
         "https://adobe.wd5.myworkdayjobs.com/external_experienced",
@@ -722,32 +812,47 @@ def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = Non
     ]
     q_words = {w.lower() for q in (queries or []) for w in q.split() if len(w) > 2}
     search_term = (queries or [""])[0].split()[0] if queries else ""
-    candidates = []
-    for u in urls[:12]:
+    known = known_ext_ids or set()
+
+    def _fetch_site(u: str):
         parsed = _parse_workday_base(str(u))
         if not parsed:
-            continue
+            return []
         origin, tenant, site = parsed
         api_url = f"{origin}/wday/cxs/{tenant}/{site}/jobs"
         try:
-            res = _http_post_json(api_url, {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": search_term})
+            res = _http_post_json(api_url, {"appliedFacets": {}, "limit": 20, "offset": 0, "searchText": search_term}, timeout=9)
         except Exception:
-            continue
+            return []
+        out_c = []
         for post in res.get("jobPostings") or []:
             title = post.get("title") or ""
+            ext_path = post.get("externalPath") or ""
+            req_id = (post.get("bulletFields") or [ext_path.split("/")[-1]])[0]
+            if f"{tenant}-{req_id}" in known:
+                continue
             if q_words and not any(w in title.lower() for w in q_words):
                 continue
-            candidates.append((origin, tenant, site, post))
+            out_c.append((origin, tenant, site, post))
+        return out_c
+
+    candidates = []
+    site_list = [str(u) for u in urls[:10]]
+    with ThreadPoolExecutor(max_workers=min(6, max(1, len(site_list)))) as pool:
+        for batch in pool.map(_fetch_site, site_list):
+            candidates.extend(batch)
 
     def _detail(item):
         origin, tenant, site, post = item
         ext_path = post.get("externalPath") or ""
         job_url = f"{origin}/{site}{ext_path}"
         desc = ""
+        raw_desc_html = ""
         try:
-            det = http_json(f"{origin}/wday/cxs/{tenant}/{site}{ext_path}", timeout=12)
+            det = http_json(f"{origin}/wday/cxs/{tenant}/{site}{ext_path}", timeout=8)
             info = det.get("jobPostingInfo") or {}
-            desc = strip_html(info.get("jobDescription") or "")
+            raw_desc_html = info.get("jobDescription") or ""
+            desc = strip_html(raw_desc_html)
             job_url = info.get("externalUrl") or job_url
         except Exception:
             pass
@@ -760,11 +865,12 @@ def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = Non
             location=post.get("locationsText") or "Global",
             url=job_url,
             description=desc or post.get("title") or "",
+            email=find_email_in_text(raw_desc_html),
             posted=str(post.get("postedOn") or ""),
         )
 
     with ThreadPoolExecutor(max_workers=8) as pool:
-        return list(pool.map(_detail, candidates[:25]))
+        return list(pool.map(_detail, candidates[:20]))
 
 
 def _src_jsearch(queries: list[str], secrets_dict: dict | None = None, locations: list[str] | None = None, **_):
@@ -835,31 +941,39 @@ def _src_demo(**_):
     return json.loads(demo_path.read_text(encoding="utf-8"))
 
 
-def _src_linkedin(queries=None, locations=None, **_):
-    """Fetch public LinkedIn Easy Apply (f_AL=true) job listings."""
-    out = []
-    seen = set()
+def _src_linkedin(queries=None, locations=None, known_ext_ids: set[str] | None = None, **_):
+    """Fetch public LinkedIn Easy Apply (f_AL=true) job listings & job descriptions concurrently."""
     q_list = list(queries or ["software engineer"])[:2]
     loc_list = list(locations or ["India", "Remote"])[:2]
-    for q in q_list:
-        for loc in loc_list:
-            try:
-                url = (
-                    "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-                    f"?keywords={urllib.parse.quote_plus(str(q))}"
-                    f"&location={urllib.parse.quote_plus(str(loc))}"
-                    "&f_TPR=r604800&f_AL=true"
-                )
-                req = urllib.request.Request(
-                    url,
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
-                        "Accept-Language": "en-US,en;q=0.9",
-                    },
-                )
-                with urllib.request.urlopen(req, timeout=10) as r:
-                    html_txt = r.read().decode("utf-8", "replace")
-            except Exception:
+    pairs = [(q, loc) for q in q_list for loc in loc_list]
+    known = known_ext_ids or set()
+
+    def _fetch_pair(pair):
+        q, loc = pair
+        try:
+            url = (
+                "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
+                f"?keywords={urllib.parse.quote_plus(str(q))}"
+                f"&location={urllib.parse.quote_plus(str(loc))}"
+                "&f_TPR=r604800&f_AL=true"
+            )
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as r:
+                return q, loc, r.read().decode("utf-8", "replace")
+        except Exception:
+            return q, loc, ""
+
+    cards = []
+    seen = set()
+    with ThreadPoolExecutor(max_workers=min(4, max(1, len(pairs)))) as pool:
+        for q, loc, html_txt in pool.map(_fetch_pair, pairs):
+            if not html_txt:
                 continue
             for card in html_txt.split("<li>"):
                 m_id = re.search(r"urn:li:jobPosting:(\d+)", card)
@@ -871,7 +985,7 @@ def _src_linkedin(queries=None, locations=None, **_):
                 if not m_id or not m_title:
                     continue
                 jid = m_id.group(1)
-                if jid in seen:
+                if jid in seen or f"li-{jid}" in known:
                     continue
                 seen.add(jid)
                 title = strip_html(m_title.group(1)).strip()
@@ -879,20 +993,43 @@ def _src_linkedin(queries=None, locations=None, **_):
                 jloc = strip_html(m_loc.group(1)).strip() if m_loc else str(loc)
                 jurl = (m_link.group(1).split("?")[0] if m_link else f"https://www.linkedin.com/jobs/view/{jid}")
                 posted = m_date.group(1) if m_date else ""
-                out.append({
-                    "source": "linkedin",
-                    "ext_id": f"li-{jid}",
-                    "title": title,
-                    "company": company,
-                    "location": jloc,
-                    "url": jurl,
-                    "description": f"LinkedIn Easy Apply: {title} at {company} ({jloc}). Query: {q}.",
-                    "posted": posted,
-                    "email": "",
-                })
-                if len(out) >= 25:
-                    return out
-    return out
+                cards.append((jid, q, title, company, jloc, jurl, posted))
+                if len(cards) >= 25:
+                    break
+            if len(cards) >= 25:
+                break
+
+    def _enrich_linkedin(entry):
+        jid, q, title, company, jloc, jurl, posted = entry
+        desc = f"LinkedIn Easy Apply: {title} at {company} ({jloc}). Query: {q}."
+        email_addr = ""
+        try:
+            det_html = _http_get_text(
+                f"https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/{jid}",
+                headers={"Accept-Language": "en-US,en;q=0.9"},
+                timeout=7,
+            )
+            email_addr = find_email_in_text(det_html)
+            m_desc = re.search(r'class="[^"]*description__text[^"]*"[^>]*>(.*?)</div>', det_html, re.S | re.I)
+            body_txt = strip_html(m_desc.group(1) if m_desc else det_html)
+            if len(body_txt) > 80:
+                desc = body_txt
+        except Exception:
+            pass
+        return {
+            "source": "linkedin",
+            "ext_id": f"li-{jid}",
+            "title": title,
+            "company": company,
+            "location": jloc,
+            "url": jurl,
+            "description": desc,
+            "posted": posted,
+            "email": email_addr,
+        }
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        return list(pool.map(_enrich_linkedin, cards))
 
 
 SOURCES = {
@@ -916,6 +1053,7 @@ SOURCES = {
     "jsearch": _src_jsearch,
     "jooble": _src_jooble,
     "linkedin": _src_linkedin,
+    "company_careers": None,
     "demo": _src_demo,
 }
 
@@ -923,6 +1061,90 @@ SOURCES = {
 def _clean_str(val, max_len: int | None = None) -> str:
     s = str(val or "").replace("\x00", "").strip()
     return s[:max_len] if max_len is not None else s
+
+
+def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, seen_keys: set[tuple[str, str]]) -> list[JobListing]:
+    """Batch upsert scraped listings using a single IN query instead of N+1 SELECT+flush loops."""
+    prepared: list[tuple[str, str, dict]] = []
+    by_src: dict[str, list[str]] = {}
+    for item in items:
+        raw_src = _clean_str(item.get("source") or default_source or "unknown", 50)
+        raw_ext = _clean_str(item.get("ext_id"), 255)
+        if not raw_ext or (raw_src, raw_ext) in seen_keys:
+            continue
+        seen_keys.add((raw_src, raw_ext))
+        prepared.append((raw_src, raw_ext, item))
+        by_src.setdefault(raw_src, []).append(raw_ext)
+
+    if not prepared:
+        return []
+
+    existing_map: dict[tuple[str, str], JobListing] = {}
+    for src, ext_ids in by_src.items():
+        # Chunk to stay well within SQLite variable limits
+        for i in range(0, len(ext_ids), 400):
+            chunk = ext_ids[i : i + 400]
+            rows = (
+                db.query(JobListing)
+                .filter(JobListing.source == src, JobListing.ext_id.in_(chunk))
+                .all()
+            )
+            for row in rows:
+                existing_map[(row.source, row.ext_id)] = row
+
+    now = utcnow()
+    out: list[JobListing] = []
+    new_objs: list[JobListing] = []
+    for raw_src, raw_ext, item in prepared:
+        raw_desc_full = str(item.get("description") or "")
+        desc_clean = _clean_str(raw_desc_full, 6000)
+        raw_email = _clean_str(item.get("email") or find_email_in_text(raw_desc_full), 255)
+        title_val = _clean_str(item.get("title"), 300)
+        company_val = _clean_str(item.get("company"), 200)
+        loc_val = _clean_str(item.get("location"), 250)
+        url_val = _clean_str(item.get("url"))
+        apply_url_val = _clean_str(item.get("apply_url"))
+        posted_val = _clean_str(item.get("posted"), 100)
+
+        existing = existing_map.get((raw_src, raw_ext))
+        if existing:
+            if title_val:
+                existing.title = title_val
+            if company_val:
+                existing.company = company_val
+            if loc_val:
+                existing.location = loc_val
+            if url_val:
+                existing.url = url_val
+            if apply_url_val and not existing.apply_url:
+                existing.apply_url = apply_url_val
+            if desc_clean:
+                existing.description = desc_clean
+            if raw_email and not existing.email:
+                existing.email = raw_email
+            if posted_val and not existing.posted:
+                existing.posted = posted_val
+            existing.fetched_at = now
+            out.append(existing)
+        else:
+            listing = JobListing(
+                source=raw_src,
+                ext_id=raw_ext,
+                title=title_val,
+                company=company_val,
+                location=loc_val,
+                url=url_val,
+                apply_url=apply_url_val,
+                description=desc_clean,
+                posted=posted_val,
+                email=raw_email,
+            )
+            new_objs.append(listing)
+            out.append(listing)
+
+    if new_objs:
+        db.add_all(new_objs)
+    return out
 
 
 def _upsert_listing(db: Session, item: dict) -> JobListing:
@@ -983,6 +1205,17 @@ def _loads_dict(raw: str) -> dict:
         return v if isinstance(v, dict) else {}
     except Exception:
         return {}
+
+
+def _effective_min_score(listing: JobListing, uj_email_override: str, base_min_score: int, max_exp: int) -> float:
+    from backend.services.outreach import is_non_hr_email
+
+    em = (uj_email_override or listing.email or "").strip()
+    if em and not is_non_hr_email(em):
+        exp_yrs, _ = extract_experience({"title": listing.title, "description": listing.description})
+        if exp_yrs <= max_exp:
+            return float(min(base_min_score, 25))
+    return float(base_min_score)
 
 
 def fetch_and_score_for_user(
@@ -1057,7 +1290,47 @@ def fetch_and_score_for_user(
             if city:
                 adzuna_cfg["where"] = city
 
+        valid_sources = [n for n in enabled if n in SOURCES]
+
+        # Pre-load known ext_ids for detail-heavy scrapers so they skip already-indexed job detail pages
+        known_by_source: dict[str, set[str]] = {}
+        detail_sources = [s for s in valid_sources if s in ("infopark", "technopark", "cyberpark", "company_careers", "workday", "smartrecruiters", "linkedin")]
+        if detail_sources:
+            for src_val, ext_val in (
+                db.query(JobListing.source, JobListing.ext_id)
+                .filter(JobListing.source.in_(detail_sources))
+                .all()
+            ):
+                known_by_source.setdefault(src_val, set()).add(ext_val)
+
+        # Close read txn before network scraping
+        db.commit()
+
+        q_key = tuple(queries[:3])
+        loc_key = tuple(region_locs[:2])
+
+        def _cache_key(name: str):
+            if name in ("remotive", "adzuna", "jsearch", "jooble", "linkedin", "workday", "smartrecruiters"):
+                return (name, q_key, loc_key)
+            if name == "company_careers":
+                c_urls = tuple(
+                    sorted(
+                        (s.strip() if isinstance(s, str) else str(s.get("url") or "").strip())
+                        for s in (ats_boards.get("career_sites") or [])
+                        if isinstance(s, (str, dict))
+                    )
+                )
+                return (name, c_urls)
+            return (name,)
+
         def _fetch_one(name):
+            ck = _cache_key(name)
+            if name != "demo":
+                now_ts = time.monotonic()
+                with _SOURCE_CACHE_LOCK:
+                    cached = _SOURCE_CACHE.get(ck)
+                if cached and (now_ts - cached[0]) < _SOURCE_CACHE_TTL:
+                    return name, cached[1], None, True
             try:
                 items = SOURCES[name](
                     queries=queries,
@@ -1066,35 +1339,30 @@ def fetch_and_score_for_user(
                     ats_boards=ats_boards,
                     secrets_dict=secrets_dict,
                     locations=region_locs,
+                    known_ext_ids=known_by_source.get(name),
                 )
-                return name, items, None
+                if name != "demo":
+                    with _SOURCE_CACHE_LOCK:
+                        _SOURCE_CACHE[ck] = (time.monotonic(), items)
+                return name, items, None, False
             except Exception as exc:
-                return name, [], str(exc)
+                return name, [], str(exc), False
 
         fetched_seen_keys = set()
-        valid_sources = [n for n in enabled if n in SOURCES]
-        pool = ThreadPoolExecutor(max_workers=5)
+        pool = ThreadPoolExecutor(max_workers=min(12, max(1, len(valid_sources))))
         fut_map = {pool.submit(_fetch_one, name): name for name in valid_sources}
         try:
-            for fut in as_completed(fut_map, timeout=35):
-                name, raw_items, err = fut.result()
+            for fut in as_completed(fut_map, timeout=25):
+                name, raw_items, err, was_cached = fut.result()
                 if err:
                     source_stats[name] = f"error: {err}"
                     continue
                 with db_write_lock:
-                    cnt = 0
                     try:
-                        for item in raw_items:
-                            raw_ext = _clean_str(item.get("ext_id"), 255)
-                            raw_src = _clean_str(item.get("source") or name or "unknown", 50)
-                            if not raw_ext or (raw_src, raw_ext) in fetched_seen_keys:
-                                continue
-                            fetched_seen_keys.add((raw_src, raw_ext))
-                            listing = _upsert_listing(db, item)
-                            catalog_listings.append(listing)
-                            cnt += 1
+                        upserted = _upsert_listings_batch(db, raw_items, name, fetched_seen_keys)
                         safe_commit(db)
-                        source_stats[name] = cnt
+                        catalog_listings.extend(upserted)
+                        source_stats[name] = f"{len(upserted)} (cached)" if was_cached else len(upserted)
                     except Exception as db_exc:
                         db.rollback()
                         source_stats[name] = f"db_error: {db_exc}"
@@ -1110,25 +1378,78 @@ def fetch_and_score_for_user(
         db.query(JobListing)
         .filter(JobListing.source.in_(enabled if not demo else ["demo"]))
         .order_by(JobListing.id.desc())
-        .limit(600)
+        .limit(5000)
         .all()
     )
     by_id = {l.id: l for l in catalog_listings}
     for l in all_listings:
         by_id.setdefault(l.id, l)
 
+    from backend.services.outreach import (
+        _build_eval_ctx,
+        compute_profile_match_sig,
+        evaluate_job_applyability,
+        record_dismissed_job,
+    )
+
     existing_job_ids = {
         r[0] for r in db.query(UserJob.job_id).filter(UserJob.user_id == user_id).all()
     }
+    dismissed_map = {
+        d.job_id: d for d in db.query(UserDismissedJob).filter(UserDismissedJob.user_id == user_id).all()
+    }
     sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
+    cur_sig = compute_profile_match_sig(profile, sel_regions)
+    eval_ctx = _build_eval_ctx(db, user_id, profile, regions=sel_regions) if dismissed_map else None
 
     added = 0
     skipped_location = 0
     skipped_score = 0
+    skipped_dismissed = 0
+    rechecked_returned = 0
+    rechecked_discarded = 0
     new_user_jobs: list[tuple[UserJob, JobListing, list[str]]] = []
+    loc_check = region_locs
     with db_write_lock:
         for listing in by_id.values():
             if listing.id in existing_job_ids:
+                continue
+            d_row = dismissed_map.get(listing.id)
+            if d_row is not None and eval_ctx is not None:
+                em_now = (listing.email or "").strip()
+                aurl_now = (getattr(listing, "apply_url", "") or "").strip()
+                changed_to_check = (
+                    (em_now and em_now != d_row.email_snap and em_now.lower() not in eval_ctx["bounced_set"])
+                    or (aurl_now and aurl_now != d_row.apply_url_snap)
+                    or (cur_sig and cur_sig != d_row.profile_sig)
+                )
+                if not changed_to_check:
+                    skipped_dismissed += 1
+                    continue
+                ev = evaluate_job_applyability(
+                    db,
+                    user_id,
+                    profile,
+                    listing,
+                    regions=sel_regions,
+                    check_mx=bool(profile.verify_mx),
+                    ctx=eval_ctx,
+                )
+                if not ev["applyable"]:
+                    record_dismissed_job(db, user_id, listing, ev["reason"], cur_sig)
+                    rechecked_discarded += 1
+                    continue
+                db.delete(d_row)
+                dismissed_map.pop(listing.id, None)
+                rechecked_returned += 1
+            if sel_regions and not matches_target_regions(
+                listing.location,
+                description=listing.description,
+                title=listing.title,
+                regions=sel_regions,
+                source=listing.source,
+            ):
+                skipped_location += 1
                 continue
             j_dict = {
                 "source": listing.source,
@@ -1138,15 +1459,12 @@ def fetch_and_score_for_user(
                 "description": listing.description,
                 "email": listing.email,
             }
-            if sel_regions and "remote" in sel_regions and listing.source in ("remotive", "remoteok", "arbeitnow"):
-                loc_check = region_locs + ["india"]
-            else:
-                loc_check = region_locs
-            sc, matched, exp_label = score_job(j_dict, skills, score_titles, exclude, loc_check, max_exp=max_exp)
+            sc, matched, exp_label = score_job(j_dict, skills, score_titles, exclude, [] if sel_regions else loc_check, max_exp=max_exp)
             if sc is None:
                 skipped_location += 1
                 continue
-            if sc < min_score:
+            eff_min = _effective_min_score(listing, "", min_score, max_exp)
+            if sc < eff_min:
                 skipped_score += 1
                 continue
             uj = UserJob(
@@ -1191,6 +1509,9 @@ def fetch_and_score_for_user(
             "fetched_fresh": len(catalog_listings),
             "skipped_location_or_exclude": skipped_location,
             "skipped_min_score": skipped_score,
+            "dismissed_unchanged": skipped_dismissed,
+            "rechecked_returned": rechecked_returned,
+            "rechecked_discarded": rechecked_discarded,
             "active_location_filter": loc_check if 'loc_check' in locals() else region_locs,
             "min_score": min_score,
         },
@@ -1214,13 +1535,18 @@ def rescore_user_jobs(db: Session, user_id: int, profile: UserProfile) -> dict:
     updated, skipped = 0, 0
     with db_write_lock:
         for uj, listing in rows:
+            notes_str = uj.notes or ""
+            if uj.status == "skip" and any(tag in notes_str for tag in ("[Auto-Skipped:", "[Auto-Archived:")):
+                skipped += 1
+                continue
             j_dict = {
                 "title": listing.title,
                 "description": listing.description,
                 "location": listing.location,
             }
             sc, matched, exp_label = score_job(j_dict, skills, titles, exclude, locations, max_exp=max_exp)
-            if sc is None or sc < min_score:
+            eff_min = _effective_min_score(listing, uj.email_override or "", min_score, max_exp)
+            if sc is None or sc < eff_min:
                 uj.status = "skip"
                 uj.exp_label = exp_label or "Filtered"
                 skipped += 1
@@ -1248,7 +1574,7 @@ def seed_partners_for_user(db: Session, user_id: int, profile: UserProfile, secr
     for p in VERIFIED_PARTNER_DIRECTORY:
         if reg_kws and not any(kw in p["location"].lower() for kw in reg_kws):
             continue
-        ok, _ = verify_email_deliverability(db, user_id, p["email"], excluded_domains=excluded_domains, check_mx=True)
+        ok, _ = verify_email_deliverability(db, user_id, p["email"], excluded_domains=excluded_domains, check_mx=bool(profile.verify_mx))
         if not ok:
             skipped += 1
             continue
@@ -1291,3 +1617,726 @@ def seed_partners_for_user(db: Session, user_id: int, profile: UserProfile, secr
         added += 1
     db.commit()
     return {"added": added, "skipped": skipped}
+
+
+_HTML_VOID_TAGS = frozenset({
+    "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+})
+
+
+class _CareerHTMLParser(HTMLParser):
+    """Extract clean job body text, headings, meta tags, JSON-LD blocks, and links without sidebar/nav noise."""
+
+    def __init__(self, base_url: str):
+        super().__init__(convert_charrefs=True)
+        self.base_url = base_url
+        self.meta: dict[str, str] = {}
+        self.jsonld: list[str] = []
+        self.h1s: list[str] = []
+        self.h2s: list[str] = []
+        self.page_title = ""
+        self.links: list[tuple[str, str]] = []
+        self.body_chunks: list[str] = []
+        self.main_chunks: list[str] = []
+        self._skip_stack: list[str] = []
+        self._aside_stack: list[str] = []
+        self._main_stack: list[str] = []
+        self._capture_tag: str | None = None
+        self._capture_buf: list[str] = []
+        self._link_href: str | None = None
+        self._link_buf: list[str] = []
+        self._jsonld_buf: list[str] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]):
+        t = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+        cls = attr_map.get("class", "").lower()
+        el_id = attr_map.get("id", "").lower()
+
+        if t == "meta":
+            key = (attr_map.get("property") or attr_map.get("name") or "").lower()
+            content = attr_map.get("content", "").strip()
+            if key and content and key not in self.meta:
+                self.meta[key] = content
+        elif t == "script":
+            if "ld+json" in attr_map.get("type", "").lower():
+                self._jsonld_buf = []
+            else:
+                self._skip_stack.append(t)
+        elif t in ("style", "noscript", "svg"):
+            self._skip_stack.append(t)
+        elif t not in _HTML_VOID_TAGS:
+            tokens = f"{cls} {el_id}".split()
+            in_aside = t in ("nav", "footer", "aside") or any(
+                "elementor" not in tok
+                and (
+                    tok in ("footer", "nav", "aside", "sidebar", "navbar", "cookie", "cookies")
+                    or any(k in tok for k in ("sidebar", "current-jobs", "related-jobs", "widget-area", "wp-widget", "site-footer", "page-footer", "cookie-banner", "cookie-notice"))
+                )
+                for tok in tokens
+            )
+            if self._aside_stack or in_aside:
+                self._aside_stack.append(t)
+            if self._main_stack or t in ("main", "article") or any(
+                k in cls for k in ("entry-content", "job-detail", "job-description")
+            ):
+                if not self._aside_stack:
+                    self._main_stack.append(t)
+
+        if t == "title" and not self.page_title:
+            self._capture_tag = "title"
+            self._capture_buf = []
+        elif t in ("h1", "h2") and not self._skip_stack and not self._aside_stack:
+            self._capture_tag = t
+            self._capture_buf = []
+
+        if t == "a" and not self._skip_stack:
+            href = attr_map.get("href", "").strip()
+            if href:
+                self._link_href = urllib.parse.urljoin(self.base_url, href)
+                self._link_buf = []
+
+    def handle_endtag(self, tag: str):
+        t = tag.lower()
+        if t == "script" and self._jsonld_buf is not None:
+            raw = "".join(self._jsonld_buf).strip()
+            if raw:
+                self.jsonld.append(raw)
+            self._jsonld_buf = None
+            return
+        if self._skip_stack and self._skip_stack[-1] == t:
+            self._skip_stack.pop()
+        if t not in _HTML_VOID_TAGS:
+            aside_active = bool(self._aside_stack)
+            if aside_active and t in self._aside_stack:
+                idx = len(self._aside_stack) - 1 - self._aside_stack[::-1].index(t)
+                del self._aside_stack[idx:]
+            if t in self._main_stack and (not aside_active or t in ("main", "article")):
+                idx = len(self._main_stack) - 1 - self._main_stack[::-1].index(t)
+                del self._main_stack[idx:]
+
+        if self._capture_tag == t:
+            txt = re.sub(r"\s+", " ", "".join(self._capture_buf)).strip()
+            if txt:
+                if t == "title" and not self.page_title:
+                    self.page_title = txt
+                elif t == "h1":
+                    self.h1s.append(txt)
+                elif t == "h2":
+                    self.h2s.append(txt)
+            self._capture_tag = None
+            self._capture_buf = []
+
+        if t == "a" and self._link_href is not None:
+            txt = re.sub(r"\s+", " ", "".join(self._link_buf)).strip()
+            self.links.append((self._link_href, txt))
+            self._link_href = None
+            self._link_buf = []
+
+        if t in ("p", "li", "br", "tr", "div", "h1", "h2", "h3", "h4") and not self._skip_stack:
+            if not self._aside_stack:
+                self.body_chunks.append("\n")
+                if self._main_stack:
+                    self.main_chunks.append("\n")
+
+    def handle_data(self, data: str):
+        if self._jsonld_buf is not None:
+            self._jsonld_buf.append(data)
+            return
+        if self._skip_stack:
+            return
+        if self._capture_tag:
+            self._capture_buf.append(data)
+        if self._link_href is not None:
+            self._link_buf.append(data)
+        if not self._aside_stack:
+            self.body_chunks.append(data)
+            if self._main_stack:
+                self.main_chunks.append(data)
+
+
+def _norm_host(host: str) -> str:
+    return re.sub(r"^www\.", "", (host or "").lower().strip())
+
+
+def _company_from_host(url: str) -> str:
+    host = _norm_host(urllib.parse.urlparse(url).netloc)
+    root = host.split(".")[0] if host else "Company"
+    # Humanize slug/camel domains like citrusinformatics -> Citrusinformatics / citrus-tech -> Citrus Tech
+    words = re.sub(r"([a-z])([A-Z])", r"\1 \2", root.replace("-", " ").replace("_", " "))
+    return " ".join(w.capitalize() for w in words.split()) or "Company"
+
+
+def _career_ext_id(url: str) -> str:
+    norm = url.split("#")[0].rstrip("/")
+    digest = hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    return f"career-{digest}"
+
+
+def _extract_jsonld_job(jsonld_blocks: list[str]) -> dict:
+    def _walk(node):
+        if isinstance(node, dict):
+            t = node.get("@type")
+            types = [t] if isinstance(t, str) else (t if isinstance(t, list) else [])
+            if any(str(x).lower() == "jobposting" for x in types):
+                return node
+            for v in node.values():
+                found = _walk(v)
+                if found:
+                    return found
+        elif isinstance(node, list):
+            for item in node:
+                found = _walk(item)
+                if found:
+                    return found
+        return None
+
+    for raw in jsonld_blocks:
+        try:
+            data = json.loads(raw)
+        except Exception:
+            continue
+        jp = _walk(data)
+        if jp:
+            return jp
+    return {}
+
+
+def _looks_like_job_link(href: str, link_text: str, base_url: str) -> bool:
+    p_href = urllib.parse.urlparse(href)
+    p_base = urllib.parse.urlparse(base_url)
+    if p_href.scheme not in ("http", "https"):
+        return False
+    if _norm_host(p_href.netloc) != _norm_host(p_base.netloc):
+        return False
+    norm_href = f"{p_href.scheme}://{p_href.netloc}{p_href.path}".rstrip("/")
+    norm_base = f"{p_base.scheme}://{p_base.netloc}{p_base.path}".rstrip("/")
+    if norm_href == norm_base:
+        return False
+    low_path = p_href.path.lower().rstrip("/")
+    if not low_path or any(low_path.endswith(ext) for ext in (".pdf", ".png", ".jpg", ".jpeg", ".svg", ".zip", ".doc", ".docx")):
+        return False
+    if low_path in ("/jobs", "/careers", "/career", "/contact", "/contact-us", "/about", "/about-us", "/news"):
+        return False
+    txt = (link_text or "").strip()
+    if len(txt) < 4 or len(txt) > 160:
+        return False
+    in_job_path = bool(re.search(r"/(jobs|job|careers|career|openings|positions|vacancies)/.+", low_path))
+    has_role_word = bool(re.search(
+        r"\b(engineer|developer|programmer|analyst|architect|designer|tester|qa|devops|sre|intern|manager|lead|specialist|administrator|consultant|python|java|react|angular|node|php|sql|android|ios|rpa|\.net|full[\s-]*stack|backend|frontend)\b",
+        txt,
+        re.I,
+    ))
+    return in_job_path or has_role_word
+
+
+def _parse_career_page_single(
+    page_url: str,
+    raw_html: str,
+    title_hint: str = "",
+    company_hint: str = "",
+    location_hint: str = "",
+) -> tuple[dict | None, list[tuple[str, str]]]:
+    parser = _CareerHTMLParser(page_url)
+    try:
+        parser.feed(raw_html or "")
+        parser.close()
+    except Exception:
+        pass
+
+    jp = _extract_jsonld_job(parser.jsonld)
+    main_text = re.sub(r"[ \t\r\f\v]+", " ", "".join(parser.main_chunks)).strip()
+    body_text = re.sub(r"[ \t\r\f\v]+", " ", "".join(parser.body_chunks)).strip()
+    clean_text = main_text if len(main_text) >= 120 else (body_text if len(body_text) >= 100 else strip_html(raw_html))
+    # Remove embedded "Current Jobs" sidebar tail if theme rendered it without aside tags
+    clean_body = re.split(r"\n\s*Current Jobs\s*\n", clean_text, maxsplit=1, flags=re.I)[0].strip()
+    if len(clean_body) >= 80:
+        clean_text = clean_body
+
+    # Extract email prioritizing main body over header/footer
+    body_without_sidebar = re.sub(r"<aside\b[^>]*>.*?</aside>", " ", raw_html or "", flags=re.S | re.I)
+    email = find_email_in_text(body_without_sidebar)
+    if not email and isinstance(jp.get("email"), str):
+        email = find_email_in_text(jp["email"])
+
+    # Determine title cleanly
+    raw_page_title = re.split(r"\s+[|\-\u2013\u2014]\s+", parser.page_title)[0].strip() if parser.page_title else ""
+    og_title = re.split(r"\s+[|\-\u2013\u2014]\s+", parser.meta.get("og:title", ""))[0].strip()
+    title = ""
+    for cand in (jp.get("title") or "", title_hint, *(h for h in parser.h1s if len(h) > 4), raw_page_title, og_title, *(h for h in parser.h2s if len(h) > 4)):
+        cand_clean = re.sub(r"\s+", " ", str(cand or "")).strip()
+        if cand_clean and not re.fullmatch(r"(home|jobs|careers|current jobs|openings)", cand_clean, re.I):
+            title = cand_clean
+            break
+    if not title:
+        slug = urllib.parse.urlparse(page_url).path.rstrip("/").split("/")[-1]
+        title = slug.replace("-", " ").strip().title() if slug else ""
+
+    # Determine company
+    company = (company_hint or "").strip()
+    if not company:
+        org = jp.get("hiringOrganization")
+        if isinstance(org, dict):
+            company = str(org.get("name") or "").strip()
+    if not company:
+        company = (parser.meta.get("og:site_name") or "").strip()
+    if not company and parser.page_title:
+        parts = re.split(r"\s+[|\-\u2013\u2014]\s+", parser.page_title)
+        if len(parts) >= 2:
+            company = parts[-1].strip()
+    if not company:
+        company = _company_from_host(page_url)
+
+    # Determine location
+    location = ""
+    m_loc = re.search(
+        r"(?:Job\s*Location|Work\s*Location|Location|Office)\s*[:\-]\s*([A-Za-z0-9 ,./()\-]{2,60}?)(?=\s*(?:\n|Job\s*Code|Job\s*Type|Experience|Education|Desired|Skills|$))",
+        clean_text,
+        re.I,
+    )
+    if m_loc:
+        location = re.sub(r"\s+", " ", m_loc.group(1)).strip(" ,|-")
+    if not location and isinstance(jp.get("jobLocation"), (dict, list)):
+        jl = jp["jobLocation"][0] if isinstance(jp["jobLocation"], list) and jp["jobLocation"] else jp["jobLocation"]
+        if isinstance(jl, dict):
+            addr = jl.get("address") if isinstance(jl.get("address"), dict) else {}
+            parts = [addr.get("addressLocality"), addr.get("addressRegion"), addr.get("addressCountry")]
+            location = ", ".join(str(p).strip() for p in parts if p)
+    if not location:
+        location = (location_hint or "").strip()
+
+    # Collect sibling job links from full page
+    seen_links: set[str] = set()
+    sibling_links: list[tuple[str, str]] = []
+    for href, ltxt in parser.links:
+        if _looks_like_job_link(href, ltxt, page_url):
+            norm = href.split("#")[0]
+            if norm not in seen_links:
+                seen_links.add(norm)
+                sibling_links.append((norm, ltxt))
+
+    is_detail = bool(
+        jp
+        or email
+        or re.search(r"\b(job\s*code|desired\s*skills|qualifications|responsibilities|experience\s*:|send\s+your\s+resume|apply\s+now)\b", clean_text, re.I)
+    )
+    generic_dir_url = bool(re.search(r"/(jobs|careers|career|openings)/?$", urllib.parse.urlparse(page_url).path, re.I))
+    if not title or (generic_dir_url and not is_detail and sibling_links):
+        return None, sibling_links
+
+    desc = strip_html(jp["description"]) if isinstance(jp.get("description"), str) else clean_text
+    if len(desc) < 40:
+        desc = f"{title} at {company}. {clean_text}"
+
+    posted = str(jp.get("datePosted") or "")[:32] or date.today().isoformat()
+    item = {
+        "source": "company_careers",
+        "ext_id": _career_ext_id(page_url),
+        "title": title[:250],
+        "company": company[:200],
+        "location": location[:180],
+        "url": page_url.split("#")[0][:500],
+        "description": desc[:8000],
+        "posted": posted,
+        "email": email[:200],
+    }
+    return item, sibling_links
+
+
+def _validate_public_http_url(url: str, resolve_dns: bool = False) -> None:
+    parsed = urllib.parse.urlparse((url or "").strip())
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        raise ValueError("Please enter a valid http:// or https:// URL.")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    if not host or host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".home", ".arpa")):
+        raise ValueError("Internal or private hostnames are not allowed.")
+
+    def _check_ip(ip_str: str):
+        ip_obj = ipaddress.ip_address(ip_str.split("%")[0])
+        if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved or ip_obj.is_unspecified:
+            raise ValueError("Internal or private IP addresses are not allowed.")
+
+    try:
+        _check_ip(host)
+        return
+    except ValueError as ve:
+        if "not allowed" in str(ve):
+            raise
+
+    if resolve_dns:
+        try:
+            infos = socket.getaddrinfo(host, None)
+            for info in infos:
+                if info and info[4]:
+                    _check_ip(info[4][0])
+        except ValueError:
+            raise
+        except Exception:
+            pass
+
+
+def scrape_career_page_items(
+    url: str,
+    raw_html: str = "",
+    title_hint: str = "",
+    company_hint: str = "",
+    location_hint: str = "",
+    scan_directory: bool = True,
+    exclude: list[str] | None = None,
+    known_ext_ids: set[str] | None = None,
+    max_siblings: int = 18,
+) -> list[dict]:
+    """Scrape a direct company career/job URL and optionally crawl sibling job links on the same domain."""
+    clean_url = (url or "").strip()
+    _validate_public_http_url(clean_url, resolve_dns=not bool(raw_html))
+
+    html_doc = raw_html
+    if not html_doc:
+        try:
+            html_doc = _http_get_text(clean_url, timeout=10)
+        except Exception:
+            return []
+
+    primary, sibling_links = _parse_career_page_single(
+        clean_url,
+        html_doc,
+        title_hint=title_hint,
+        company_hint=company_hint,
+        location_hint=location_hint,
+    )
+
+    known = known_ext_ids or set()
+    ex_low = [e.strip().lower() for e in (exclude or []) if e and e.strip()]
+    results: list[dict] = []
+    seen_ext: set[str] = set()
+
+    if primary:
+        seen_ext.add(primary["ext_id"])
+        results.append(primary)
+
+    if scan_directory and sibling_links:
+        candidates = []
+        for sub_url, sub_title in sibling_links:
+            eid = _career_ext_id(sub_url)
+            if eid in seen_ext or eid in known:
+                continue
+            if ex_low and any(ex in sub_title.lower() for ex in ex_low):
+                continue
+            candidates.append((sub_url, sub_title, eid))
+            if len(candidates) >= max_siblings:
+                break
+
+        inferred_company = (primary or {}).get("company") or company_hint or _company_from_host(clean_url)
+        inferred_loc = (primary or {}).get("location") or location_hint or ""
+        if not inferred_loc and html_doc:
+            m_dir_loc = re.search(
+                r"(?:Job\s*Location|Work\s*Location|Location|Office)\s*[:\-]\s*([A-Za-z0-9 ,./()\-]{2,50})",
+                strip_html(html_doc),
+                re.I,
+            )
+            if m_dir_loc:
+                inferred_loc = re.sub(r"\s+", " ", m_dir_loc.group(1)).strip(" ,|-")
+
+        def _fetch_sub(entry):
+            s_url, s_title, _ = entry
+            try:
+                _validate_public_http_url(s_url, resolve_dns=True)
+                sub_html = _http_get_text(s_url, timeout=8)
+                sub_item, _ = _parse_career_page_single(
+                    s_url,
+                    sub_html,
+                    title_hint=s_title,
+                    company_hint=inferred_company,
+                    location_hint=inferred_loc,
+                )
+                return sub_item
+            except Exception:
+                return None
+
+        if candidates:
+            with ThreadPoolExecutor(max_workers=min(5, len(candidates))) as pool:
+                for sub_item in pool.map(_fetch_sub, candidates):
+                    if sub_item and sub_item["ext_id"] not in seen_ext:
+                        seen_ext.add(sub_item["ext_id"])
+                        results.append(sub_item)
+
+    return results
+
+
+def _get_user_career_sites(profile: UserProfile | None) -> list[dict]:
+    ats_cfg = _loads_dict(profile.ats_boards_json if profile else "")
+    raw_sites = ats_cfg.get("career_sites") or []
+    out: list[dict] = []
+    seen_urls: set[str] = set()
+    for entry in [*raw_sites, *DEFAULT_CAREER_SITES]:
+        if isinstance(entry, str):
+            u = entry.strip()
+            meta = {"url": u, "company": _company_from_host(u), "location": ""}
+        elif isinstance(entry, dict):
+            u = str(entry.get("url") or "").strip()
+            meta = {
+                "url": u,
+                "company": str(entry.get("company") or _company_from_host(u)).strip(),
+                "location": str(entry.get("location") or "").strip(),
+            }
+        else:
+            continue
+        if not u.startswith(("http://", "https://")):
+            continue
+        norm = u.split("#")[0].rstrip("/")
+        if norm in seen_urls:
+            continue
+        seen_urls.add(norm)
+        out.append(meta)
+    return out
+
+
+def _save_user_career_site(db: Session, profile: UserProfile, url: str, company: str = "", location: str = "") -> bool:
+    clean_url = (url or "").strip().split("#")[0]
+    if not clean_url.startswith(("http://", "https://")):
+        return False
+    ats_cfg = _loads_dict(profile.ats_boards_json)
+    sites = ats_cfg.get("career_sites")
+    if not isinstance(sites, list):
+        sites = []
+    norm_new = clean_url.rstrip("/")
+    if not any(
+        (s.rstrip("/") if isinstance(s, str) else str(s.get("url") or "").rstrip("/")) == norm_new
+        for s in sites
+        if isinstance(s, (str, dict))
+    ):
+        sites.insert(0, {"url": clean_url, "company": company or _company_from_host(clean_url), "location": location or ""})
+        ats_cfg["career_sites"] = sites[:25]
+        profile.ats_boards_json = json.dumps(ats_cfg)
+    enabled = _loads_list(profile.enabled_sources_json)
+    if "company_careers" not in enabled:
+        enabled.append("company_careers")
+        profile.enabled_sources_json = json.dumps(enabled)
+    return True
+
+
+def _src_company_careers(ats_boards: dict | None = None, exclude: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
+    raw_sites = (ats_boards or {}).get("career_sites") or []
+    merged: list[dict] = []
+    seen_urls: set[str] = set()
+    for entry in [*raw_sites, *DEFAULT_CAREER_SITES]:
+        if isinstance(entry, str):
+            u, comp, loc = entry.strip(), _company_from_host(entry), ""
+        elif isinstance(entry, dict):
+            u = str(entry.get("url") or "").strip()
+            comp = str(entry.get("company") or _company_from_host(u)).strip()
+            loc = str(entry.get("location") or "").strip()
+        else:
+            continue
+        if not u.startswith(("http://", "https://")):
+            continue
+        norm = u.split("#")[0].rstrip("/")
+        if norm not in seen_urls:
+            seen_urls.add(norm)
+            merged.append({"url": u, "company": comp, "location": loc})
+        if len(merged) >= 15:
+            break
+
+    out: list[dict] = []
+    seen_ext: set[str] = set()
+
+    def _one(site: dict):
+        try:
+            return scrape_career_page_items(
+                site["url"],
+                company_hint=site["company"],
+                location_hint=site["location"],
+                scan_directory=True,
+                exclude=exclude,
+                known_ext_ids=known_ext_ids,
+                max_siblings=12,
+            )
+        except Exception:
+            return []
+
+    if merged:
+        with ThreadPoolExecutor(max_workers=min(4, len(merged))) as pool:
+            for batch in pool.map(_one, merged):
+                for item in batch:
+                    if item["ext_id"] not in seen_ext:
+                        seen_ext.add(item["ext_id"])
+                        out.append(item)
+    return out
+
+
+SOURCES["company_careers"] = _src_company_careers
+
+
+def import_and_match_job_url(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    url: str,
+    raw_html: str = "",
+    title_hint: str = "",
+    scan_directory: bool = True,
+    auto_apply_now: bool = True,
+    save_career_site: bool = False,
+    allow_ai: bool = False,
+) -> dict:
+    """Import a company career/job URL (and optional sibling postings), score, generate outreach, and optionally send immediately."""
+    from backend.services.matcher import extract_experience
+    from backend.services.outreach import apply_user_jobs_batch, refresh_job_next_step_notes
+
+    clean_url = (url or "").strip()
+    if not clean_url.startswith(("http://", "https://")):
+        raise ValueError("Please enter a valid http:// or https:// job or careers URL.")
+
+    skills = get_profile_skills(profile)
+    titles = _loads_list(profile.search_titles_json) or ["software engineer", "developer"]
+    exclude = _loads_list(profile.search_exclude_json)
+    locations = _loads_list(profile.search_locations_json)
+    max_exp = profile.max_experience_years if profile.max_experience_years is not None else 3
+    base_min_score = profile.min_score if profile.min_score is not None else 40
+    gh = _loads_dict(profile.github_cache_json)
+
+    items = scrape_career_page_items(
+        clean_url,
+        raw_html=raw_html,
+        title_hint=title_hint,
+        scan_directory=scan_directory,
+        exclude=None,
+        max_siblings=18,
+    )
+    if not items:
+        raise ValueError("No readable job postings found at that URL. Try opening the page in Chrome and using the PingHR extension button.")
+
+    single_explicit = len(items) == 1
+    added = 0
+    matched_ids: list[int] = []
+    auto_apply_ids: list[int] = []
+    summary_items: list[dict] = []
+
+    for item in items:
+        listing = _upsert_listing(db, item)
+        if not listing.email and item.get("email"):
+            listing.email = _clean_str(item["email"], 255)
+
+        j_dict = {
+            "title": listing.title,
+            "description": listing.description,
+            "location": listing.location,
+            "company": listing.company,
+            "email": listing.email or "",
+            "source": listing.source or "company_careers",
+        }
+        sc, matched, exp_label = score_job(
+            j_dict,
+            skills,
+            titles,
+            exclude,
+            [] if single_explicit else locations,
+            max_exp=max_exp,
+        )
+        sc_val = float(sc) if sc is not None else 0.0
+        excluded = (sc is None) or (sc_val <= 0)
+        eff_min = _effective_min_score(listing, "", base_min_score, max_exp)
+        if not single_explicit and (excluded or sc_val < eff_min):
+            continue
+
+        if not exp_label:
+            _, exp_label = extract_experience({"title": listing.title, "description": listing.description})
+
+        existing_uj = db.query(UserJob).filter(UserJob.user_id == user_id, UserJob.job_id == listing.id).first()
+        if existing_uj:
+            uj = existing_uj
+            uj.score = sc_val
+            uj.matched_skills_json = json.dumps(matched)
+            uj.exp_label = exp_label
+        else:
+            uj = UserJob(
+                user_id=user_id,
+                job_id=listing.id,
+                score=sc_val,
+                matched_skills_json=json.dumps(matched),
+                exp_label=exp_label,
+                status="new",
+            )
+            db.add(uj)
+            db.flush()
+            added += 1
+
+        if not uj.cover_letter or not uj.email_subject:
+            letter, subject, fit_reason = generate_cover_letter(
+                profile,
+                secrets_dict,
+                {
+                    "title": listing.title,
+                    "company": listing.company,
+                    "location": listing.location,
+                    "description": listing.description,
+                    "exp_label": uj.exp_label,
+                },
+                matched,
+                gh,
+                use_ai=allow_ai,
+            )
+            uj.cover_letter = letter
+            uj.email_subject = subject
+            uj.fit_reason = fit_reason
+
+        matched_ids.append(uj.id)
+        if not excluded and (sc_val >= eff_min or single_explicit) and (uj.email_override or listing.email) and uj.status == "new":
+            auto_apply_ids.append(uj.id)
+        summary_items.append({
+            "id": uj.id,
+            "title": listing.title,
+            "company": listing.company,
+            "location": listing.location,
+            "email": uj.email_override or listing.email or "",
+            "score": round(sc_val, 1),
+            "status": uj.status,
+            "url": listing.url,
+        })
+
+    site_saved = False
+    if save_career_site:
+        first = items[0]
+        parsed_u = urllib.parse.urlparse(clean_url)
+        m_jobs = re.search(r"^(.*?/(?:jobs|careers))(?:/|$)", parsed_u.path, re.I)
+        watch_url = f"{parsed_u.scheme}://{parsed_u.netloc}{m_jobs.group(1)}/" if (m_jobs and scan_directory) else clean_url
+        site_saved = _save_user_career_site(db, profile, watch_url, company=first.get("company", ""), location=first.get("location", ""))
+
+    safe_commit(db)
+
+    send_res: dict = {"sent": [], "skipped": [], "errors": []}
+    if auto_apply_now and auto_apply_ids:
+        send_res = apply_user_jobs_batch(
+            db,
+            user_id,
+            profile,
+            secrets_dict,
+            auto_apply_ids,
+            ignore_limit=False,
+            verify_mx=bool(profile.verify_mx),
+            allow_ai=allow_ai,
+        )
+
+    if matched_ids:
+        refresh_job_next_step_notes(db, user_id)
+        refreshed = {
+            r.id: r.status
+            for r in db.query(UserJob).filter(UserJob.id.in_(matched_ids)).all()
+        }
+        for s_it in summary_items:
+            s_it["status"] = refreshed.get(s_it["id"], s_it["status"])
+
+    return {
+        "url": clean_url,
+        "scanned": len(items),
+        "added": added,
+        "matched": len(matched_ids),
+        "matched_ids": matched_ids,
+        "applied": len(send_res.get("sent", [])),
+        "sent_ids": send_res.get("sent", []),
+        "apply_skipped": len(send_res.get("skipped", [])),
+        "apply_errors": len(send_res.get("errors", [])),
+        "site_saved": site_saved,
+        "items": summary_items,
+    }

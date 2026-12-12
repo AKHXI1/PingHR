@@ -351,7 +351,13 @@ def extract_experience(job: dict) -> tuple[int, str]:
             min_yrs = y if min_yrs is None else min(min_yrs, y)
     if re.search(r"\b(fresher|freshers|intern|internship|trainee|entry[- ]level|graduate)\b", title):
         return 0, "Fresher / Intern"
-    if re.search(r"\b(senior|sr\.?|lead|principal|architect|staff|manager)\b", title):
+    is_dual_title = bool(re.search(r"\b(software engineer|developer|programmer|engineer)\s*/\s*(?:senior|sr\.?)", title))
+    if re.search(r"\b(senior|sr\.?|sênior|lead|principal|architect|staff|manager)\b", title):
+        if (is_dual_title and (min_yrs is None or min_yrs <= 3)) or (
+            min_yrs is not None and min_yrs <= 3 and not re.search(r"\b(principal|architect|staff|director|manager)\b", title)
+        ):
+            yrs = min_yrs if min_yrs is not None else 2
+            return yrs, f"{yrs}+ yrs (Early/Mid)"
         yrs = max(min_yrs or 4, 4)
         return yrs, f"{yrs}+ yrs (Senior/Lead)"
     if min_yrs is not None:
@@ -365,23 +371,166 @@ def extract_experience(job: dict) -> tuple[int, str]:
     return 1, "Unspecified"
 
 
+_NON_TECH_TITLE_RE = re.compile(
+    r"\b(account executive|sales executive|sales representative|sdr|bdr|"
+    r"business development|people partner|hr partner|human resources|recruiter|"
+    r"talent acquisition|dental|dentist|doctor|physician|nurse|pharmacist|"
+    r"accountant|bookkeeper|attorney|counsel|legal|paralegal|copywriter|"
+    r"content creator|digital marketing|social media|telecaller|counsellor)\b",
+    re.I,
+)
+
+_US_ONLY_RE = re.compile(
+    r"\b(us[- ]only|u\.s\. only|united states only|us work authorization required|"
+    r"authorized to work in the (?:u\.?s\.?|united states)|no visa sponsorship|"
+    r"us citizen(?:ship)? required)\b",
+    re.I,
+)
+
+_NON_ENGLISH_OR_COUNTRY_LOCK_RE = re.compile(
+    r"(?:\(\s*(?:m/w/d|w/m/d|m/f/d|f/m/d|h/f|d/f/m|all genders)\s*\)|"
+    r"\(\s*(?:brazil|argentina|colombia|mexico|chile|peru|latam|poland|romania|"
+    r"spain|portugal|france|italy|germany|austria|switzerland|netherlands)\s*\))",
+    re.I,
+)
+
+REGION_DEFS = {
+    "kochi": {"label": "Kochi (Infopark)", "keywords": ["kochi", "infopark", "ernakulam", "kakkanad"], "sources": ["infopark", "company_careers", "linkedin", "jsearch", "jooble"]},
+    "trivandrum": {"label": "Trivandrum (Technopark)", "keywords": ["trivandrum", "thiruvananthapuram", "technopark"], "sources": ["technopark", "company_careers", "linkedin", "jsearch", "jooble"]},
+    "kozhikode": {"label": "Kozhikode (CyberPark)", "keywords": ["kozhikode", "calicut", "cyberpark"], "sources": ["cyberpark", "company_careers", "linkedin", "jsearch", "jooble"]},
+    "bengaluru": {"label": "Bengaluru", "keywords": ["bengaluru", "bangalore"], "sources": ["linkedin", "company_careers", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "arbeitnow", "remotive"], "adzuna_where": "Bengaluru"},
+    "chennai": {"label": "Chennai", "keywords": ["chennai"], "sources": ["linkedin", "company_careers", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Chennai"},
+    "hyderabad": {"label": "Hyderabad", "keywords": ["hyderabad"], "sources": ["linkedin", "company_careers", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"], "adzuna_where": "Hyderabad"},
+    "pune_mumbai_ncr": {"label": "Pune / Mumbai / Delhi", "keywords": ["pune", "mumbai", "delhi", "ncr", "noida", "gurgaon", "gurugram"], "sources": ["linkedin", "company_careers", "adzuna", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "arbeitnow", "remotive"]},
+    "uae_gulf": {"label": "UAE / Saudi / Gulf", "keywords": ["uae", "dubai", "emirates", "abu dhabi", "sharjah", "saudi", "riyadh", "qatar", "oman"], "sources": ["linkedin", "company_careers", "jsearch", "jooble", "workday", "smartrecruiters", "jobicy", "remotive", "remoteok", "himalayas"]},
+    "europe_uk": {"label": "Europe / UK", "keywords": ["switzerland", "germany", "united kingdom", "uk", "london", "netherlands", "belgium", "france", "europe"], "sources": ["linkedin", "arbeitnow", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "jobicy", "remotive", "weworkremotely", "himalayas"]},
+    "north_america": {"label": "USA / Canada", "keywords": ["united states", "usa", "canada", "north america"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "lever", "ashby", "remotive", "remoteok", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring"]},
+    "apac": {"label": "Singapore / Australia", "keywords": ["singapore", "australia", "apac"], "sources": ["linkedin", "jsearch", "jooble", "workday", "smartrecruiters", "greenhouse", "remotive", "remoteok", "jobicy", "himalayas"]},
+    "remote": {"label": "Remote / Worldwide", "keywords": ["remote", "worldwide", "anywhere", "homeoffice", "global", "work from home"], "sources": ["linkedin", "company_careers", "remotive", "remoteok", "arbeitnow", "jobicy", "weworkremotely", "himalayas", "workingnomads", "hn_hiring", "greenhouse", "lever", "ashby", "workday", "smartrecruiters", "jsearch", "jooble"]},
+}
+
+_INDIA_REGION_KEYS = {"kochi", "trivandrum", "kozhikode", "bengaluru", "chennai", "hyderabad", "pune_mumbai_ncr"}
+_REMOTE_SIGNAL_RE = re.compile(r"\b(remote|worldwide|anywhere|homeoffice|global|work from home|distributed|emea|apac)\b", re.I)
+_GLOBAL_REMOTE_RE = re.compile(r"\b(anywhere|worldwide|global|international|india|apac|asia)\b", re.I)
+_NA_LOCK_RE = re.compile(
+    r"\b(us|usa|u\.s\.|united states|canada|north america|americas|latam|latin america|"
+    r"brazil|mexico|colombia|argentina|chile|peru|"
+    r"california|new york|san francisco|seattle|austin|boston|chicago|florida|texas|hybrid)\b|"
+    r"\b(?:EST|PST|CST|MST|EDT|PDT|CDT|MDT)\b",
+    re.I,
+)
+_EU_LOCK_RE = re.compile(
+    r"\b(uk|united kingdom|england|london|ireland|dublin|germany|berlin|munich|"
+    r"france|paris|netherlands|amsterdam|utrecht|spain|madrid|barcelona|"
+    r"italy|poland|croatia|romania|portugal|switzerland|zurich|zürich|geneva|"
+    r"austria|belgium|sweden|norway|denmark|finland|czech|europe|eu only|uk only|"
+    r"ghana|nigeria|kenya|south africa|africa|bangladesh|vietnam|thailand|"
+    r"philippines|indonesia|malaysia|hong kong|china|japan|korea|taiwan)\b",
+    re.I,
+)
+_APAC_LOCK_RE = re.compile(r"\b(australia only|anz only|japan only|china only|korea only)\b", re.I)
+_PORTUGUESE_ONLY_RE = re.compile(r"\b(contratação|vaga|desenvolvedor|estágio|remoto|requisitos técnicos|conhecimentos esperados)\b", re.I)
+_TITLE_COUNTRY_LOCK_RE = re.compile(
+    r"\(\s*(?:usa|u\.s\.|us|canada|uk|europe|emea|latam|brazil|mexico|argentina|china|vietnam|thailand|philippines|ghana|germany|france|netherlands|poland)\s*\)|"
+    r"\b(?:brazil|mexico|latin america only|us only|u\.s\. only|europe timezone|eu timezone)\b",
+    re.I,
+)
+
+
+def matches_target_regions(
+    location: str,
+    description: str = "",
+    title: str = "",
+    regions: list[str] | None = None,
+    source: str = "",
+) -> bool:
+    """Verify a job actually matches the user's selected target regions (rejecting US/EU-locked roles under 'remote')."""
+    sel = {r for r in (regions or []) if r in REGION_DEFS}
+    if not sel:
+        return True
+    src = (source or "").strip().lower()
+    if src == "infopark" and "kochi" in sel:
+        return True
+    if src == "technopark" and "trivandrum" in sel:
+        return True
+    if src == "cyberpark" and "kozhikode" in sel:
+        return True
+
+    loc_low = (location or "").lower()
+    for reg in sel:
+        if reg == "remote":
+            continue
+        if any(re.search(r"(?<![a-z])" + re.escape(kw) + r"(?![a-z])", loc_low) for kw in REGION_DEFS[reg]["keywords"]):
+            return True
+
+    if sel & _INDIA_REGION_KEYS:
+        if re.search(r"\bindia\b", loc_low) and not re.search(r"\bindiana(?:polis)?\b", loc_low):
+            return True
+    if "uae_gulf" in sel and re.search(r"\b(uae|dubai|emirates|abu dhabi|sharjah|saudi|riyadh|qatar|doha|oman|muscat|bahrain|kuwait|gcc)\b", loc_low):
+        return True
+
+    if "remote" not in sel:
+        return False
+
+    loc_title = f"{location or ''} {title or ''}"
+    if not _REMOTE_SIGNAL_RE.search(loc_title):
+        return False
+
+    desc_head = (description or "")[:600]
+    if "north_america" not in sel:
+        if _US_ONLY_RE.search(f"{loc_title} {(description or '')[:1500]}"):
+            return False
+        if re.search(r"\b(work[- ]from[- ]office|onsite)\s*(?:in|\()\s*(?:nyc|sf|seattle|austin|boston|chicago|california|texas|new york|us|usa)", f"{loc_title} {desc_head}", re.I):
+            return False
+    if "remote" in sel and not ("europe_uk" in sel or "north_america" in sel):
+        if _TITLE_COUNTRY_LOCK_RE.search(loc_title):
+            return False
+        if _PORTUGUESE_ONLY_RE.search(f"{title or ''} {desc_head}"):
+            return False
+
+    has_global = bool(_GLOBAL_REMOTE_RE.search(loc_low))
+    if "north_america" not in sel:
+        if not has_global and _NA_LOCK_RE.search(loc_title):
+            return False
+    if "europe_uk" not in sel and not has_global and _EU_LOCK_RE.search(loc_title):
+        return False
+    if "apac" not in sel and _APAC_LOCK_RE.search(loc_title):
+        return False
+    return True
+
+
 def score_job(job: dict, skills: list[str], titles: list[str], exclude: list[str], locations: list[str], max_exp: int = 3):
     title = (job.get("title") or "").lower()
     text = f"{job.get('title', '')} {job.get('description', '')}"
     if any(x.lower() in title for x in exclude if x):
         return None, [], ""
+    if _NON_TECH_TITLE_RE.search(title):
+        return None, [], ""
+    if _NON_ENGLISH_OR_COUNTRY_LOCK_RE.search(title):
+        return None, [], ""
     loc = (job.get("location") or "").lower()
     if locations and loc and not any(l.lower() in loc for l in locations if l):
         return None, [], ""
+    wants_us = any(k in (l or "").lower() for l in (locations or []) for k in ("usa", "united states", "north america"))
+    if not wants_us and _US_ONLY_RE.search(text):
+        return None, [], ""
     matched = [s for s in skills if skill_pattern(s).search(text)]
     skill_part = min(1.0, len(matched) / max(1, min(len(skills), 8)))
-    title_part = 1.0 if any(t.lower() in title for t in titles if t) else 0.0
+    title_hits = False
+    for t in titles:
+        tl = (t or "").strip().lower()
+        if not tl:
+            continue
+        if tl in title or (tl == "software engineer" and "software developer" in title) or (tl == "software developer" and "software engineer" in title):
+            title_hits = True
+            break
+    title_part = 1.0 if title_hits else 0.0
     exp_yrs, exp_label = extract_experience(job)
     score = 100 * (0.65 * skill_part + 0.35 * title_part)
     if exp_yrs <= 2:
         score = min(100.0, score + 8.0)
     elif exp_yrs > max_exp:
-        score = max(0.0, score - 25.0)
+        score = max(0.0, score - (40.0 if max_exp <= 3 else 25.0))
     return round(score, 1), matched, exp_label
 
 
@@ -501,10 +650,27 @@ def _build_fit_reason(themes: list[str], ranked_skills: list[str], exp_label: st
     return " | ".join(parts)
 
 
+def _trim_bullet(text: str, limit: int = 170) -> str:
+    clean = re.sub(r"\s+", " ", (text or "").strip())
+    if len(clean) > limit:
+        cut = clean[:limit].rsplit(" ", 1)[0].strip()
+        clean = cut if len(cut) >= 40 else clean[:limit].strip()
+    clean = clean.rstrip(" ,;:-")
+    if clean and clean[-1] not in ".!?":
+        clean += "."
+    return clean
+
+
 def _availability_note(profile: UserProfile, job: dict) -> tuple[str, str, str]:
     custom = (profile.availability_note or "").strip()
     loc = (profile.location or "").strip()
     if custom:
+        if re.match(r"^(available|immediately\b|ready\b|open\b)", custom, re.I):
+            custom = f"I am {custom[0].lower()}{custom[1:]}"
+        elif custom[0].islower():
+            custom = f"{custom[0].upper()}{custom[1:]}"
+        if custom[-1] not in ".!?":
+            custom += "."
         return "Dear Hiring Team", custom, "Best regards"
     if loc:
         return (
@@ -523,8 +689,14 @@ def _build_subject(profile: UserProfile, job: dict, ranked_skills: list[str], gh
     name = (profile.full_name or "Applicant").strip()
     title = (job.get("title") or "Software Role").strip()
     company = (job.get("company") or "").strip()
-    top2 = " & ".join(ranked_skills[:2]) if ranked_skills else "Software Engineering"
-    top3 = ", ".join(ranked_skills[:3]) if ranked_skills else "Engineering"
+    comp_low = company.lower()
+    strong_skills = [
+        s for s in ranked_skills
+        if s.lower() not in _LOW_SIGNAL_SKILLS and s.lower() != comp_low and len(s) > 1
+    ]
+    subj_skills = strong_skills or [s for s in ranked_skills if s.lower() != comp_low]
+    top2 = " & ".join(subj_skills[:2]) if subj_skills else "Software Engineering"
+    top3 = ", ".join(subj_skills[:3]) if subj_skills else "Engineering"
     proj_name = gh_projects[0]["name"].replace("-", " ") if gh_projects else ""
 
     patterns = [
@@ -577,44 +749,44 @@ def _template_letter(profile: UserProfile, job: dict, matched: list[str], github
     lead_proj = proj_lines[0] if proj_lines else f"my recent work with {skills_str}"
 
     ctas = [
-        f"My resume is attached for your review. Would you be open to a brief conversation this week about how I can contribute to {co}?",
-        f"I have attached my resume and would welcome the chance to discuss the {title} opening with your team.",
-        f"Please find my resume attached — happy to walk through my relevant projects and background at your convenience.",
+        f"Resume attached — open to a quick 10-minute chat this week?",
+        f"My resume is attached; happy to walk through my code and background anytime.",
+        f"Resume attached — would love to connect if the {title} role is still open.",
     ]
     cta = rng.choice(ctas)
     archetype = (variation_seed % 4) if isinstance(variation_seed, int) else rng.randrange(4)
+    short_highlights = [_trim_bullet(h, 170) for h in picked_highlights[:2] if (h or "").strip()]
 
     if archetype == 0:
-        bullets = [f"- {h}" for h in picked_highlights] + [f"- GitHub: {pl}" for pl in proj_lines]
+        bullets = [f"- {h}" for h in short_highlights] + ([f"- GitHub: {proj_lines[0]}"] if proj_lines else [])
         bullets_txt = "\n".join(bullets)
         body_core = (
-            f"I came across {co}'s opening for {title} and wanted to reach out directly. "
-            f"My experience across {skills_str} aligns well with your focus on {theme_pair}.\n\n"
-            + (f"Relevant highlights:\n{bullets_txt}\n\n" if bullets_txt else f"{summary}\n\n")
+            f"Reaching out about the {title} role at {co}. I build production systems with {skills_str} ({theme_pair}).\n\n"
+            + (f"{bullets_txt}\n\n" if bullets_txt else f"{summary[:180]}\n\n")
             + f"{availability_line} {cta}"
         )
     elif archetype == 1:
         p2 = (
-            f"Recently, I worked on {theme_main} — including {picked_highlights[0]} "
-            if picked_highlights else f"Recently I've been focusing on {theme_main}. "
-        ) + (f"You can also review {lead_proj}." if proj_lines else "")
+            f"Recent work: {short_highlights[0]}."
+            if short_highlights else f"Focused recently on {theme_main}."
+        ) + (f" Repo: {lead_proj}." if proj_lines else "")
         body_core = (
-            f"As a {headline} working with {skills_str}, I'm excited about the {title} role at {co}.\n\n"
+            f"I'm a {headline} working with {skills_str} and interested in {title} at {co}.\n\n"
             f"{p2.strip()}\n\n{availability_line} {cta}"
         )
     elif archetype == 2:
-        numbered = "\n".join(f"{i + 1}. {item}" for i, item in enumerate(picked_highlights + [f"Code sample: {pl}" for pl in proj_lines[:1]]))
+        numbered = "\n".join(f"{i + 1}. {item}" for i, item in enumerate(short_highlights + ([f"Code: {proj_lines[0]}"] if proj_lines else [])))
         body_core = (
-            f"With {co} hiring for {title}, I wanted to share how my background in {top_pair} supports {theme_main}.\n\n"
-            + (f"{numbered}\n\n" if numbered else f"{summary}\n\n")
+            f"Saw {co} is hiring for {title} — my background in {top_pair} fits {theme_main}:\n\n"
+            + (f"{numbered}\n\n" if numbered else f"{summary[:180]}\n\n")
             + f"{availability_line} {cta}"
         )
     else:
-        proof = picked_highlights[0] if picked_highlights else summary
-        proj_ref = f" Code on GitHub: {gh_projects[0]['url']}." if gh_projects else ""
+        proof = short_highlights[0] if short_highlights else summary[:180]
+        proj_ref = f" ({gh_projects[0]['url']})" if gh_projects else ""
         body_core = (
-            f"Reaching out regarding {title} at {co}. I build solutions using {skills_str} — especially around {theme_main}.\n\n"
-            f"Quick highlight: {proof}{proj_ref}\n\n{availability_line} {cta}"
+            f"Applying for {title} at {co} — hands-on with {skills_str} for {theme_main}.\n\n"
+            f"Highlight: {proof}{proj_ref}\n\n{availability_line} {cta}"
         )
 
     links_list = _loads_list(profile.links_json)
@@ -662,9 +834,10 @@ def _ai_prompt(profile: UserProfile, job: dict, github_profile: dict | None) -> 
         f"Candidate headline: {profile.headline or 'Software Engineer'}\n"
         f"Availability: {avail_note}\n"
         f"STRICT RULES:\n"
-        f"1. Format cover_letter with clean double-newline (\\n\\n) paragraph breaks: Greeting, 2-3 short readable paragraphs (or 2 bullets), closing CTA + sign-off.\n"
-        f"2. Cite ONLY real experience, skills, and GitHub repos from RESUME and GITHUB REPOS below. Never invent skills.\n"
-        f"Return STRICT JSON with keys: subject (<=75 chars), fit_reason (<=20 words), cover_letter (120-180 words plain text).\n\n"
+        f"1. Keep cover_letter crisp and direct (75-115 words max): 1-sentence hook, 2 short proof bullets or a 2-sentence highlight matching the JD, and a 1-line CTA + sign-off. Avoid generic filler like 'I am writing to express my strong interest'.\n"
+        f"2. Format cover_letter with clean double-newline (\\n\\n) paragraph breaks.\n"
+        f"3. Cite ONLY real experience, skills, and GitHub repos from RESUME and GITHUB REPOS below. Never invent skills.\n"
+        f"Return STRICT JSON with keys: subject (<=70 chars), fit_reason (<=20 words), cover_letter (75-115 words plain text).\n\n"
         f"RESUME:\n{(profile.resume_text or profile.summary or '')[:4500]}\n\n"
         f"GITHUB REPOS:\n{gh_summary[:2500]}\n\n"
         f"JOB:\n{(job.get('description') or '')[:3500]}"

@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "PingHR Auto-Fill — Running Chrome Profile",
+  "version": "1.0.0",
+  "description": "Connects your running Chrome profile & logins directly with PingHR Manual Apply for 1-click form auto-fill and resume attachment.",
+  "permissions": ["storage", "activeTab", "scripting"],
+  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["pinghr_bridge.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://*/*", "http://*/*"],
+      "exclude_matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "js": ["autofill_content.js"],
+      "run_at": "document_idle",
+      "all_frames": true
+    }
+  ],
+  "action": {
+    "default_title": "PingHR Auto-Fill",
+    "default_popup": "popup.html"
+  }
+}

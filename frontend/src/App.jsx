@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  Activity, Briefcase, Crown, FileCheck2, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Settings, Sun, UserCheck,
+  Activity, Crown, ExternalLink, FileCheck2, FilePenLine, Kanban, LayoutDashboard, LogOut, MessageSquareHeart, Moon, Settings, Sun, UserCheck, Zap,
 } from 'lucide-react'
 import { apiFetch } from './api'
 import AuthPage from './components/AuthPage'
@@ -12,6 +12,7 @@ import JobsTab from './components/JobsTab'
 import PipelineTab from './components/PipelineTab'
 import AutopilotTab from './components/AutopilotTab'
 import AtsTab from './components/AtsTab'
+import ResumeEditorTab from './components/ResumeEditorTab'
 import FeedbackTab from './components/FeedbackTab'
 import ProfileTab from './components/ProfileTab'
 import SettingsTab from './components/SettingsTab'
@@ -150,12 +151,18 @@ export default function App() {
     ? (profile?.keys?.gemini_key_set ? 'Gemini API' : (profile?.keys?.anthropic_key_set ? 'Claude API' : (stats.ai_mode || 'Smart Resume+JD')))
     : 'Smart Resume+JD'
 
+  const actionCounts = stats.action_counts || {}
+  const autoApplyCount = actionCounts.auto_apply_queue ?? ((actionCounts.email_ready ?? 0) + (actionCounts.needs_probe ?? 0))
+  const manualApplyCount = actionCounts.manual_apply_queue ?? (actionCounts.auto_fill_ready ?? 0)
+
   const navItems = [
     { id: 'dashboard', label: 'Dashboard', icon: LayoutDashboard },
-    { id: 'jobs', label: 'Jobs & Outreach', icon: Briefcase, badge: stats.new ?? 0 },
+    { id: 'auto_apply', label: 'Auto Apply Jobs', icon: Zap, badge: autoApplyCount },
+    { id: 'manual_apply', label: 'Manual Apply Jobs', icon: ExternalLink, badge: manualApplyCount },
     { id: 'pipeline', label: 'Pipeline', icon: Kanban, badge: stats.applied_total ?? 0 },
     { id: 'autopilot', label: 'Autopilot & Radar', icon: Activity, badge: isPremium ? (stats.autopilot_running ? 'ON' : 'OFF') : 'PRO' },
     { id: 'ats', label: 'Resume ATS Check', icon: FileCheck2, badge: atsScore !== null ? `${atsScore}%` : 'Check' },
+    { id: 'resume_editor', label: 'Resume Editor', icon: FilePenLine, badge: atsScore !== null ? `${atsScore}%` : 'Edit' },
     { id: 'feedback', label: 'Feedback', icon: MessageSquareHeart },
     { id: 'profile', label: 'Profile & Resume', icon: UserCheck, badge: skillsCount },
     { id: 'settings', label: 'Settings & Keys', icon: Settings },
@@ -167,13 +174,18 @@ export default function App() {
   }
 
   function openJobFromDashboard(jobId) {
+    const target = jobsData.jobs.find((j) => j.id === jobId)
+    const isManual = target && target.status === 'new' && (
+      target.action_bucket === 'auto_fill_ready' || target.action_bucket === 'unreachable' || target.moved_from_failure
+    )
     setJobIntent({ jobId, statusFilter: null })
-    setTab('jobs')
+    setTab(isManual ? 'manual_apply' : 'auto_apply')
   }
 
   function openStatusFromDashboard(statusFilter) {
+    const isManualFilter = ['captcha', 'auto_fill_ready', 'manual_ready', 'manual_all_links', 'linkedin', 'external_ats', 'unreachable'].includes(statusFilter)
     setJobIntent({ jobId: null, statusFilter })
-    setTab('jobs')
+    setTab(isManualFilter ? 'manual_apply' : 'auto_apply')
   }
 
   return (
@@ -321,14 +333,36 @@ export default function App() {
             onOpenStatus={openStatusFromDashboard}
           />
         )}
-        {tab === 'jobs' && (
+        {tab === 'auto_apply' && (
           <JobsTab
+            key="auto-apply"
+            mode="auto"
             jobs={jobsData.jobs}
             regions={jobsData.regions}
             roles={jobsData.roles}
+            stats={stats}
             isPremium={isPremium}
             onRequestPremium={requestPremium}
             onReload={loadJobs}
+            onNavigateTab={setTab}
+            onNotify={notify}
+            initialJobId={jobIntent.jobId}
+            initialStatusFilter={jobIntent.statusFilter}
+            onConsumeIntent={() => setJobIntent({ jobId: null, statusFilter: null })}
+          />
+        )}
+        {tab === 'manual_apply' && (
+          <JobsTab
+            key="manual-apply"
+            mode="manual"
+            jobs={jobsData.jobs}
+            regions={jobsData.regions}
+            roles={jobsData.roles}
+            stats={stats}
+            isPremium={isPremium}
+            onRequestPremium={requestPremium}
+            onReload={loadJobs}
+            onNavigateTab={setTab}
             onNotify={notify}
             initialJobId={jobIntent.jobId}
             initialStatusFilter={jobIntent.statusFilter}
@@ -336,7 +370,7 @@ export default function App() {
           />
         )}
         {tab === 'pipeline' && (
-          <PipelineTab jobs={jobsData.jobs} onReload={loadJobs} onNotify={notify} />
+          <PipelineTab jobs={jobsData.jobs} stats={stats} onReload={loadJobs} onNotify={notify} onOpenJob={openJobFromDashboard} />
         )}
         {tab === 'autopilot' && (
           <AutopilotTab
@@ -359,6 +393,15 @@ export default function App() {
             onScoreChange={setAtsScore}
           />
         )}
+        {tab === 'resume_editor' && (
+          <ResumeEditorTab
+            profile={profile}
+            jobs={jobsData.jobs}
+            onReloadAll={loadAll}
+            onNotify={notify}
+            onScoreChange={setAtsScore}
+          />
+        )}
         {tab === 'feedback' && (
           <FeedbackTab
             user={user}
@@ -373,6 +416,7 @@ export default function App() {
             onReloadProfile={loadProfile}
             onReloadJobs={loadJobs}
             onNotify={notify}
+            onOpenResumeEditor={() => setTab('resume_editor')}
           />
         )}
         {tab === 'settings' && (

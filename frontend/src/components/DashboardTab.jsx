@@ -105,6 +105,8 @@ export default function DashboardTab({
   const recentReplies = stats?.recent_replies || []
   const ap = stats?.autopilot_summary || {}
   const radar = stats?.radar || []
+  const ac = stats?.action_counts || {}
+  const nar = stats?.not_applied_reasons || {}
 
   const dailyPct = Math.min(100, Math.round(((stats?.applied_today || 0) / Math.max(1, stats?.max_per_day || 25)) * 100))
 
@@ -182,6 +184,37 @@ export default function DashboardTab({
     }
   }
 
+  async function handleSendFollowUps() {
+    setBusy('followup')
+    try {
+      const res = await apiFetch('/api/outreach/follow-up-due', { method: 'POST', body: { limit: 5 } })
+      onNotify(
+        res.sent?.length
+          ? `Sent ${res.sent.length} polite 5-day follow-up(s)!`
+          : (res.errors?.length ? res.errors[0].error : 'No eligible follow-ups due right now.'),
+        res.sent?.length ? 'ok' : 'warn',
+      )
+      await onReloadAll()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleArchiveDead() {
+    setBusy('archive')
+    try {
+      const res = await apiFetch('/api/jobs/archive-unreachable', { method: 'POST' })
+      onNotify(`Archived ${res.archived} unreachable URL stub(s) out of your queue.`, 'ok')
+      await onReloadAll()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
   return (
     <div className="dash-stack">
       {/* Hero Action Bar */}
@@ -238,15 +271,143 @@ export default function DashboardTab({
         </div>
 
         <div className="card kpi-card" style={{ cursor: 'pointer' }} onClick={() => onNavigateTab('pipeline')}>
-          <div className="kpi-label">Recruiter Reply Rate</div>
+          <div className="kpi-label">Real Recruiter Replies</div>
           <div className="kpi-val">{stats?.reply_rate ?? 0}%</div>
-          <div className="kpi-sub">{stats?.replied ?? 0} replies · {stats?.waiting ?? 0} awaiting</div>
+          <div className="kpi-sub">
+            {stats?.replied ?? 0} real · {stats?.auto_acks ?? 0} auto-acks · {stats?.waiting ?? 0} waiting
+          </div>
         </div>
 
         <div className="card kpi-card" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('interview')}>
           <div className="kpi-label">Interviews &amp; Offers</div>
           <div className="kpi-val">{(stats?.interview ?? 0) + (stats?.offer ?? 0)}</div>
           <div className="kpi-sub">{stats?.interview ?? 0} interviews · {stats?.offer ?? 0} offers · {stats?.bounced ?? 0} bounced</div>
+        </div>
+      </section>
+
+      {/* Smart Action Center: Clear Plain-English Queue Breakdown */}
+      <section className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '1rem' }}>What Needs Your Attention Right Now</h3>
+            <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+              Clear breakdown of your {stats?.new ?? 0} queued jobs ({stats?.skipped ?? 0} archived/filtered out of {stats?.total ?? 0} matched)
+            </div>
+          </div>
+          <button type="button" className="btn sm" onClick={() => onOpenStatus('new')}>
+            Open Queue <ArrowRight size={13} />
+          </button>
+        </div>
+        <div className="checklist-grid">
+            <div className="check-tile">
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Auto Apply Ready: {ac.email_ready ?? 0}</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 2 }}>
+                {ac.email_ready_now ?? 0} send now · {ac.needs_probe ?? 0} discovering HR email
+              </div>
+            </div>
+            <button type="button" className="btn sm green" onClick={() => onOpenStatus('email_ready')}>
+              Open Auto Apply
+            </button>
+          </div>
+          <div className="check-tile">
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Manual Apply Queue: {ac.auto_fill_ready ?? 0}</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 2 }}>
+                LinkedIn, Workday, CAPTCHA, or external sites
+              </div>
+            </div>
+            <button type="button" className="btn sm amber" onClick={() => onOpenStatus('captcha')}>
+              Open Manual Apply
+            </button>
+          </div>
+          <div className="check-tile">
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>5d+ Follow-Ups Due: {ac.followup_due ?? 0}</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 2 }}>
+                Unanswered direct HR emails ready for 1 polite bump
+              </div>
+            </div>
+            <button type="button" className="btn sm primary" disabled={!!busy || !(ac.followup_due)} onClick={handleSendFollowUps}>
+              {busy === 'followup' ? 'Sending...' : 'Send Follow-Ups'}
+            </button>
+          </div>
+          <div className="check-tile">
+            <div>
+              <div style={{ fontWeight: 700, fontSize: '0.9rem' }}>Unreachable Links: {ac.unreachable ?? 0}</div>
+              <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 2 }}>
+                {ac.needs_probe ?? 0} pending discovery · dead stubs can be archived
+              </div>
+            </div>
+            <button type="button" className="btn sm" disabled={!!busy || !(ac.unreachable)} onClick={handleArchiveDead}>
+              {busy === 'archive' ? 'Archiving...' : 'Archive Dead'}
+            </button>
+          </div>
+        </div>
+      </section>
+
+      {/* Complete Job Disposition Breakdown */}
+      <section className="card">
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
+          <div>
+            <h3 style={{ margin: 0, fontSize: '1rem' }}>
+              All {stats?.total ?? 0} Matched Jobs — Applied vs Why Not Applied
+            </h3>
+            <div style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
+              Applied: <strong>{stats?.applied_total ?? 0}</strong> ({stats?.applied_auto ?? 0} Auto · {stats?.applied_manual ?? 0} Manual) ·
+              Pending: <strong>{stats?.new ?? 0}</strong> ({nar.pending_auto ?? 0} Auto · {nar.pending_manual ?? 0} Manual Portal) ·
+              Skipped / Filtered: <strong>{stats?.skipped ?? 0}</strong>
+            </div>
+          </div>
+          <button type="button" className="btn sm primary" onClick={() => onNavigateTab('pipeline')}>
+            Open Kanban Board <ArrowRight size={13} />
+          </button>
+        </div>
+        <div className="chip-grid">
+          <span className="pill high" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('applied')}>
+            Applied Auto: {stats?.applied_auto ?? 0}
+          </span>
+          <span className="pill warn" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('applied')}>
+            Applied Manual: {stats?.applied_manual ?? 0}
+          </span>
+          <span className="pill mid" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('email_ready')}>
+            Pending Auto-Apply: {nar.pending_auto ?? 0}
+          </span>
+          <span className="pill warn" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('captcha')}>
+            Manual Portal Queue: {nar.pending_manual ?? 0}
+          </span>
+          {((nar.bounced ?? 0) + (nar.moved_from_failure ?? 0)) > 0 && (
+            <span className="pill bounce" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('captcha')}>
+              Email Failures / Bounced→Manual: {(nar.bounced ?? 0) + (nar.moved_from_failure ?? 0)}
+            </span>
+          )}
+          <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+            Outside Regions (US/EU/LatAm): {nar.outside_regions ?? 0}
+          </span>
+          <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+            Experience &gt; Cap: {nar.experience_too_high ?? 0}
+          </span>
+          <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+            Low Match Score (&lt;Min): {nar.low_score ?? 0}
+          </span>
+          <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+            Dead Aggregator (No Link/Email): {nar.dead_no_link_or_email ?? 0}
+          </span>
+          {(nar.closed_posting ?? 0) > 0 && (
+            <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+              Closed Postings: {nar.closed_posting}
+            </span>
+          )}
+          {(nar.duplicate_cooldown ?? 0) > 0 && (
+            <span className="pill" style={{ cursor: 'pointer' }} onClick={() => onOpenStatus('skip')}>
+              Duplicate Cooldown (15d): {nar.duplicate_cooldown}
+            </span>
+          )}
+          {(nar.auto_cleaned ?? 0) > 0 && (
+            <span className="pill" title="Unapply-able skipped/failed jobs removed by 24h recheck (can still return if new HR email or ATS link appears)">
+              Auto-Cleaned (24h Recheck): {nar.auto_cleaned}
+            </span>
+          )}
         </div>
       </section>
 
@@ -298,8 +459,8 @@ export default function DashboardTab({
                 <button type="button" className="btn primary" disabled={!!busy} onClick={() => handleQuickFetch(false, false)}>
                   <RefreshCw size={14} /> {busy === 'fetch' ? 'Scanning...' : 'Find Live Jobs'}
                 </button>
-                <button type="button" className="btn" disabled={!!busy} onClick={() => onNavigateTab('jobs')}>
-                  Go to Jobs &amp; Partner Leads
+                <button type="button" className="btn" disabled={!!busy} onClick={() => onNavigateTab('auto_apply')}>
+                  Go to Auto Apply &amp; Partner Leads
                 </button>
                 <button type="button" className="btn" disabled={!!busy} onClick={() => handleQuickFetch(false, true)}>
                   Load Demo Jobs
