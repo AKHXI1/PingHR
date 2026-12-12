@@ -16,13 +16,15 @@ from backend.services.matcher import find_skills, get_profile_skills
 from backend.services.resume_builder import (
     ai_tailor_resume,
     draft_to_docx_bytes,
+    draft_to_latex,
     draft_to_pdf_bytes,
     draft_to_plain_text,
     normalize_draft,
+    parse_latex_to_draft,
     parse_resume_to_draft,
 )
 from backend.services.scraper import rescore_user_jobs
-from backend.services.storage import save_user_resume_file
+from backend.services.storage import save_user_resume_file, unpack_resume_blob
 
 router = APIRouter(prefix="/api/resume", tags=["resume"])
 
@@ -123,7 +125,20 @@ def get_resume_draft(current_user: User = Depends(get_current_user), db: Session
 def reimport_resume_draft(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     prof = _get_or_init_profile(db, current_user)
     custom_skills = json.loads(prof.custom_skills_json or "[]")
-    draft = parse_resume_to_draft(prof)
+    draft = None
+    if (prof.resume_filename or "").lower().endswith(".tex"):
+        raw_bytes = b""
+        if prof.resume_path and Path(prof.resume_path).exists():
+            try:
+                raw_bytes = Path(prof.resume_path).read_bytes()
+            except Exception:
+                raw_bytes = b""
+        if not raw_bytes and getattr(prof, "resume_blob", None):
+            raw_bytes = unpack_resume_blob(prof.resume_blob)
+        if raw_bytes:
+            draft = parse_latex_to_draft(raw_bytes.decode("utf-8", errors="replace"), profile=prof)
+    if draft is None:
+        draft = parse_resume_to_draft(prof)
     ats = _compute_ats(draft, custom_skills)
     return {"ok": True, "draft": draft, "ats": ats}
 
@@ -172,12 +187,15 @@ class ExportIn(BaseModel):
 def export_resume_file(payload: ExportIn, current_user: User = Depends(get_current_user)):
     draft = normalize_draft(payload.draft)
     fmt = (payload.format or "pdf").strip().lower()
-    if fmt not in ("pdf", "docx"):
-        raise HTTPException(status_code=400, detail="Unsupported export format. Choose 'pdf' or 'docx'.")
+    if fmt not in ("pdf", "docx", "tex"):
+        raise HTTPException(status_code=400, detail="Unsupported export format. Choose 'pdf', 'docx', or 'tex'.")
 
     if fmt == "pdf":
         raw = draft_to_pdf_bytes(draft)
         media_type = "application/pdf"
+    elif fmt == "tex":
+        raw = draft_to_latex(draft).encode("utf-8")
+        media_type = "application/x-tex; charset=utf-8"
     else:
         raw = draft_to_docx_bytes(draft)
         media_type = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
@@ -188,6 +206,41 @@ def export_resume_file(payload: ExportIn, current_user: User = Depends(get_curre
         media_type=media_type,
         headers={"Content-Disposition": f'attachment; filename="{fname}"'},
     )
+
+
+class LatexFromDraftIn(BaseModel):
+    draft: dict
+
+
+@router.post("/latex/from-draft")
+def convert_draft_to_latex(payload: LatexFromDraftIn, current_user: User = Depends(get_current_user)):
+    draft = normalize_draft(payload.draft)
+    return {"ok": True, "latex": draft_to_latex(draft)}
+
+
+class LatexToDraftIn(BaseModel):
+    latex: str
+    job_description: str = ""
+    user_job_id: int | None = None
+
+
+@router.post("/latex/to-draft")
+def parse_latex_source_to_draft(payload: LatexToDraftIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tex = (payload.latex or "").strip()
+    if not tex:
+        raise HTTPException(status_code=400, detail="Paste LaTeX (.tex) code first.")
+    prof = _get_or_init_profile(db, current_user)
+    draft = parse_latex_to_draft(tex, profile=prof)
+    jd_text, _, _ = _resolve_jd(db, current_user.id, payload.user_job_id, payload.job_description)
+    custom_skills = json.loads(prof.custom_skills_json or "[]")
+    ats = analyze_resume_ats(
+        resume_text=draft_to_plain_text(draft).strip() or " ",
+        filename="resume.tex",
+        raw_bytes=tex.encode("utf-8", errors="replace"),
+        job_description=jd_text,
+        custom_skills=custom_skills,
+    ) if draft_to_plain_text(draft).strip() else None
+    return {"ok": True, "draft": draft, "ats": ats}
 
 
 class PublishIn(BaseModel):

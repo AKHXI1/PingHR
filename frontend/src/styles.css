@@ -663,16 +663,25 @@ body.light .pill.pro { color: #92400e; }
 .resume-paper.tpl-classic {
   font-family: Georgia, "Times New Roman", serif;
 }
-.resume-paper.tpl-classic .rp-header { text-align: center; }
+.resume-paper.tpl-latex {
+  font-family: "Times New Roman", Times, Georgia, serif;
+  padding: 24px 28px;
+  font-size: 11.4px;
+  line-height: 1.32;
+}
+.resume-paper.tpl-classic .rp-header,
+.resume-paper.tpl-latex .rp-header { text-align: center; }
 .resume-paper .rp-header {
   padding-bottom: 10px;
   margin-bottom: 12px;
   border-bottom: 1.5px solid var(--paper-accent, #1e3a8a);
 }
 .resume-paper.tpl-classic .rp-header,
-.resume-paper.tpl-minimal .rp-header {
-  border-bottom: 1px solid #94a3b8;
+.resume-paper.tpl-minimal .rp-header,
+.resume-paper.tpl-latex .rp-header {
+  border-bottom: 1px solid #1e293b;
 }
+.resume-paper.tpl-latex .rp-header { padding-bottom: 7px; margin-bottom: 9px; }
 .resume-paper .rp-name {
   font-size: 22px;
   font-weight: 800;
@@ -680,16 +689,19 @@ body.light .pill.pro { color: #92400e; }
   color: var(--paper-accent, #1e3a8a);
 }
 .resume-paper.tpl-classic .rp-name,
-.resume-paper.tpl-minimal .rp-name {
+.resume-paper.tpl-minimal .rp-name,
+.resume-paper.tpl-latex .rp-name {
   color: #0f172a;
 }
+.resume-paper.tpl-latex .rp-name { font-size: 20px; letter-spacing: 0.02em; text-transform: uppercase; }
 .resume-paper .rp-headline {
   font-size: 12.5px;
   font-weight: 600;
   color: #475569;
   margin-top: 2px;
 }
-.resume-paper.tpl-classic .rp-headline { font-style: italic; font-weight: 400; }
+.resume-paper.tpl-classic .rp-headline,
+.resume-paper.tpl-latex .rp-headline { font-style: italic; font-weight: 400; }
 .resume-paper .rp-contact {
   font-size: 10.8px;
   color: #475569;
@@ -697,6 +709,7 @@ body.light .pill.pro { color: #92400e; }
   word-break: break-word;
 }
 .resume-paper .rp-section { margin-top: 12px; }
+.resume-paper.tpl-latex .rp-section { margin-top: 9px; }
 .resume-paper .rp-sec-title {
   font-size: 11px;
   font-weight: 800;
@@ -706,6 +719,12 @@ body.light .pill.pro { color: #92400e; }
   border-bottom: 1px solid #cbd5e1;
   padding-bottom: 2px;
   margin-bottom: 6px;
+}
+.resume-paper.tpl-latex .rp-sec-title {
+  color: #0f172a;
+  border-bottom: 1px solid #0f172a;
+  letter-spacing: 0.05em;
+  margin-bottom: 4px;
 }
 .resume-paper.tpl-minimal .rp-sec-title {
   color: #0f172a;

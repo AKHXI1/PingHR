@@ -98,10 +98,10 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
             <label className="field-label">Resume to Check</label>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', marginBottom: 8 }}>
               <label className="btn" style={{ cursor: 'pointer' }}>
-                <FileUp size={14} /> {draftFile ? draftFile.name : 'Test Another Resume (.pdf/.docx/.txt)'}
+                <FileUp size={14} /> {draftFile ? draftFile.name : 'Test Another Resume (.pdf/.docx/.tex/.txt)'}
                 <input
                   type="file"
-                  accept=".pdf,.docx,.txt,.md"
+                  accept=".pdf,.docx,.tex,.txt,.md"
                   style={{ display: 'none' }}
                   onChange={(e) => setDraftFile(e.target.files?.[0] || null)}
                 />
@@ -167,6 +167,82 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
 
       {report && (
         <>
+          {/* Step 1: ATS-Friendly Alignment & Date Pre-Check Gate */}
+          <div className={`banner ${report.ats_friendly === false ? 'err' : 'ok'}`} style={{ display: 'grid', gap: 6 }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <strong style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                {report.ats_friendly === false
+                  ? <><XCircle size={16} /> ATS-FRIENDLY GATE BLOCKED — Fix Alignment, Dates, or Structure First</>
+                  : <><CheckCircle2 size={16} /> ATS-FRIENDLY VERIFIED — Layout, Alignment, Dates &amp; Headings Parsed Cleanly</>}
+              </strong>
+              <span className={`pill ${report.ats_friendly === false ? 'bounce' : 'high'}`}>
+                {report.extracted_summary?.layout_mode || 'Single-column linear'} · {report.extracted_summary?.source_format || '.pdf'}
+              </span>
+            </div>
+            {report.ats_friendly === false && Array.isArray(report.gate_blockers) && report.gate_blockers.length > 0 && (
+              <ul style={{ margin: '2px 0 0', paddingLeft: 18, fontSize: '0.82rem', display: 'grid', gap: 3 }}>
+                {report.gate_blockers.map((blk, i) => <li key={i}>{blk}</li>)}
+              </ul>
+            )}
+            {report.jd_match_blocked && (
+              <div style={{ fontSize: '0.8rem', fontWeight: 600 }}>
+                Score &amp; Job Fit percentage are capped until the format/date blockers above are fixed.
+              </div>
+            )}
+          </div>
+
+          {/* Fetched Resume Data Verification */}
+          {report.extracted_summary && (
+            <div className="card" style={{ display: 'grid', gap: 10 }}>
+              <h4 style={{ margin: 0, fontSize: '0.94rem' }}>What PingHR Fetched from Your Resume</h4>
+              <div className="grid-2" style={{ fontSize: '0.82rem' }}>
+                <div style={{ display: 'grid', gap: 6 }}>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Emails fetched: </span>
+                    {report.extracted_summary.emails?.length
+                      ? report.extracted_summary.emails.map((e) => <span key={e} className="pill high" style={{ marginRight: 4 }}>{e}</span>)
+                      : <span className="pill bounce">None found</span>}
+                  </div>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Phone: </span>
+                    {report.extracted_summary.phones?.length
+                      ? report.extracted_summary.phones.map((p) => <span key={p} className="pill mid" style={{ marginRight: 4 }}>{p}</span>)
+                      : <span className="pill warn">Not detected</span>}
+                  </div>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Headings parsed: </span>
+                    {report.extracted_summary.headings_found?.length
+                      ? report.extracted_summary.headings_found.map((h) => <span key={h} className="pill high" style={{ marginRight: 4 }}>{h}</span>)
+                      : <span className="pill warn">No standard headings</span>}
+                    {report.extracted_summary.headings_missing?.map((h) => (
+                      <span key={h} className="pill warn" style={{ marginRight: 4 }}>Missing: {h}</span>
+                    ))}
+                  </div>
+                </div>
+                <div style={{ display: 'grid', gap: 6 }}>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Timeline dates parsed: </span>
+                    {report.extracted_summary.date_ranges?.length
+                      ? report.extracted_summary.date_ranges.map((d) => <span key={d} className="pill mid" style={{ marginRight: 4 }}>{d}</span>)
+                      : <span className="pill bounce">No timeline date ranges detected</span>}
+                  </div>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Links extracted: </span>
+                    {report.extracted_summary.links?.length
+                      ? report.extracted_summary.links.map((lk) => <span key={lk} className="pill" style={{ marginRight: 4, wordBreak: 'break-all' }}>{lk}</span>)
+                      : <span style={{ color: 'var(--muted)' }}>None detected</span>}
+                  </div>
+                  <div>
+                    <span style={{ color: 'var(--muted)' }}>Skills fetched ({report.extracted_summary.skills_count || 0}): </span>
+                    {report.extracted_summary.skills_preview?.slice(0, 12).map((sk) => (
+                      <span key={sk} className="pill high" style={{ marginRight: 4, marginTop: 2 }}>{sk}</span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
           {/* Score & Category Breakdown */}
           <div className="ats-score-grid">
             <div className="card ats-gauge-card">
@@ -213,8 +289,11 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
               })}
               {report.jd_match && (
                 <div style={{ display: 'grid', gap: 4 }}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.84rem' }}>
-                    <span>JD Keyword Alignment {result?.matched_job_title ? `(${result.matched_job_title})` : ''}</span>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.84rem', gap: 8, flexWrap: 'wrap' }}>
+                    <span>
+                      JD Keyword Alignment {result?.matched_job_title ? `(${result.matched_job_title})` : ''}
+                      {report.jd_match_blocked ? ' (Fix ATS Gate First)' : ''}
+                    </span>
                     <strong>{report.jd_match.score}% ({report.jd_match.matched_keywords.length}/{report.jd_match.total_keywords})</strong>
                   </div>
                   <div className="funnel-track">

@@ -17,7 +17,11 @@ const APPS_SCRIPT_SNIPPET = `function doPost(e) {
       .setMimeType(ContentService.MimeType.JSON);
   }
   var opts = { name: data.sender_name || 'Applicant' };
-  if (data.attachment_b64 && data.attachment_name) {
+  if (Array.isArray(data.attachments) && data.attachments.length) {
+    opts.attachments = data.attachments.map(function(att) {
+      return Utilities.newBlob(Utilities.base64Decode(att.content_b64), att.mime || 'application/pdf', att.name || 'attachment.pdf');
+    });
+  } else if (data.attachment_b64 && data.attachment_name) {
     var bytes = Utilities.base64Decode(data.attachment_b64);
     opts.attachments = [Utilities.newBlob(bytes, data.attachment_mime || 'application/pdf', data.attachment_name)];
   }
@@ -46,6 +50,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [aiProvider, setAiProvider] = useState('auto')
   const [verifyMx, setVerifyMx] = useState(true)
   const [dedupeDomain, setDedupeDomain] = useState(true)
+  const [attachCoverLetterPdf, setAttachCoverLetterPdf] = useState(true)
 
   const [smtpPassword, setSmtpPassword] = useState('')
   const [gmailBridgeUrl, setGmailBridgeUrl] = useState('')
@@ -80,6 +85,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
     setAiProvider(profile.ai?.provider || 'auto')
     setVerifyMx(profile.safety?.verify_mx ?? true)
     setDedupeDomain(profile.safety?.dedupe_domain ?? true)
+    setAttachCoverLetterPdf(profile.apply?.attach_cover_letter_pdf ?? true)
   }, [profile])
 
   async function savePreferences(rescore = false) {
@@ -108,6 +114,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           apply: {
             max_per_day: Number(maxPerDay),
             email_provider: emailProvider,
+            attach_cover_letter_pdf: attachCoverLetterPdf,
             smtp_host: smtpHost,
             smtp_port: Number(smtpPort),
             smtp_user: smtpUser,
@@ -311,7 +318,8 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           </div>
         </div>
 
-        <div style={{ display: 'flex', gap: 16, marginBottom: 14, fontSize: '0.86rem' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 14, fontSize: '0.86rem' }}>
+          <label><input type="checkbox" checked={attachCoverLetterPdf} onChange={(e) => setAttachCoverLetterPdf(e.target.checked)} /> Attach tailored Cover Letter PDF (with Resume)</label>
           <label><input type="checkbox" checked={verifyMx} onChange={(e) => setVerifyMx(e.target.checked)} /> Verify DNS MX before sending</label>
           <label><input type="checkbox" checked={dedupeDomain} onChange={(e) => setDedupeDomain(e.target.checked)} /> Dedupe company domains</label>
         </div>

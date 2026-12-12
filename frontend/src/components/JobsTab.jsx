@@ -1578,14 +1578,81 @@ export default function JobsTab({
               </div>
 
               <div className="field">
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 5 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 5 }}>
                   <label className="field-label" style={{ marginBottom: 0 }}>Tailored Cover Letter / Pitch</label>
-                  <button type="button" className="btn sm" onClick={() => copyField('Cover Letter', letter)}>
-                    <Copy size={11} /> Copy Letter
-                  </button>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="btn sm"
+                      onClick={async () => {
+                        try {
+                          const resp = await fetch(`/api/jobs/${detail.id}/cover-letter.pdf`, { credentials: 'include' })
+                          if (!resp.ok) throw new Error(`Download failed (${resp.status})`)
+                          const blob = await resp.blob()
+                          const cd = resp.headers.get('content-disposition') || ''
+                          const m = cd.match(/filename="([^"]+)"/)
+                          const url = URL.createObjectURL(blob)
+                          const a = document.createElement('a')
+                          a.href = url
+                          a.download = m ? m[1] : 'Cover_Letter.pdf'
+                          document.body.appendChild(a)
+                          a.click()
+                          a.remove()
+                          URL.revokeObjectURL(url)
+                          onNotify('Downloaded Cover Letter PDF', 'ok')
+                        } catch (e) {
+                          onNotify(e.message, 'err')
+                        }
+                      }}
+                      title="Download tailored Cover Letter as PDF (auto-attached when applying)"
+                    >
+                      <Download size={11} /> Cover Letter PDF
+                    </button>
+                    <button type="button" className="btn sm" onClick={() => copyField('Cover Letter', letter)}>
+                      <Copy size={11} /> Copy Letter
+                    </button>
+                  </div>
                 </div>
                 <textarea className="input" rows={isManual ? 8 : 11} value={letter} onChange={(e) => setLetter(e.target.value)} />
               </div>
+
+              {detail.recruiter_dm && (
+                <div
+                  style={{
+                    marginBottom: 14,
+                    padding: '10px 12px',
+                    borderRadius: 10,
+                    background: 'var(--input-bg)',
+                    border: '1px solid var(--border)',
+                    display: 'grid',
+                    gap: 8,
+                  }}
+                >
+                  <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                    <span style={{ fontSize: '0.8rem', fontWeight: 700, color: 'var(--accent-2)' }}>
+                      Referral &amp; Hiring Manager Booster
+                    </span>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                      <button type="button" className="btn sm" onClick={() => copyField('Hiring Manager DM', detail.recruiter_dm)}>
+                        <Copy size={11} /> Copy Warm HR DM
+                      </button>
+                      {detail.linkedin_search_url && (
+                        <a
+                          className="btn sm"
+                          href={detail.linkedin_search_url}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                        >
+                          <ExternalLink size={11} /> Find Hiring Manager
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                  <div style={{ fontSize: '0.8rem', color: 'var(--muted)', lineHeight: 1.45 }}>
+                    {detail.recruiter_dm}
+                  </div>
+                </div>
+              )}
 
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginBottom: 14 }}>
                 {!isManual && (

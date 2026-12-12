@@ -178,6 +178,7 @@ class UserProfile(Base):
 
     max_per_day = Column(Integer, default=25, nullable=False)
     email_provider = Column(String(30), default="auto", nullable=False)
+    attach_cover_letter_pdf = Column(Boolean, default=True, nullable=False)
     smtp_host = Column(String(150), default="smtp.gmail.com", nullable=False)
     smtp_port = Column(Integer, default=465, nullable=False)
     smtp_user = Column(String(255), default="", nullable=False)

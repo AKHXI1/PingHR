@@ -1062,6 +1062,86 @@ def main():
         rep_mismatch = _analyze_ats(messy_resume, "messy.txt", job_description="Looking for React, TypeScript, Kubernetes, AWS, Docker, CI/CD engineer.")
         assert rep_mismatch["jd_match"]["score"] < 30 and rep_mismatch["overall_score"] < 65, rep_mismatch
 
+        # 7o. Overleaf LaTeX reverse engineering, ATS-Friendly Gate, Cover Letter PDF & multi-attachment send
+        from backend.services.resume_builder import cover_letter_to_pdf_bytes, draft_to_latex, parse_latex_to_draft
+        sample_tex = draft_to_latex({**edited_draft, "template": "latex"})
+        assert "\\resumeSubheading" in sample_tex and "\\usepackage[none]{hyphenat}" in sample_tex
+        parsed_tex_draft = parse_latex_to_draft(sample_tex)
+        assert parsed_tex_draft["template"] == "latex"
+        assert parsed_tex_draft["personal"]["full_name"] == "Alice Python"
+        assert parsed_tex_draft["personal"]["email"] == "alice@example.com"
+        assert len(parsed_tex_draft["experience"]) >= 1 and parsed_tex_draft["experience"][0]["company"] == "Acme Cloud"
+        assert len(parsed_tex_draft["projects"]) >= 1 and parsed_tex_draft["projects"][0]["name"] == "PingHR Engine"
+        latex_text = extract_resume_text(sample_tex.encode("utf-8"), "resume.tex")
+        assert "Alice Python" in latex_text and "Acme Cloud" in latex_text
+        rep_latex = _analyze_ats(latex_text, "resume.tex", raw_bytes=sample_tex.encode("utf-8"), job_description="Looking for Python FastAPI Docker engineer")
+        assert rep_latex["ats_friendly"] is True and not rep_latex["gate_blockers"]
+        assert "alice@example.com" in rep_latex["extracted_summary"]["emails"]
+        assert len(rep_latex["extracted_summary"]["date_ranges"]) >= 1
+
+        # Scanned/unstructured resume must be blocked by the ATS-Friendly gate
+        rep_blocked = _analyze_ats("Too short without email or sections", "scanned.pdf")
+        assert rep_blocked["ats_friendly"] is False and len(rep_blocked["gate_blockers"]) >= 2 and rep_blocked["overall_score"] <= 59
+
+        # API roundtrip for .tex export + /latex/from-draft + /latex/to-draft + latex PDF template
+        st_lt, lt_res = alice.req("POST", "/api/resume/latex/from-draft", {"draft": {**edited_draft, "template": "latex"}})
+        assert st_lt == 200 and "\\section{Experience}" in lt_res["latex"]
+        st_lp, lp_res = alice.req("POST", "/api/resume/latex/to-draft", {"latex": lt_res["latex"]})
+        assert st_lp == 200 and lp_res["draft"]["template"] == "latex" and lp_res["ats"]["ats_friendly"] is True
+        latex_pdf = draft_to_pdf_bytes({**edited_draft, "template": "latex"})
+        assert latex_pdf.startswith(b"%PDF-1.4") and "Alice Python" in extract_resume_text(latex_pdf, "resume.pdf")
+        st_ex_tex, ex_tex_body = alice.req("POST", "/api/resume/export", {"draft": edited_draft, "format": "tex"})
+        assert st_ex_tex == 200 and "\\documentclass" in str(ex_tex_body)
+
+        # Cover Letter PDF generator + endpoint + multi-attachment Brevo payload check
+        prof_sample = SimpleNamespace(full_name="Alice Python", contact_email="alice@example.com", phone="+1 555 234 5678", location="Remote", headline="Backend Engineer", links_json='["https://github.com/alicepython"]')
+        cl_pdf = cover_letter_to_pdf_bytes(prof_sample, "Python Engineer", "Acme Corp", "Dear Hiring Team,\n\nI built FastAPI services.\n\nBest,\nAlice")
+        assert cl_pdf.startswith(b"%PDF-1.4") and "Acme Corp" in extract_resume_text(cl_pdf, "cover_letter.pdf")
+
+        # Job detail should expose recruiter_dm, linkedin_search_url & downloadable /cover-letter.pdf
+        if jobs_a.get("jobs"):
+            jid_test = jobs_a["jobs"][0]["id"]
+            st_jd, jd_detail = alice.req("GET", f"/api/jobs/{jid_test}")
+            assert st_jd == 200 and jd_detail.get("recruiter_dm") and "linkedin.com" in (jd_detail.get("linkedin_search_url") or "")
+            with alice.opener.open(f"{alice.base_url}/api/jobs/{jid_test}/cover-letter.pdf", timeout=15) as cl_resp:
+                assert cl_resp.status == 200 and cl_resp.read().startswith(b"%PDF-1.4")
+
+        # Verify send_user_email attaches both Resume and Cover_Letter PDF cleanly (Gmail Bridge + Brevo)
+        from unittest.mock import patch as _mock_patch
+        from backend.database import SessionLocal as _SL
+        from backend.models import UserProfile as _UP
+        from backend.services.outreach import send_user_email as _send_user_email
+        with _SL() as sdb2:
+            prof_s = sdb2.query(_UP).filter(_UP.resume_text != "").first()
+            assert prof_s is not None
+            captured_payloads = []
+            def _fake_https(url, headers, payload=None):
+                captured_payloads.append((url, payload))
+                return {"ok": True, "messageId": "<multi@test>"}
+            with _mock_patch("backend.services.outreach._https_email_request", side_effect=_fake_https):
+                # 1) Gmail Bridge multi-attachment + backward-compat single attachment fields
+                prof_s.email_provider = "gmail_bridge"
+                _send_user_email(
+                    sdb2, prof_s.user_id, prof_s,
+                    {"gmail_bridge_url": "https://script.google.com/macros/s/demo/exec"},
+                    "hr@testcorp.com", "Backend Engineer",
+                    "Hello HR,\n\nPlease find my resume and cover letter attached.",
+                    extra_attachments=[(cl_pdf, "Cover_Letter_TestCorp.pdf", "pdf")],
+                )
+                # 2) Brevo multi-attachment
+                prof_s.email_provider = "brevo"
+                _send_user_email(
+                    sdb2, prof_s.user_id, prof_s, {"brevo_api_key": "fake-brevo"}, "hr@testcorp.com", "Backend Engineer",
+                    "Hello HR,\n\nPlease find my resume and cover letter attached.",
+                    extra_attachments=[(cl_pdf, "Cover_Letter_TestCorp.pdf", "pdf")],
+                )
+            assert len(captured_payloads) == 2
+            gb_payload = captured_payloads[0][1]
+            br_payload = captured_payloads[1][1]
+            assert len(gb_payload["attachments"]) == 2 and gb_payload["attachments"][1]["name"] == "Cover_Letter_TestCorp.pdf"
+            assert gb_payload["attachment_name"] == gb_payload["attachments"][0]["name"]
+            assert len(br_payload["attachment"]) == 2 and br_payload["attachment"][1]["name"] == "Cover_Letter_TestCorp.pdf"
+
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
         assert st == 200

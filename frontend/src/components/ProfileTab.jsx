@@ -251,7 +251,7 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, alignItems: 'center', marginBottom: 12 }}>
             <label className="btn primary" style={{ cursor: 'pointer' }}>
               <FileUp size={14} /> {busy === 'upload' ? 'Parsing...' : 'Upload New Resume'}
-              <input type="file" accept=".pdf,.docx,.txt,.md" style={{ display: 'none' }} onChange={(e) => handleUpload(e.target.files?.[0])} />
+              <input type="file" accept=".pdf,.docx,.tex,.txt,.md" style={{ display: 'none' }} onChange={(e) => handleUpload(e.target.files?.[0])} />
             </label>
             {onOpenResumeEditor && (
               <button type="button" className="btn" onClick={onOpenResumeEditor}>

@@ -124,12 +124,194 @@ def strip_html(s: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
+def read_latex_group(src: str, idx: int) -> tuple[str, int] | None:
+    """Read a balanced `{...}` group from `src` starting at or after `idx`."""
+    n = len(src)
+    while idx < n and src[idx] in " \t\r\n":
+        idx += 1
+    if idx >= n or src[idx] != "{":
+        return None
+    depth = 1
+    start = idx + 1
+    i = start
+    while i < n and depth > 0:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return src[start:i], i + 1
+        i += 1
+    return None
+
+
+def read_latex_args(src: str, idx: int, count: int) -> tuple[list[str], int] | None:
+    """Read `count` consecutive balanced `{...}` arguments starting at `idx`."""
+    args: list[str] = []
+    cur = idx
+    for _ in range(count):
+        grp = read_latex_group(src, cur)
+        if not grp:
+            return None
+        args.append(grp[0])
+        cur = grp[1]
+    return args, cur
+
+
+def _strip_latex_body(src: str) -> str:
+    """Convert Overleaf/LaTeX macro markup inside document body into clean readable text."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    multi_macros = {
+        "href": 2,
+        "resumeSubheading": 4,
+        "resumeProjectHeading": 2,
+        "resumeItem": 1,
+        "resumeSubItem": 1,
+        "section": 1,
+        "subsection": 1,
+        "textbf": 1,
+        "textit": 1,
+        "emph": 1,
+        "underline": 1,
+        "texttt": 1,
+        "textrm": 1,
+        "textsf": 1,
+        "textsc": 1,
+        "mbox": 1,
+    }
+    skip_one_arg = {
+        "vspace", "hspace", "input", "usepackage", "documentclass",
+        "begin", "end", "pagestyle", "geometry", "setlength", "addtolength",
+    }
+
+    while i < n:
+        if src[i] == "\\":
+            if i + 1 < n and src[i + 1] in "&%$_#{}~":
+                sym = src[i + 1]
+                out.append(" " if sym == "~" else sym)
+                i += 2
+                continue
+            if i + 1 < n and src[i + 1] == "\\":
+                j = i + 2
+                if j < n and src[j] == "[":
+                    end_br = src.find("]", j)
+                    if end_br != -1 and end_br - j < 20:
+                        j = end_br + 1
+                out.append("\n")
+                i = j
+                continue
+            m = re.match(r"\\([A-Za-z]+)\*?", src[i:])
+            if m:
+                cmd = m.group(1)
+                after = i + len(m.group(0))
+                opt_after = after
+                if opt_after < n and src[opt_after] == "[":
+                    end_opt = src.find("]", opt_after)
+                    if end_opt != -1 and end_opt - opt_after < 60:
+                        opt_after = end_opt + 1
+
+                if cmd in multi_macros:
+                    parsed = read_latex_args(src, opt_after, multi_macros[cmd])
+                    if parsed:
+                        raw_args, next_idx = parsed
+                        args = [_strip_latex_body(a).strip() for a in raw_args]
+                        if cmd == "href":
+                            url, lbl = args[0], args[1]
+                            if url.lower().startswith("mailto:"):
+                                mail = url[7:].strip()
+                                out.append(lbl if "@" in lbl else mail)
+                            elif ("linkedin.com" in url.lower() or "github.com" in url.lower()) and "." not in lbl:
+                                out.append(url)
+                            else:
+                                out.append(lbl or url)
+                        elif cmd == "resumeSubheading":
+                            title, dates, org, loc = args
+                            left = " — ".join(p for p in (title, org) if p)
+                            meta = " | ".join(p for p in (dates, loc) if p)
+                            line = " | ".join(p for p in (left, meta) if p)
+                            out.append(f"\n{line}\n")
+                        elif cmd == "resumeProjectHeading":
+                            title_tech, dates = args
+                            line = " | ".join(p for p in (title_tech, dates) if p)
+                            out.append(f"\n{line}\n")
+                        elif cmd in ("resumeItem", "resumeSubItem"):
+                            if args[0]:
+                                out.append(f"\n• {args[0]}\n")
+                        elif cmd == "section":
+                            if args[0]:
+                                out.append(f"\n\n{args[0].upper()}\n")
+                        elif cmd == "subsection":
+                            if args[0]:
+                                out.append(f"\n{args[0]}\n")
+                        else:
+                            out.append(args[0])
+                        i = next_idx
+                        continue
+
+                if cmd in skip_one_arg:
+                    grp = read_latex_group(src, opt_after)
+                    if grp:
+                        i = grp[1]
+                        continue
+                if cmd == "item":
+                    out.append("\n• ")
+                    i = opt_after
+                    continue
+                if cmd in ("textbar", "vert"):
+                    out.append(" | ")
+                    i = after
+                    continue
+                i = after
+                continue
+        ch = src[i]
+        if ch in "{}":
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def latex_to_plain_text(tex: str) -> str:
+    """Strip Overleaf/LaTeX markup into clean plain text for ATS extraction and matching."""
+    raw = (tex or "").replace("\r\n", "\n")
+    no_comments = re.sub(r"(?<!\\)%[^\n]*", "", raw)
+    m_doc = re.search(r"\\begin\{document\}(.*?)(?:\\end\{document\}|\Z)", no_comments, re.S)
+    body = m_doc.group(1) if m_doc else no_comments
+    if not m_doc:
+        body = "\n".join(
+            ln for ln in body.splitlines()
+            if not re.match(
+                r"^\s*\\(?:documentclass|usepackage|newcommand|renewcommand|pagestyle|setlength|addtolength|geometry|titleformat|pdfgentounicode)\b",
+                ln,
+            )
+        )
+    body = body.replace("$|$", " | ").replace("~", " ").replace("---", "–").replace("--", "–")
+    plain = _strip_latex_body(body)
+    cleaned_lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in plain.splitlines()]
+    text = "\n".join(cleaned_lines)
+    return re.sub(r"\n{3,}", "\n\n", text).strip()
+
+
 def extract_resume_text(path_or_bytes, filename: str = "") -> str:
     ext = Path(filename or str(path_or_bytes)).suffix.lower()
     if ext in (".txt", ".md"):
         if isinstance(path_or_bytes, (bytes, bytearray)):
             return bytes(path_or_bytes).decode("utf-8", errors="replace")
         return Path(path_or_bytes).read_text(encoding="utf-8", errors="replace")
+    if ext == ".tex":
+        raw_tex = (
+            bytes(path_or_bytes).decode("utf-8", errors="replace")
+            if isinstance(path_or_bytes, (bytes, bytearray))
+            else Path(path_or_bytes).read_text(encoding="utf-8", errors="replace")
+        )
+        return latex_to_plain_text(raw_tex)
     if ext == ".pdf":
         from pypdf import PdfReader
         import io
@@ -140,7 +322,7 @@ def extract_resume_text(path_or_bytes, filename: str = "") -> str:
         import io
         src = io.BytesIO(path_or_bytes) if isinstance(path_or_bytes, (bytes, bytearray)) else str(path_or_bytes)
         return "\n".join(par.text for par in docx.Document(src).paragraphs)
-    raise ValueError("Resume must be .pdf, .docx, .txt, or .md")
+    raise ValueError("Resume must be .pdf, .docx, .tex, .txt, or .md")
 
 
 def skill_pattern(skill: str):

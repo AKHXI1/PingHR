@@ -67,6 +67,8 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
         "short_line_ratio": 0.0,
         "garbled_chars": 0,
         "hyphen_breaks": [],
+        "latex_multicol": False,
+        "latex_no_hyphen": False,
     }
     if raw_bytes and ext == ".pdf":
         try:
@@ -97,6 +99,13 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
             info["pages"] = max(1, round(len(extracted_text.split()) / 420))
         except Exception:
             pass
+    elif ext == ".tex":
+        tex_src = ""
+        if raw_bytes:
+            tex_src = bytes(raw_bytes).decode("utf-8", errors="replace")
+        info["pages"] = max(1, round(len(extracted_text.split()) / 480))
+        info["latex_multicol"] = bool(re.search(r"\\begin\{multicols\}|\\documentclass\[[^\]]*\btwocolumn\b", tex_src))
+        info["latex_no_hyphen"] = bool(re.search(r"\\usepackage\[[^\]]*\bnone\b[^\]]*\]\{hyphenat\}|\\hyphenpenalty\s*=\s*10000", tex_src))
     else:
         info["pages"] = max(1, round(len(extracted_text.split()) / 420))
 
@@ -146,11 +155,16 @@ def analyze_resume_ats(
 
     # 1. Parseability & File Structure (0-25)
     parse_score = 25
-    if struct["ext"] not in (".pdf", ".docx", ".txt", ".md"):
+    if struct["ext"] not in (".pdf", ".docx", ".tex", ".txt", ".md"):
         parse_score -= 10
-        add_check("parseability", "warn", "Unusual file format", "Prefer text-based .pdf or .docx for maximum ATS compatibility.")
+        add_check("parseability", "warn", "Unusual file format", "Prefer text-based .pdf, .docx, or Overleaf .tex for maximum ATS compatibility.")
     else:
-        add_check("parseability", "pass", f"ATS-supported format ({struct['ext']})", "File format is standard across Greenhouse, Lever, Workday, and Taleo.")
+        fmt_note = "Overleaf LaTeX single-column source parses cleanly." if struct["ext"] == ".tex" else "File format is standard across Greenhouse, Lever, Workday, and Taleo."
+        add_check("parseability", "pass", f"ATS-supported format ({struct['ext']})", fmt_note)
+
+    if struct.get("latex_multicol"):
+        parse_score -= 9
+        add_check("parseability", "critical", "Multi-column LaTeX (multicols / twocolumn) detected", "Single-column Jake's Resume / article LaTeX templates parse reliably; multi-column templates can scramble text order.")
 
     if struct["ext"] == ".pdf" and struct["chars_per_page"] < 120:
         parse_score -= 18
@@ -199,9 +213,16 @@ def analyze_resume_ats(
 
     # 2. Sections, Dates & Contact Info (0-25)
     sec_score = 0
-    has_email = bool(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt))
-    has_phone = bool(re.search(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\d{5}[\s.-]?\d{5})", txt))
-    has_linkedin = bool(re.search(r"linkedin\.com", txt, re.I))
+    emails_found = list(dict.fromkeys(re.findall(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt)))
+    phones_found = list(dict.fromkeys(
+        m.strip() for m in re.findall(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\d{5}[\s.-]?\d{5})", txt)
+    ))
+    links_found = list(dict.fromkeys(
+        re.findall(r"(?:https?://[^\s|,)>\]]+|(?:linkedin\.com|github\.com|gitlab\.com)/[A-Za-z0-9_.\-/%]+)", txt, re.I)
+    ))
+    has_email = bool(emails_found)
+    has_phone = bool(phones_found)
+    has_linkedin = any("linkedin.com" in lk.lower() for lk in links_found)
     has_code_or_site = bool(re.search(r"(?:github\.com|gitlab\.com|https?://|[a-z0-9-]+\.(?:dev|io|me|com)/?)", txt, re.I))
 
     if has_email:
@@ -251,13 +272,13 @@ def analyze_resume_ats(
             msg_parts.append(f"Use dedicated heading lines for: {', '.join(prose_only_secs)}")
         add_check("sections", "warn", "Section heading structure can be clearer", " | ".join(msg_parts))
 
-    has_date_ranges = bool(
-        re.search(
-            r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})\s*[–\-—to]+\s*(?:present|current|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})",
-            txt,
-            re.I,
-        )
+    date_range_pat = (
+        r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})"
+        r"\s*[–\-—to]+\s*"
+        r"(?:present|current|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})"
     )
+    date_ranges_found = list(dict.fromkeys(m.group(0).strip() for m in re.finditer(date_range_pat, txt, re.I)))
+    has_date_ranges = bool(date_ranges_found)
     lowercase_months = re.findall(r"\b(january|february|march|april|june|july|august|september|october|november|december)\s+\d{4}\b", txt)
     if has_date_ranges:
         sec_score += 5
@@ -422,12 +443,63 @@ def analyze_resume_ats(
         overall = structure_score
 
     overall = max(0, min(100, int(overall)))
-    grade = "ATS Ready" if overall >= 80 else ("Needs Polish" if overall >= 60 else "High ATS Risk")
+
+    # 6. ATS-Friendly Pre-Check Gate + Parsed Extraction Proof
+    headings_found = [s for s, _, _ in section_defs if s not in missing_secs]
+    gate_blockers: list[str] = []
+    if (struct["ext"] == ".pdf" and struct["chars_per_page"] < 120) or word_count < 85:
+        gate_blockers.append("Unreadable or scanned resume text — upload a selectable text PDF, DOCX, or LaTeX (.tex) file.")
+    if (struct["short_line_ratio"] > 0.62 and len(lines) > 15) or struct.get("latex_multicol"):
+        gate_blockers.append("Multi-column / fragmented layout detected — switch to a clean 1-column alignment (e.g. Overleaf LaTeX template).")
+    if struct["tables"] >= 2 or struct["textboxes"] >= 1:
+        gate_blockers.append("Complex layout tables or text boxes detected — convert to standard linear headings & bullets.")
+    if struct["garbled_chars"] > 5:
+        gate_blockers.append("Unreadable font glyph encoding detected in extracted text.")
+    if not has_email:
+        gate_blockers.append("Email address could not be fetched from selectable text.")
+    if len(missing_secs) >= 2:
+        gate_blockers.append(f"Missing core ATS section headings: {', '.join(missing_secs)}.")
+    if not has_date_ranges:
+        gate_blockers.append("Clear experience/education timeline dates could not be parsed (use 'Month YYYY – Month YYYY' or 'Present').")
+
+    ats_friendly = len(gate_blockers) == 0
+    if not ats_friendly:
+        overall = min(overall, 59)
+        grade = "Fix ATS Format First"
+    else:
+        grade = "ATS Ready" if overall >= 80 else ("Needs Polish" if overall >= 60 else "High ATS Risk")
+
+    layout_mode = (
+        "Scanned / image PDF"
+        if (struct["ext"] == ".pdf" and struct["chars_per_page"] < 120)
+        else "Multi-column / fragmented"
+        if ((struct["short_line_ratio"] > 0.62 and len(lines) > 15) or struct.get("latex_multicol"))
+        else "Tables / text boxes"
+        if (struct["tables"] > 0 or struct["textboxes"] > 0)
+        else "Single-column linear"
+    )
+    extracted_summary = {
+        "source_format": struct["ext"] or ".txt",
+        "layout_mode": layout_mode,
+        "emails": emails_found[:3],
+        "phones": phones_found[:2],
+        "links": links_found[:6],
+        "headings_found": headings_found,
+        "headings_missing": missing_secs,
+        "date_ranges": date_ranges_found[:8],
+        "skills_preview": detected_skills[:24],
+        "skills_count": len(detected_skills),
+    }
 
     return {
         "overall_score": overall,
         "structure_score": structure_score,
         "grade": grade,
+        "ats_friendly": ats_friendly,
+        "gate_status": "passed" if ats_friendly else "blocked",
+        "gate_blockers": gate_blockers,
+        "jd_match_blocked": bool(jd_match and not ats_friendly),
+        "extracted_summary": extracted_summary,
         "filename": filename,
         "categories": {
             "parseability": {"score": parse_score, "max": 25, "label": "Parseability & Format"},

@@ -1346,6 +1346,16 @@ def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
     raise RuntimeError("No resume file uploaded. Upload your resume in Profile & Resume first.")
 
 
+def _mime_for_ext(ext: str) -> str:
+    return {
+        "pdf": "application/pdf",
+        "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "tex": "application/x-tex",
+        "txt": "text/plain",
+        "md": "text/markdown",
+    }.get((ext or "").lower().lstrip("."), "application/octet-stream")
+
+
 def send_user_email(
     db: Session,
     user_id: int,
@@ -1358,8 +1368,16 @@ def send_user_email(
     smtp_conn: tuple | None = None,
     in_reply_to: str = "",
     attach_resume: bool = True,
+    extra_attachments: list[tuple[bytes, str, str]] | None = None,
 ) -> str:
     resume_bytes, attach_name, ext = _get_resume_attachment(profile) if attach_resume else (b"", "", "")
+    attachments: list[tuple[bytes, str, str]] = []
+    if attach_resume and resume_bytes and attach_name:
+        attachments.append((resume_bytes, attach_name, ext))
+    for item in (extra_attachments or []):
+        if item and item[0] and item[1]:
+            attachments.append(item)
+
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
     sender_name = (profile.full_name or "Applicant").strip()
@@ -1369,11 +1387,6 @@ def send_user_email(
         bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
         if not bridge_url.startswith("https://"):
             raise RuntimeError("Gmail Apps Script URL missing or invalid. Save it in Settings & Keys first.")
-        mime_type = {
-            "pdf": "application/pdf",
-            "docx": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-            "txt": "text/plain",
-        }.get(ext, "application/octet-stream")
         payload_data = {
             "action": "send",
             "to": recipient.strip(),
@@ -1381,11 +1394,20 @@ def send_user_email(
             "body": letter,
             "sender_name": sender_name,
         }
-        if attach_resume and resume_bytes:
+        if attachments:
+            first_bytes, first_name, first_ext = attachments[0]
             payload_data.update({
-                "attachment_name": attach_name,
-                "attachment_mime": mime_type,
-                "attachment_b64": base64.b64encode(resume_bytes).decode("ascii"),
+                "attachment_name": first_name,
+                "attachment_mime": _mime_for_ext(first_ext),
+                "attachment_b64": base64.b64encode(first_bytes).decode("ascii"),
+                "attachments": [
+                    {
+                        "name": fn,
+                        "mime": _mime_for_ext(fext),
+                        "content_b64": base64.b64encode(raw).decode("ascii"),
+                    }
+                    for raw, fn, fext in attachments
+                ],
             })
         res = _https_email_request(bridge_url, {}, payload=payload_data)
         if not res.get("ok"):
@@ -1404,8 +1426,11 @@ def send_user_email(
             "subject": final_subj,
             "textContent": letter,
         }
-        if attach_resume and resume_bytes:
-            b_payload["attachment"] = [{"name": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}]
+        if attachments:
+            b_payload["attachment"] = [
+                {"name": fn, "content": base64.b64encode(raw).decode("ascii")}
+                for raw, fn, _ in attachments
+            ]
         res = _https_email_request("https://api.brevo.com/v3/smtp/email", {"api-key": key}, payload=b_payload)
         _record_sent_hash(db, user_id, final_subj, letter)
         return str(res.get("messageId") or make_msgid())
@@ -1421,8 +1446,11 @@ def send_user_email(
             "subject": final_subj,
             "text": letter,
         }
-        if attach_resume and resume_bytes:
-            r_payload["attachments"] = [{"filename": attach_name, "content": base64.b64encode(resume_bytes).decode("ascii")}]
+        if attachments:
+            r_payload["attachments"] = [
+                {"filename": fn, "content": base64.b64encode(raw).decode("ascii")}
+                for raw, fn, _ in attachments
+            ]
         res = _https_email_request("https://api.resend.com/emails", {"Authorization": f"Bearer {key}"}, payload=r_payload)
         _record_sent_hash(db, user_id, final_subj, letter)
         return str(res.get("id") or make_msgid())
@@ -1440,17 +1468,9 @@ def send_user_email(
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
         msg.set_content(letter)
-        if attach_resume and resume_bytes:
-            subtype = {
-                "pdf": "pdf",
-                "docx": "vnd.openxmlformats-officedocument.wordprocessingml.document",
-            }.get(ext, "octet-stream")
-            msg.add_attachment(
-                resume_bytes,
-                maintype="application",
-                subtype=subtype,
-                filename=attach_name,
-            )
+        for raw, fn, fext in attachments:
+            maintype, subtype = _mime_for_ext(fext).split("/", 1)
+            msg.add_attachment(raw, maintype=maintype, subtype=subtype, filename=fn)
         s.send_message(msg)
         _record_sent_hash(db, user_id, final_subj, letter)
         return msg_id
@@ -1555,17 +1575,27 @@ def apply_user_jobs_batch(
             else:
                 letter = uj.cover_letter
 
+            extra_atts: list[tuple[bytes, str, str]] = []
+            if getattr(profile, "attach_cover_letter_pdf", True) and (letter or "").strip():
+                try:
+                    from backend.services.resume_builder import cover_letter_to_pdf_bytes
+                    cl_pdf = cover_letter_to_pdf_bytes(profile, listing.title, listing.company, letter)
+                    comp_slug = re.sub(r"[^A-Za-z0-9]+", "_", listing.company or "Company").strip("_")[:32] or "Company"
+                    extra_atts.append((cl_pdf, f"Cover_Letter_{comp_slug}.pdf", "pdf"))
+                except Exception:
+                    extra_atts = []
+
             try:
                 if transport == "smtp":
                     if smtp_conn is None:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
                     try:
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts)
                     except smtplib.SMTPServerDisconnected:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts)
                 else:
-                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject)
+                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, extra_attachments=extra_atts)
                 uj.status = "applied"
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id

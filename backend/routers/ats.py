@@ -51,8 +51,8 @@ async def analyze_ats(
     if file is not None and file.filename:
         filename = Path(file.filename).name
         ext = Path(filename).suffix.lower()
-        if ext not in (".pdf", ".docx", ".txt", ".md"):
-            raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .txt, or .md.")
+        if ext not in (".pdf", ".docx", ".tex", ".txt", ".md"):
+            raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .tex, .txt, or .md.")
         raw_bytes = await file.read()
         if len(raw_bytes) > MAX_RESUME_BYTES:
             mb = MAX_RESUME_BYTES // (1024 * 1024)

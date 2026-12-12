@@ -100,6 +100,7 @@ def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
         "apply": {
             "max_per_day": prof.max_per_day,
             "email_provider": getattr(prof, "email_provider", "auto") or "auto",
+            "attach_cover_letter_pdf": bool(getattr(prof, "attach_cover_letter_pdf", True)),
             "smtp_host": prof.smtp_host,
             "smtp_port": prof.smtp_port,
             "smtp_user": prof.smtp_user,
@@ -234,6 +235,8 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
             ep = str(ap["email_provider"]).strip().lower()
             if ep in ("auto", "gmail_bridge", "brevo", "resend", "smtp"):
                 prof.email_provider = ep
+        if "attach_cover_letter_pdf" in ap:
+            prof.attach_cover_letter_pdf = bool(ap["attach_cover_letter_pdf"])
         if "smtp_host" in ap:
             prof.smtp_host = str(ap["smtp_host"]).strip() or "smtp.gmail.com"
         if "smtp_port" in ap:
@@ -304,8 +307,8 @@ async def upload_resume(
 ):
     filename = Path(file.filename or "resume.pdf").name
     ext = Path(filename).suffix.lower()
-    if ext not in (".pdf", ".docx", ".txt", ".md"):
-        raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .txt, or .md.")
+    if ext not in (".pdf", ".docx", ".tex", ".txt", ".md"):
+        raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .tex, .txt, or .md.")
     raw = await file.read()
     if len(raw) > MAX_RESUME_BYTES:
         mb = MAX_RESUME_BYTES // (1024 * 1024)

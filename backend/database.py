@@ -72,6 +72,9 @@ def init_db():
         if "email_provider" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN email_provider VARCHAR(30) NOT NULL DEFAULT 'auto'"))
+        if "attach_cover_letter_pdf" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE user_profiles ADD COLUMN attach_cover_letter_pdf BOOLEAN NOT NULL DEFAULT {bool_true}"))
         if "resume_draft_json" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN resume_draft_json TEXT NOT NULL DEFAULT ''"))

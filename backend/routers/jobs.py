@@ -1,6 +1,8 @@
 import csv
 import io
 import json
+import re
+import urllib.parse
 import zipfile
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -17,6 +19,7 @@ from backend.security import decrypt_secret, effective_daily_cap, get_current_us
 from backend.services.autopilot import autopilot_manager
 from backend.services.form_filler import auto_fill_application_form, build_applicant_kit, is_playwright_available
 from backend.services.matcher import extract_experience, generate_cover_letter, get_profile_skills, matches_target_regions
+from backend.services.resume_builder import cover_letter_to_pdf_bytes
 from backend.services.outreach import (
     analyze_and_recover_bounced_jobs,
     applied_today_count,
@@ -64,6 +67,25 @@ def _lazy_cover_preview(prof: UserProfile | None, uj: UserJob, listing: JobListi
         use_ai=False,
     )
     return letter, (uj.email_subject or subject), (uj.fit_reason or fit_reason)
+
+
+def _build_recruiter_boosters(prof: UserProfile | None, uj: UserJob, listing: JobListing) -> tuple[str, str]:
+    """Build a crisp LinkedIn Hiring Manager / Referral DM (<300 chars) + People Search URL."""
+    matched = [str(x) for x in json.loads(uj.matched_skills_json or "[]")[:3] if x]
+    skills_txt = ", ".join(matched) if matched else "backend & full-stack systems"
+    comp = (listing.company or "your team").strip()
+    role = (listing.title or "Software Engineer").strip()
+    name = (getattr(prof, "full_name", "") or "").strip()
+    sign = f" — {name}" if name else ""
+    dm = (
+        f"Hi! I just applied for the {role} role at {comp}. "
+        f"I have hands-on experience shipping {skills_txt} in production and would love a quick 5-min referral chat if the team is actively reviewing candidates.{sign}"
+    )
+    if len(dm) > 295:
+        dm = dm[:292].rstrip() + "..."
+    kw = urllib.parse.quote(f"{comp} hiring manager recruiter engineering")
+    search_url = f"https://www.linkedin.com/search/results/people/?keywords={kw}"
+    return dm, search_url
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -669,13 +691,16 @@ def get_job_detail(user_job_id: int, current_user: User = Depends(get_current_us
     uj, listing = row
     ap_policy = autopilot_manager.get_worker(current_user.id).status().get("weekend_policy", "smart")
     item = _serialize_job(uj, listing, include_detail=True, weekend_policy=ap_policy)
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     if not item.get("cover_letter") and uj.status not in ("skip", "bounced", "rejected"):
-        prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
         letter, subj, fit_r = _lazy_cover_preview(prof, uj, listing)
         item["cover_letter"] = letter
         item["email_subject"] = subj
         if not item.get("fit_reason"):
             item["fit_reason"] = fit_r
+    recruiter_dm, linkedin_search_url = _build_recruiter_boosters(prof, uj, listing)
+    item["recruiter_dm"] = recruiter_dm
+    item["linkedin_search_url"] = linkedin_search_url
     return item
 
 
@@ -1019,6 +1044,31 @@ def web_apply_batch(payload: WebApplyBatchIn, current_user: User = Depends(get_c
     }
 
 
+@router.get("/{user_job_id}/cover-letter.pdf")
+def download_job_cover_letter_pdf(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    row = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    if not prof:
+        raise HTTPException(status_code=400, detail="Profile not initialized")
+    letter, _, _ = _lazy_cover_preview(prof, uj, listing)
+    pdf_bytes = cover_letter_to_pdf_bytes(prof, listing.title, listing.company, letter)
+    comp_slug = re.sub(r"[^A-Za-z0-9]+", "_", listing.company or "Company").strip("_")[:32] or "Company"
+    fname = f"Cover_Letter_{comp_slug}.pdf"
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
 @router.get("/{user_job_id}/apply-kit")
 def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     row = (
@@ -1036,6 +1086,9 @@ def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_use
     kit["user_job_id"] = uj.id
     kit["job_title"] = listing.title
     kit["company"] = listing.company
+    dm, srch = _build_recruiter_boosters(prof, uj, listing)
+    kit["recruiter_dm"] = dm
+    kit["linkedin_search_url"] = srch
     return {"ok": True, "kit": kit}
 
 

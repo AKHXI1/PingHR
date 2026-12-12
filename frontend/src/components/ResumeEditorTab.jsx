@@ -5,10 +5,13 @@ import {
   ArrowUp,
   Check,
   CheckCircle2,
+  Code2,
+  Copy,
   Download,
   FileCheck2,
   FilePenLine,
   FileText,
+  FileUp,
   Plus,
   RefreshCw,
   RotateCcw,
@@ -24,6 +27,7 @@ const TEMPLATES = [
   { id: 'modern', label: 'Modern Clean' },
   { id: 'classic', label: 'Classic ATS' },
   { id: 'minimal', label: 'Executive Minimal' },
+  { id: 'latex', label: 'Overleaf LaTeX' },
 ]
 
 const ACCENTS = [
@@ -78,6 +82,8 @@ export default function ResumeEditorTab({
   const [tailorResult, setTailorResult] = useState(null)
   const [appliedBullets, setAppliedBullets] = useState({})
   const [syncProfile, setSyncProfile] = useState(true)
+  const [latexCode, setLatexCode] = useState('')
+  const [latexDirty, setLatexDirty] = useState(false)
 
   const debounceRef = useRef(null)
 
@@ -289,6 +295,79 @@ export default function ResumeEditorTab({
     }
   }
 
+  async function syncDraftToLatex(draftArg = draft, quiet = false) {
+    if (!draftArg) return
+    if (!quiet) setBusy('latex_gen')
+    try {
+      const res = await apiFetch('/api/resume/latex/from-draft', {
+        method: 'POST',
+        body: { draft: draftArg },
+      })
+      setLatexCode(res.latex || '')
+      setLatexDirty(false)
+      if (!quiet) onNotify('Generated Overleaf LaTeX (.tex) from your resume draft.', 'ok')
+    } catch (e) {
+      if (!quiet) onNotify(e.message, 'err')
+    } finally {
+      if (!quiet) setBusy('')
+    }
+  }
+
+  async function applyLatexToDraft(texArg = latexCode) {
+    if (!(texArg || '').trim()) {
+      onNotify('Paste or upload Overleaf .tex code first.', 'warn')
+      return
+    }
+    setBusy('latex_parse')
+    try {
+      const res = await apiFetch('/api/resume/latex/to-draft', {
+        method: 'POST',
+        body: {
+          latex: texArg,
+          user_job_id: selectedJobId ? Number(selectedJobId) : null,
+          job_description: jobDesc.trim(),
+        },
+      })
+      if (res.draft) setDraft(res.draft)
+      if (res.ats) {
+        setAts(res.ats)
+        onScoreChange?.(res.ats.overall_score)
+      }
+      setDirty(true)
+      setLatexDirty(false)
+      const gateMsg = res.ats?.ats_friendly === false ? 'Fix ATS format blockers highlighted in ATS badge' : 'ATS-Friendly Gate Passed'
+      onNotify(`Parsed Overleaf .tex into Resume Editor (${gateMsg} · ATS ${res.ats?.overall_score ?? '--'}%).`, 'ok')
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleUploadTexFile(file) {
+    if (!file) return
+    try {
+      const txt = await file.text()
+      setLatexCode(txt)
+      setLatexDirty(true)
+      setSection('latex')
+      await applyLatexToDraft(txt)
+    } catch (e) {
+      onNotify(e.message, 'err')
+    }
+  }
+
+  async function copyLatexCode() {
+    const code = latexCode || ''
+    if (!code.trim()) return
+    try {
+      await navigator.clipboard.writeText(code)
+      onNotify('Copied Overleaf .tex code — paste directly into Overleaf main.tex!', 'ok')
+    } catch {
+      onNotify('Copy failed — use Download .TEX instead.', 'warn')
+    }
+  }
+
   function addSkillKeyword(kw) {
     const clean = (kw || '').trim()
     if (!clean) return
@@ -376,6 +455,7 @@ export default function ResumeEditorTab({
     { id: 'projects', label: `Projects (${(draft.projects || []).length})` },
     { id: 'education', label: `Education (${(draft.education || []).length})` },
     { id: 'certifications', label: `Certs (${(draft.certifications || []).length})` },
+    { id: 'latex', label: 'Overleaf LaTeX (.tex)', icon: Code2 },
     { id: 'tailor', label: 'AI Tailor & JD', icon: Sparkles },
   ]
 
@@ -414,6 +494,9 @@ export default function ResumeEditorTab({
             </button>
             <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleExport('docx')}>
               <FileText size={13} /> {busy === 'export_docx' ? 'Exporting...' : 'DOCX'}
+            </button>
+            <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleExport('tex')} title="Download compilable Overleaf .tex source">
+              <Code2 size={13} /> {busy === 'export_tex' ? 'Exporting...' : '.TEX'}
             </button>
             <button
               type="button"
@@ -486,7 +569,12 @@ export default function ResumeEditorTab({
                   key={t.id}
                   type="button"
                   className={`resume-sec-pill ${section === t.id ? 'active' : ''}`}
-                  onClick={() => setSection(t.id)}
+                  onClick={() => {
+                    setSection(t.id)
+                    if (t.id === 'latex' && (!latexCode || !latexDirty)) {
+                      syncDraftToLatex(draft, true)
+                    }
+                  }}
                 >
                   {Icon && <Icon size={13} />}
                   {t.label}
@@ -1083,7 +1171,65 @@ export default function ResumeEditorTab({
             </div>
           )}
 
-          {/* 8. AI TAILOR & JD MATCH */}
+          {/* 8. OVERLEAF LATEX (.TEX) TWO-WAY CODE EDITOR */}
+          {section === 'latex' && (
+            <div style={{ display: 'grid', gap: 12 }}>
+              <div className="banner ok" style={{ fontSize: '0.8rem', lineHeight: 1.45 }}>
+                <strong>Overleaf LaTeX Two-Way Sync:</strong> Supports Jake&apos;s Resume macros (
+                <code>\section</code>, <code>\resumeSubheading</code>, <code>\resumeProjectHeading</code>, <code>\resumeItem</code>
+                ) with <code>hyphenat</code> disabled for clean 1-page ATS parsing.
+              </div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                <label className="btn sm" style={{ cursor: 'pointer' }}>
+                  <FileUp size={13} /> Import .tex
+                  <input
+                    type="file"
+                    accept=".tex,.txt"
+                    style={{ display: 'none' }}
+                    onChange={(e) => handleUploadTexFile(e.target.files?.[0])}
+                  />
+                </label>
+                <button type="button" className="btn sm" disabled={!!busy} onClick={() => syncDraftToLatex(draft, false)}>
+                  <RefreshCw size={13} /> {busy === 'latex_gen' ? 'Syncing...' : 'Generate from Draft'}
+                </button>
+                <button type="button" className="btn sm primary" disabled={!!busy} onClick={() => applyLatexToDraft()}>
+                  <Check size={13} /> {busy === 'latex_parse' ? 'Parsing...' : 'Apply .tex → Draft & Check ATS'}
+                </button>
+                <button type="button" className="btn sm" disabled={!latexCode} onClick={copyLatexCode}>
+                  <Copy size={13} /> Copy .tex
+                </button>
+                <button type="button" className="btn sm" disabled={!!busy} onClick={() => handleExport('tex')}>
+                  <Download size={13} /> Download .tex
+                </button>
+              </div>
+              <div className="field" style={{ marginBottom: 0 }}>
+                <label className="field-label">
+                  Overleaf <code>main.tex</code> Source {latexDirty && <span className="pill mid" style={{ marginLeft: 6 }}>Edited</span>}
+                </label>
+                <textarea
+                  className="input"
+                  rows={18}
+                  spellCheck={false}
+                  value={latexCode}
+                  onChange={(e) => {
+                    setLatexCode(e.target.value)
+                    setLatexDirty(true)
+                  }}
+                  placeholder="Paste your Overleaf LaTeX resume (.tex) here and click Apply .tex -> Draft & Check ATS..."
+                  style={{
+                    fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+                    fontSize: '0.78rem',
+                    lineHeight: 1.42,
+                    width: '100%',
+                    maxWidth: '100%',
+                    boxSizing: 'border-box',
+                  }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* 9. AI TAILOR & JD MATCH */}
           {section === 'tailor' && (
             <div style={{ display: 'grid', gap: 12 }}>
               <div className="resume-item-box">
@@ -1245,9 +1391,14 @@ export default function ResumeEditorTab({
           <div className="card" style={{ padding: '12px 14px' }}>
             <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-                <span className={`pill ${scoreTier}`} style={{ fontSize: '0.84rem', padding: '4px 10px' }}>
+                <span className={`pill ${ats?.ats_friendly === false ? 'bounce' : scoreTier}`} style={{ fontSize: '0.84rem', padding: '4px 10px' }}>
                   ATS: {score !== null ? `${score}/100` : '--'} {ats?.grade ? `• ${ats.grade}` : ''}
                 </span>
+                {ats && (
+                  <span className={`pill ${ats.ats_friendly === false ? 'bounce' : 'high'}`} style={{ fontSize: '0.74rem' }}>
+                    {ats.ats_friendly === false ? 'Format/Date Blocker' : 'ATS-Friendly ✓'}
+                  </span>
+                )}
                 {ats?.stats && (
                   <span style={{ fontSize: '0.78rem', color: 'var(--muted)' }}>
                     {ats.stats.word_count} words · {ats.stats.bullet_count} bullets · {ats.stats.metric_count} metrics · {ats.stats.skills_detected?.length || 0} skills
