@@ -287,6 +287,9 @@ class UserAutopilotState(Base):
     last_run = Column(String(40), default="", nullable=False)
     next_run = Column(String(40), default="", nullable=False)
     last_recheck_at = Column(String(40), default="", nullable=False)
+    imap_uid_validity = Column(String(32), default="", nullable=False)
+    last_reply_uid = Column(Integer, default=0, nullable=False)
+    last_reply_checked_at = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)
     logs_json = Column(Text, default="[]", nullable=False)
 

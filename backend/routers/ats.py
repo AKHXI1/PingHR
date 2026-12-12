@@ -10,6 +10,7 @@ from backend.models import JobListing, User, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, get_current_user, is_user_premium
 from backend.services.ats_checker import analyze_resume_ats, run_ai_ats_review
 from backend.services.matcher import extract_resume_text, find_skills
+from backend.services.storage import save_user_resume_file, unpack_resume_blob
 
 router = APIRouter(prefix="/api/ats", tags=["ats"])
 
@@ -54,22 +55,23 @@ async def analyze_ats(
             raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .txt, or .md.")
         raw_bytes = await file.read()
         if len(raw_bytes) > MAX_RESUME_BYTES:
-            raise HTTPException(status_code=400, detail="Resume exceeds 8 MB limit.")
+            mb = MAX_RESUME_BYTES // (1024 * 1024)
+            raise HTTPException(status_code=400, detail=f"Resume exceeds {mb} MB limit (keeps cloud database compact).")
         try:
             resume_text = extract_resume_text(raw_bytes, filename=filename)
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Could not parse resume: {e}")
 
         if set_as_profile_resume and prof:
-            user_dir = UPLOADS_DIR / str(current_user.id)
-            user_dir.mkdir(parents=True, exist_ok=True)
-            dest = user_dir / f"resume{ext}"
-            dest.write_bytes(raw_bytes)
-            prof.resume_filename = filename
-            prof.resume_path = str(dest)
-            prof.resume_blob = raw_bytes
-            prof.resume_text = resume_text
-            prof.resume_skills_json = json.dumps(find_skills(resume_text, extra_skills=custom_skills))
+            save_user_resume_file(
+                prof,
+                current_user.id,
+                raw_bytes,
+                filename,
+                resume_text,
+                f"resume{ext}",
+                find_skills(resume_text, extra_skills=custom_skills),
+            )
             safe_commit(db)
     else:
         if not prof or not (prof.resume_text or "").strip():
@@ -82,7 +84,7 @@ async def analyze_ats(
             except Exception:
                 raw_bytes = None
         if raw_bytes is None and getattr(prof, "resume_blob", None):
-            raw_bytes = bytes(prof.resume_blob)
+            raw_bytes = unpack_resume_blob(prof.resume_blob)
 
     jd_text = (job_description or "").strip()
     matched_job_title = ""

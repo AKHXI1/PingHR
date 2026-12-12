@@ -733,26 +733,32 @@ def main():
             prof_a = sdb.query(_UP).filter(_UP.user_id == alice_uid).first()
             jl_rec = _JL(source="remotive", ext_id="recheck-rec-1", title="Python Developer", company="ValidHire", location="Remote", url="https://remotive.com/r/1", description="Python FastAPI SQL role", email="hr@validhire.example")
             jl_dead = _JL(source="infopark", ext_id="recheck-dead-1", title="Python Engineer", company="DeadPark", location="Infopark Kochi", url="https://infopark.in/company-jobs/details/999", description="Python role", email="dead@deadpark.example")
+            jl_dead_skip = _JL(source="infopark", ext_id="recheck-dead-skip-1", title="Python Engineer", company="NoMailPark", location="Infopark Kochi", url="https://infopark.in/company-jobs/details/998", description="Python role", email="")
             jl_closed = _JL(source="remotive", ext_id="recheck-closed-1", title="Python Developer", company="ClosedCo", location="Remote", url="https://remotive.com/r/3", description="Applications are now closed for this role.", email="hr@closedco.example")
-            sdb.add_all([jl_rec, jl_dead, jl_closed])
+            sdb.add_all([jl_rec, jl_dead, jl_dead_skip, jl_closed])
             sdb.flush()
             sdb.add(BouncedEmail(user_id=alice_uid, email="dead@deadpark.example", reason="550 unknown"))
             uj_rec = _UJ(user_id=alice_uid, job_id=jl_rec.id, score=70.0, status="skip", notes="[Auto-Skipped: old threshold]")
-            uj_dead = _UJ(user_id=alice_uid, job_id=jl_dead.id, score=72.0, status="bounced", notes="bounced")
+            uj_dead = _UJ(user_id=alice_uid, job_id=jl_dead.id, score=72.0, status="bounced", cover_letter="Verbose old draft " * 20, notes="bounced")
+            uj_dead_skip = _UJ(user_id=alice_uid, job_id=jl_dead_skip.id, score=71.0, status="skip", notes="[Auto-Archived: unreachable]")
             uj_closed = _UJ(user_id=alice_uid, job_id=jl_closed.id, score=75.0, status="skip", notes="old skip")
-            sdb.add_all([uj_rec, uj_dead, uj_closed])
+            sdb.add_all([uj_rec, uj_dead, uj_dead_skip, uj_closed])
             sdb.commit()
-            id_rec, id_dead, id_closed = uj_rec.id, uj_dead.id, uj_closed.id
-            jl_dead_id, jl_closed_id = jl_dead.id, jl_closed.id
+            id_rec, id_dead, id_dead_skip, id_closed = uj_rec.id, uj_dead.id, uj_dead_skip.id, uj_closed.id
+            jl_dead_skip_id, jl_closed_id = jl_dead_skip.id, jl_closed.id
 
             # First non-forced check runs because last_recheck_at is empty
             r1 = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=False, allow_probe=False, check_mx=False)
-            assert r1["due"] is True and r1["recovered"] >= 1 and r1["discarded"] >= 2, r1
+            assert r1["due"] is True and r1["recovered"] >= 1 and r1["discarded"] >= 2 and r1["bounced_kept"] >= 1, r1
             assert id_rec in r1["recovered_ids"], r1
             assert sdb.query(_UJ).filter(_UJ.id == id_rec).first().status == "new"
-            assert sdb.query(_UJ).filter(_UJ.id == id_dead).first() is None
+            # Bounced job stays preserved in compacted form (never silently deleted)
+            kept_bounced = sdb.query(_UJ).filter(_UJ.id == id_dead).first()
+            assert kept_bounced is not None and kept_bounced.status == "bounced" and kept_bounced.cover_letter == ""
+            # Unapply-able skipped jobs move to compact UserDismissedJob
+            assert sdb.query(_UJ).filter(_UJ.id == id_dead_skip).first() is None
             assert sdb.query(_UJ).filter(_UJ.id == id_closed).first() is None
-            assert sdb.query(_UDJ).filter(_UDJ.user_id == alice_uid, _UDJ.job_id == jl_dead_id).first() is not None
+            assert sdb.query(_UDJ).filter(_UDJ.user_id == alice_uid, _UDJ.job_id == jl_dead_skip_id).first() is not None
 
             # Within 24h, force=False is skipped cleanly
             r2 = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=False, allow_probe=False, check_mx=False)
@@ -767,15 +773,15 @@ def main():
             sdb.commit()
             f_unch = fetch_and_score_for_user(sdb, alice_uid, prof_a, {}, use_cache_only=True)
             assert f_unch["diagnostics"]["dismissed_unchanged"] >= 2, f_unch
-            assert sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_id).first() is None
+            assert sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_skip_id).first() is None
 
-            # Now simulate jl_dead getting a valid apply-able HR email -> next scan brings it back cleanly!
-            dead_l = sdb.query(_JL).filter(_JL.id == jl_dead_id).first()
+            # Now simulate jl_dead_skip getting a valid apply-able HR email -> next scan brings it back cleanly!
+            dead_l = sdb.query(_JL).filter(_JL.id == jl_dead_skip_id).first()
             dead_l.email = "careers@deadpark.example"
             sdb.commit()
             f_back = fetch_and_score_for_user(sdb, alice_uid, prof_a, {}, use_cache_only=True)
             assert f_back["diagnostics"]["rechecked_returned"] >= 1, f_back
-            restored = sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_id).first()
+            restored = sdb.query(_UJ).filter(_UJ.user_id == alice_uid, _UJ.job_id == jl_dead_skip_id).first()
             assert restored is not None and restored.status == "new", restored
 
             # Simulate jl_closed changing email while STILL closed -> evaluated, fails applyability, and stays discarded!
@@ -823,6 +829,140 @@ def main():
             due_ids = [u.id for u, _ in get_due_followup_jobs(sdb, alice_uid, profile=prof_a)]
             assert fu_id not in due_ids, due_ids
             assert follow_ups_today_count(sdb, alice_uid) == 0
+
+        # 7l. Minimal storage compression, permanent compacted bounced records per user, and incremental UID reply filtering
+        from unittest.mock import patch
+        from backend.services.storage import pack_resume_blob, unpack_resume_blob
+        from backend.services.outreach import check_user_replies
+
+        sample_blob = ("Python FastAPI React Developer experience metrics " * 80).encode("utf-8")
+        packed_blob = pack_resume_blob(sample_blob)
+        assert len(packed_blob) < len(sample_blob) * 0.25, f"Expected strong compression, got {len(packed_blob)}/{len(sample_blob)}"
+        assert unpack_resume_blob(packed_blob) == sample_blob
+
+        st_st, storage_res = alice.req("GET", "/api/profile/storage")
+        assert st_st == 200 and storage_res.get("ok") is True and "bounced_jobs_kept" in storage_res, (st_st, storage_res)
+        st_cmp, cmp_res = alice.req("POST", "/api/profile/compact-storage", {})
+        assert st_cmp == 200 and cmp_res.get("ok") is True, (st_cmp, cmp_res)
+        # Verify a brand-new user can register, upload their own resume, and stay cleanly isolated without IMAP set
+        carol = Client(base)
+        st_cr, cr_res = carol.req("POST", "/api/auth/register", {"full_name": "Carol Mobile", "email": "carol@example.com", "password": "Password123!"})
+        assert st_cr == 200 and cr_res.get("ok") is True, (st_cr, cr_res)
+        st_cst, cst_res = carol.req("GET", "/api/profile/storage")
+        assert st_cst == 200 and cst_res["bounced_jobs_kept"] == 0 and cst_res["user_jobs_count"] == 0, cst_res
+        st_wr_c, wr_c = carol.req("POST", "/api/outreach/watch-replies", {})
+        assert st_wr_c == 200 and wr_c.get("ok") is True and wr_c.get("skipped") is True, (st_wr_c, wr_c)
+
+        st_wr, wr_res = alice.req("POST", "/api/outreach/watch-replies", {})
+        assert st_wr == 200 and isinstance(wr_res, dict), (st_wr, wr_res)
+
+        with _Sess() as sdb:
+            prof_a = sdb.query(_UP).filter(_UP.user_id == alice_uid).first()
+            # Unrecoverable bounced job MUST stay preserved in UserJob with compacted draft blobs
+            jl_perm_b = _JL(source="infopark", ext_id="perm-b-1", title="Python Developer", company="DeadBounceCo", location="Remote", url="https://infopark.in/jobs/dead", description="Python dev", email="bad-perm@deadbounce.example")
+            jl_sent_rep = _JL(source="company_careers", ext_id="rep-uid-1", title="FastAPI Backend Engineer", company="SwiftReplyTech", location="Remote", url="https://swiftreply.example/jobs/1", description="Python FastAPI", email="hr@swiftreply.example")
+            sdb.add_all([jl_perm_b, jl_sent_rep])
+            sdb.flush()
+            sdb.add(BouncedEmail(user_id=alice_uid, email="bad-perm@deadbounce.example", reason="user unknown"))
+            uj_pb = _UJ(
+                user_id=alice_uid,
+                job_id=jl_perm_b.id,
+                score=72.0,
+                status="bounced",
+                cover_letter="Long draft letter " * 30,
+                email_subject="Application",
+                fit_reason="Skills fit",
+                notes="[Bounce-Analyzed]",
+            )
+            uj_rep = _UJ(
+                user_id=alice_uid,
+                job_id=jl_sent_rep.id,
+                score=88.0,
+                status="applied",
+                applied_at=_utcnow(),
+                message_id="<msg-swift-1@pinghr>",
+            )
+            sdb.add_all([uj_pb, uj_rep])
+            sdb.commit()
+            pb_id, rep_id = uj_pb.id, uj_rep.id
+
+            r_keep = recheck_skipped_and_failed_jobs(sdb, alice_uid, prof_a, force=True, allow_probe=False, check_mx=False)
+            assert r_keep.get("bounced_kept", 0) >= 1, r_keep
+            kept_row = sdb.query(_UJ).filter(_UJ.id == pb_id).first()
+            assert kept_row is not None and kept_row.status == "bounced", kept_row
+            assert kept_row.cover_letter == "" and kept_row.email_subject == "" and kept_row.fit_reason == "", "Expected compacted bounced row"
+
+            # Verify Carol still has clean empty bounced list isolated from Alice
+            assert sdb.query(BouncedEmail).filter(BouncedEmail.user_id == cr_res["user"]["id"]).count() == 0
+
+            # Test incremental IMAP UID reply check + header pre-filter (personal mail body never downloaded!)
+            prof_a.smtp_user = "alice.sender@example.com"
+            ap_a = sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first()
+            ap_a.last_reply_uid = 0
+            sdb.commit()
+
+            fetched_bodies = []
+
+            class _MockIMAP:
+                def __init__(self, *args, **kwargs):
+                    self.round = 0
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def login(self, u, p):
+                    return ("OK", [b"logged in"])
+                def select(self, mbox, readonly=True):
+                    return ("OK", [b"2"])
+                def response(self, code):
+                    return (code, [b"999111"])
+                def uid(self, cmd, *args):
+                    if cmd == "search":
+                        q = str(args[-1])
+                        if "UID 12:" in q:
+                            return ("OK", [b"12"])
+                        return ("OK", [b"10 11"])
+                    if cmd == "fetch":
+                        uid_val = args[0].decode() if isinstance(args[0], bytes) else str(args[0])
+                        spec = args[1]
+                        if "HEADER.FIELDS" in spec:
+                            if uid_val == "10":
+                                hdr = b"From: Amazon Promo <deals@shop.example>\r\nSubject: Weekend Sale!\r\nDate: Sat, 12 Dec 2026 10:00:00 +0000\r\n\r\n"
+                            elif uid_val == "11":
+                                hdr = b"From: Recruiter <hr@swiftreply.example>\r\nSubject: Interview Invitation - FastAPI Backend Engineer\r\nIn-Reply-To: <msg-swift-1@pinghr>\r\nDate: Sat, 12 Dec 2026 10:05:00 +0000\r\n\r\n"
+                            else:
+                                hdr = b"From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\nSubject: Delivery Status Notification (Failure)\r\nDate: Sat, 12 Dec 2026 10:06:00 +0000\r\n\r\n"
+                            return ("OK", [(b"hdr", hdr)])
+                        fetched_bodies.append(uid_val)
+                        if uid_val == "11":
+                            raw_msg = (
+                                b"From: Recruiter <hr@swiftreply.example>\r\n"
+                                b"Subject: Interview Invitation - FastAPI Backend Engineer\r\n"
+                                b"In-Reply-To: <msg-swift-1@pinghr>\r\n\r\n"
+                                b"Hi Alice, could we schedule a technical interview on https://calendly.com/swiftreply/tech ?"
+                            )
+                        else:
+                            raw_msg = (
+                                b"From: mailer-daemon@googlemail.com\r\n"
+                                b"Subject: Delivery Status Notification (Failure)\r\n\r\n"
+                                b"Address not found: bad-perm@deadbounce.example"
+                            )
+                        return ("OK", [(b"body", raw_msg)])
+
+            with patch("backend.services.outreach.imaplib.IMAP4_SSL", _MockIMAP):
+                res_1 = check_user_replies(sdb, alice_uid, prof_a, {"smtp_password": "app-pw"}, incremental=False, refresh_only_replied=True)
+                assert fetched_bodies == ["11"], f"Should skip unrelated email 10 body! Fetched: {fetched_bodies}"
+                assert res_1["new_replies"] == 1 and res_1["matched"] == 1, res_1
+                rep_row = sdb.query(_UJ).filter(_UJ.id == rep_id).first()
+                assert rep_row.status == "interview" and "INTERVIEW" in rep_row.notes, (rep_row.status, rep_row.notes)
+                ap_ref = sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first()
+                assert ap_ref.last_reply_uid == 11 and ap_ref.imap_uid_validity == "999111"
+
+                # Subsequent incremental delta poll should query UID 12:* and immediately catch uid 12
+                res_2 = check_user_replies(sdb, alice_uid, prof_a, {"smtp_password": "app-pw"}, incremental=True, refresh_only_replied=True)
+                assert fetched_bodies == ["11", "12"], f"Expected only new delta uid 12, got {fetched_bodies}"
+                assert res_2["incremental"] is True and res_2["matched"] == 1, res_2
+                assert sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first().last_reply_uid == 12
 
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")

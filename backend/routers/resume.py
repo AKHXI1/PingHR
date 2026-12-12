@@ -22,6 +22,7 @@ from backend.services.resume_builder import (
     parse_resume_to_draft,
 )
 from backend.services.scraper import rescore_user_jobs
+from backend.services.storage import save_user_resume_file
 
 router = APIRouter(prefix="/api/resume", tags=["resume"])
 
@@ -212,20 +213,11 @@ def publish_resume(payload: PublishIn, current_user: User = Depends(get_current_
     raw_bytes = draft_to_pdf_bytes(draft) if fmt == "pdf" else draft_to_docx_bytes(draft)
     fname = _safe_filename(draft, fmt, payload.filename)
 
-    user_dir = UPLOADS_DIR / str(current_user.id)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    dest = user_dir / f"resume.{fmt}"
-    dest.write_bytes(raw_bytes)
-
     custom_skills = json.loads(prof.custom_skills_json or "[]")
     res_skills = find_skills(plain_text, extra_skills=custom_skills)
 
     prof.resume_draft_json = json.dumps(draft)
-    prof.resume_filename = fname
-    prof.resume_path = str(dest)
-    prof.resume_blob = raw_bytes
-    prof.resume_text = plain_text
-    prof.resume_skills_json = json.dumps(res_skills)
+    save_user_resume_file(prof, current_user.id, raw_bytes, fname, plain_text, f"resume.{fmt}", res_skills)
 
     if payload.sync_profile:
         p = draft["personal"]

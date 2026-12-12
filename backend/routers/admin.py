@@ -14,10 +14,12 @@ from backend.config import (
 )
 from backend.database import get_db, safe_commit
 from backend.models import (
+    BouncedEmail,
     Feedback,
     JobListing,
     User,
     UserAutopilotState,
+    UserDismissedJob,
     UserJob,
     UserProfile,
     UserSecrets,
@@ -31,6 +33,7 @@ from backend.security import (
 )
 from backend.services.autopilot import autopilot_manager
 from backend.services.outreach import applied_today_count
+from backend.services.storage import prune_compact_storage
 
 router = APIRouter(prefix="/api/admin", tags=["admin"])
 
@@ -82,9 +85,18 @@ def admin_overview(admin_user: str = Depends(get_current_admin), db: Session = D
         "suspended_users": suspended_cnt,
         "total_listings": db.query(JobListing).count(),
         "total_applications": db.query(UserJob).filter(UserJob.status.in_(["applied", "interview", "offer", "rejected"])).count(),
+        "total_bounced_kept": db.query(UserJob).filter(UserJob.status == "bounced").count(),
+        "total_bounced_emails": db.query(BouncedEmail).count(),
+        "total_dismissed_compact": db.query(UserDismissedJob).count(),
         "open_feedback": db.query(Feedback).filter(Feedback.status != "resolved").count(),
         "premium_requests": db.query(Feedback).filter(Feedback.category == "premium_request", Feedback.status != "resolved").count(),
     }
+
+
+@router.post("/compact-storage")
+def admin_compact_storage(admin_user: str = Depends(get_current_admin), db: Session = Depends(get_db)):
+    stats = prune_compact_storage(db, user_id=None, force=True)
+    return {"ok": True, **stats}
 
 
 def _serialize_admin_user(db: Session, u: User) -> dict:

@@ -37,6 +37,33 @@ from backend.services.scraper import (
     rescore_user_jobs,
     seed_partners_for_user,
 )
+from backend.services.storage import compact_user_job_row
+
+
+def _lazy_cover_preview(prof: UserProfile | None, uj: UserJob, listing: JobListing) -> tuple[str, str, str]:
+    """Generate an in-memory cover letter/subject preview when untouched rows have no saved draft yet."""
+    if uj.cover_letter:
+        return uj.cover_letter, uj.email_subject or "", uj.fit_reason or ""
+    if not prof:
+        return "", uj.email_subject or "", uj.fit_reason or ""
+    gh = json.loads(prof.github_cache_json or "{}")
+    matched = json.loads(uj.matched_skills_json or "[]")
+    letter, subject, fit_reason = generate_cover_letter(
+        prof,
+        {},
+        {
+            "id": uj.id,
+            "title": listing.title,
+            "company": listing.company,
+            "location": listing.location,
+            "description": listing.description,
+            "exp_label": uj.exp_label,
+        },
+        matched,
+        gh,
+        use_ai=False,
+    )
+    return letter, (uj.email_subject or subject), (uj.fit_reason or fit_reason)
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -503,7 +530,8 @@ def get_active_apply_kit(current_user: User = Depends(get_current_user), db: Ses
 
     if row:
         uj, listing = row
-        kit = build_applicant_kit(current_user, prof, uj, listing)
+        letter, _, _ = _lazy_cover_preview(prof, uj, listing)
+        kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)
         kit["user_job_id"] = uj.id
         kit["job_title"] = listing.title
         kit["company"] = listing.company
@@ -638,8 +666,17 @@ def get_job_detail(user_job_id: int, current_user: User = Depends(get_current_us
     )
     if not row:
         raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
     ap_policy = autopilot_manager.get_worker(current_user.id).status().get("weekend_policy", "smart")
-    return _serialize_job(row[0], row[1], include_detail=True, weekend_policy=ap_policy)
+    item = _serialize_job(uj, listing, include_detail=True, weekend_policy=ap_policy)
+    if not item.get("cover_letter") and uj.status not in ("skip", "bounced", "rejected"):
+        prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+        letter, subj, fit_r = _lazy_cover_preview(prof, uj, listing)
+        item["cover_letter"] = letter
+        item["email_subject"] = subj
+        if not item.get("fit_reason"):
+            item["fit_reason"] = fit_r
+    return item
 
 
 class FetchIn(BaseModel):
@@ -685,6 +722,7 @@ def mark_job(user_job_id: int, payload: MarkIn, current_user: User = Depends(get
     uj.status = payload.status
     if payload.status == "applied" and not uj.applied_at:
         uj.applied_at = utcnow()
+    compact_user_job_row(uj)
     safe_commit(db)
     return {"ok": True}
 
@@ -703,6 +741,7 @@ def mark_bulk(payload: MarkBulkIn, current_user: User = Depends(get_current_user
         uj.status = payload.status
         if payload.status == "applied" and not uj.applied_at:
             uj.applied_at = utcnow()
+        compact_user_job_row(uj)
     safe_commit(db)
     return {"ok": True, "count": len(rows)}
 
@@ -992,7 +1031,8 @@ def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_use
         raise HTTPException(status_code=404, detail="Job not found")
     uj, listing = row
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
-    kit = build_applicant_kit(current_user, prof, uj, listing)
+    letter, _, _ = _lazy_cover_preview(prof, uj, listing)
+    kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)
     kit["user_job_id"] = uj.id
     kit["job_title"] = listing.title
     kit["company"] = listing.company
@@ -1021,7 +1061,8 @@ def stage_manual_apply(user_job_id: int, current_user: User = Depends(get_curren
             pass
     _staged_file(current_user.id).write_text(json.dumps({"user_job_id": uj.id}), encoding="utf-8")
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
-    kit = build_applicant_kit(current_user, prof, uj, listing)
+    letter, _, _ = _lazy_cover_preview(prof, uj, listing)
+    kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)
     kit["user_job_id"] = uj.id
     kit["job_title"] = listing.title
     kit["company"] = listing.company
@@ -1045,7 +1086,8 @@ def auto_fill_job_form(user_job_id: int, current_user: User = Depends(get_curren
             listing.apply_url = resolved["apply_url"]
             safe_commit(db)
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
-    kit = build_applicant_kit(current_user, prof, uj, listing)
+    letter, _, _ = _lazy_cover_preview(prof, uj, listing)
+    kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)
     return auto_fill_application_form(
         kit,
         resume_path=(prof.resume_path if prof else "") or "",

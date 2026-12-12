@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { FilePenLine, FileUp, Github, Plus, Save } from 'lucide-react'
+import { Database, FilePenLine, FileUp, Github, Plus, Save } from 'lucide-react'
 import { apiFetch } from '../api'
 
 export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onNotify, onOpenResumeEditor }) {
@@ -24,6 +24,20 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
   const [declineEeo, setDeclineEeo] = useState(true)
   const [privacyConsent, setPrivacyConsent] = useState(true)
   const [busy, setBusy] = useState('')
+  const [storageInfo, setStorageInfo] = useState(null)
+
+  async function loadStorage() {
+    try {
+      const res = await apiFetch('/api/profile/storage')
+      setStorageInfo(res)
+    } catch {
+      // ignore optional stats error
+    }
+  }
+
+  useEffect(() => {
+    loadStorage()
+  }, [])
 
   useEffect(() => {
     if (!profile) return
@@ -97,7 +111,7 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
       fd.append('file', file)
       const res = await apiFetch('/api/profile/resume', { method: 'POST', body: fd })
       onNotify(`Uploaded ${res.resume_filename} (${res.resume_skills.length} skills detected).`, 'ok')
-      await Promise.all([onReloadProfile(), onReloadJobs()])
+      await Promise.all([onReloadProfile(), onReloadJobs(), loadStorage()])
     } catch (e) {
       onNotify(e.message, 'err')
     } finally {
@@ -112,6 +126,19 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
       const res = await apiFetch('/api/profile/github-sync', { method: 'POST' })
       onNotify(`Synced @${res.github.username}: ${res.github.projects.length} repos found.`, 'ok')
       await Promise.all([onReloadProfile(), onReloadJobs()])
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleCompactStorage() {
+    setBusy('compact')
+    try {
+      const res = await apiFetch('/api/profile/compact-storage', { method: 'POST' })
+      if (res?.storage) setStorageInfo(res.storage)
+      onNotify('Compacted user storage & preserved bounced blocklist in minimal space.', 'ok')
     } catch (e) {
       onNotify(e.message, 'err')
     } finally {
@@ -317,6 +344,36 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
                 </div>
               </div>
             ))}
+          </div>
+        )}
+      </div>
+
+      <div className="card">
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
+          <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Database size={18} /> Per-User Storage &amp; Bounce Protection
+          </h3>
+          <button type="button" className="btn sm" disabled={!!busy} onClick={handleCompactStorage}>
+            {busy === 'compact' ? 'Compacting...' : 'Compact Storage'}
+          </button>
+        </div>
+        <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 10 }}>
+          Each account stays completely isolated with zlib-compressed resume blobs, lazy cover letters, and permanent compact bounced-email tracking.
+        </div>
+        {storageInfo && (
+          <div className="chip-grid">
+            <span className="pill mid">
+              Resume DB: {storageInfo.resume_stored_kb} KB (orig {storageInfo.resume_original_kb} KB)
+            </span>
+            <span className="pill">Your Jobs: {storageInfo.user_jobs_count}</span>
+            <span className="pill bounce">
+              Bounced Kept: {storageInfo.bounced_jobs_kept} jobs · {storageInfo.bounced_emails_blocked} blocked emails
+            </span>
+            <span className="pill">Compact Skipped: {storageInfo.dismissed_compact_count}</span>
+            <span className="pill">Shared Catalog: {storageInfo.shared_catalog_count}</span>
+            {storageInfo.db_file_kb !== null && (
+              <span className="pill high">DB File: {storageInfo.db_file_kb} KB</span>
+            )}
           </div>
         )}
       </div>

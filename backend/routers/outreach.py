@@ -60,6 +60,8 @@ def apply_batch(payload: ApplyBatchIn, current_user: User = Depends(get_current_
             max_per_day_override=effective_daily_cap(current_user, prof.max_per_day if prof else None),
             allow_ai=premium,
         )
+        if res.get("sent"):
+            autopilot_manager.schedule_post_send_reply_check(current_user.id)
         return {"ok": True, **res}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -73,6 +75,15 @@ def check_replies(current_user: User = Depends(get_current_user), db: Session = 
         return {"ok": True, **check_user_replies(db, current_user.id, prof, _secrets_dict(sec))}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.post("/watch-replies")
+def watch_replies(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Lightweight incremental IMAP reply check & analysis (UID delta only, throttled per user)."""
+    try:
+        return autopilot_manager.watch_replies_if_due(db, current_user.id, min_interval_sec=20)
+    except Exception as e:
+        return {"ok": False, "error": str(e), "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
 
 
 @router.post("/analyze-jobs")
@@ -175,6 +186,8 @@ def send_follow_ups_endpoint(payload: FollowUpIn, current_user: User = Depends(g
             limit=cap,
             max_per_day_override=effective_daily_cap(current_user, prof.max_per_day if prof else None),
         )
+        if res.get("sent"):
+            autopilot_manager.schedule_post_send_reply_check(current_user.id)
         return {"ok": True, **res}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))

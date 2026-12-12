@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 from backend.database import safe_commit
 from backend.models import BouncedEmail, JobListing, SentHash, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, utcnow
 from backend.services.matcher import generate_cover_letter, strip_html
+from backend.services.storage import compact_user_job_row, prune_compact_storage, unpack_resume_blob
 
 try:
     from zoneinfo import ZoneInfo
@@ -494,6 +495,7 @@ def analyze_and_recover_bounced_jobs(
         if not recovered:
             if "[Bounce-Analyzed]" not in (uj.notes or ""):
                 uj.notes = ((uj.notes or "") + " [Bounce-Analyzed]").strip()
+            compact_user_job_row(uj)
             stats["unrecoverable"] += 1
             stats["details"].append({"id": uj.id, "company": listing.company, "action": "unrecoverable"})
 
@@ -1256,9 +1258,10 @@ def _get_resume_attachment(profile: UserProfile) -> tuple[bytes, str, str]:
         return raw, name, Path(name).suffix.lstrip(".").lower()
     blob = getattr(profile, "resume_blob", None)
     if blob:
-        raw = bytes(blob)
-        name = filename or "resume.pdf"
-        return raw, name, Path(name).suffix.lstrip(".").lower()
+        raw = unpack_resume_blob(blob)
+        if raw:
+            name = filename or "resume.pdf"
+            return raw, name, Path(name).suffix.lstrip(".").lower()
     if (profile.resume_text or "").strip():
         name = filename or "resume.txt"
         return profile.resume_text.encode("utf-8"), name, "txt"
@@ -1453,6 +1456,7 @@ def apply_user_jobs_batch(
             if not ok_mx:
                 uj.status = "bounced"
                 uj.notes = ((uj.notes or "") + f" [MX-Guard: {mx_reason}]").strip()
+                compact_user_job_row(uj)
                 safe_commit(db)
                 skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
                 continue
@@ -1460,6 +1464,7 @@ def apply_user_jobs_batch(
             if dedupe_domain and rk[0] and rk[1] and rk in recent_role_keys:
                 uj.status = "skip"
                 uj.notes = ((uj.notes or "") + " [Auto-Skipped: already applied to this role within 15 days]").strip()
+                compact_user_job_row(uj)
                 safe_commit(db)
                 skipped.append({"id": ujid, "reason": "already applied to this role within 15 days"})
                 continue
@@ -1507,6 +1512,7 @@ def apply_user_jobs_batch(
                 quarantine_email(db, user_id, email_addr, reason=str(e))
                 uj.status = "bounced"
                 uj.notes = f"SMTP rejected: {e}"
+                compact_user_job_row(uj)
                 safe_commit(db)
                 errors.append({"id": ujid, "error": f"Rejected & quarantined {email_addr}: {e}"})
             except Exception as e:
@@ -2054,7 +2060,43 @@ def send_follow_ups_batch(
     return {"sent": sent, "errors": errors}
 
 
-def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, days: int = 30) -> dict:
+def _header_might_match_tracked(
+    sender_low: str,
+    sender_dom: str,
+    reply_low: str,
+    reply_dom: str,
+    subj_low: str,
+    from_low: str,
+    refs: str,
+    is_bounce: bool,
+    tracked_mids: set[str],
+    tracked_emails: set[str],
+    tracked_domains: set[str],
+    tracked_companies: set[str],
+) -> bool:
+    """Fast header check so personal/unrelated inbox messages never trigger full body downloads."""
+    if is_bounce:
+        return True
+    if refs and any(mid in refs for mid in tracked_mids):
+        return True
+    if sender_low in tracked_emails or reply_low in tracked_emails:
+        return True
+    if sender_dom in tracked_domains or reply_dom in tracked_domains:
+        return True
+    hay = f"{subj_low}\n{from_low}"
+    return any(comp in hay for comp in tracked_companies)
+
+
+def check_user_replies(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    days: int = 30,
+    incremental: bool = False,
+    refresh_only_replied: bool = False,
+) -> dict:
+    """Sync inbox replies (incrementally by IMAP UID when possible) matching tracked jobs and analyze next actions."""
     user = (profile.smtp_user or profile.contact_email or "").strip()
     pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
     if not (user and pwd):
@@ -2076,22 +2118,87 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
         .all()
     )
     if not tracked:
-        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "matches": []}
+        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "incremental": bool(incremental), "matches": []}
+
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if not ap_st:
+        ap_st = UserAutopilotState(user_id=user_id)
+        db.add(ap_st)
+        safe_commit(db)
+
+    tracked_mids: set[str] = set()
+    tracked_emails: set[str] = set()
+    tracked_domains: set[str] = set()
+    tracked_companies: set[str] = set()
+    for uj, listing in tracked:
+        mid = (uj.message_id or "").strip().lower()
+        if mid:
+            tracked_mids.add(mid)
+        em = (uj.email_override or listing.email or "").strip().lower()
+        if em:
+            tracked_emails.add(em)
+            if "@" in em:
+                dom = em.split("@")[-1]
+                if dom and dom not in _FREEMAIL_DOMAINS:
+                    tracked_domains.add(dom)
+        comp = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp)\b\.?", "", (listing.company or "").strip().lower()).strip()
+        if len(comp) >= 4:
+            tracked_companies.add(comp)
 
     dates = [uj.applied_at.date() for uj, _ in tracked if uj.applied_at]
     since_date = (min(dates) - timedelta(days=1)) if dates else (date.today() - timedelta(days=days))
     since_str = since_date.strftime("%d-%b-%Y")
 
     matches, new_replies, bounces, checked = [], 0, 0, 0
-    with imaplib.IMAP4_SSL(imap_host, imap_port) as mail:
+    stored_uidv = (getattr(ap_st, "imap_uid_validity", "") or "").strip()
+    last_uid = int(getattr(ap_st, "last_reply_uid", 0) or 0)
+    use_uid_delta = False
+
+    with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=15) as mail:
         mail.login(user, pwd)
         mail.select("INBOX", readonly=True)
-        status, data = mail.search(None, f'(SINCE "{since_str}")')
+
+        uidv = ""
+        try:
+            _, uv_list = mail.response("UIDVALIDITY")
+            if uv_list and uv_list[0]:
+                uidv = uv_list[0].decode("ascii", errors="ignore").strip()
+        except Exception:
+            uidv = ""
+
+        use_uid_delta = bool(incremental and last_uid > 0 and (not uidv or not stored_uidv or uidv == stored_uidv))
+        if use_uid_delta:
+            status, data = mail.uid("search", None, f"UID {last_uid + 1}:*")
+        else:
+            status, data = mail.uid("search", None, f'(SINCE "{since_str}")')
+
         if status != "OK" or not data or not data[0]:
-            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "matches": []}
-        for num in data[0].split()[-400:]:
+            ap_st.last_reply_checked_at = utcnow().isoformat(timespec="seconds")
+            if uidv:
+                ap_st.imap_uid_validity = uidv[:32]
+            safe_commit(db)
+            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "incremental": use_uid_delta, "matches": []}
+
+        raw_uids = [u for u in data[0].split() if u.isdigit()]
+        if use_uid_delta:
+            uids = [u for u in raw_uids if int(u) > last_uid][-200:]
+        else:
+            uids = raw_uids[-300:]
+
+        if not uids:
+            ap_st.last_reply_checked_at = utcnow().isoformat(timespec="seconds")
+            if uidv:
+                ap_st.imap_uid_validity = uidv[:32]
+            safe_commit(db)
+            return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "incremental": use_uid_delta, "matches": []}
+
+        max_seen_uid = last_uid
+        for uid_b in uids:
+            uid_int = int(uid_b)
+            if uid_int > max_seen_uid:
+                max_seen_uid = uid_int
             checked += 1
-            st_h, hdr_data = mail.fetch(num, "(BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO SUBJECT DATE IN-REPLY-TO REFERENCES)])")
+            st_h, hdr_data = mail.uid("fetch", uid_b, "(BODY.PEEK[HEADER.FIELDS (FROM REPLY-TO SUBJECT DATE IN-REPLY-TO REFERENCES)])")
             if st_h != "OK" or not hdr_data or not isinstance(hdr_data[0], tuple):
                 continue
             hdr_msg = email_pkg.message_from_bytes(hdr_data[0][1])
@@ -2107,8 +2214,12 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
             sender_dom = sender_low.split("@")[-1] if "@" in sender_low else ""
             reply_dom = reply_low.split("@")[-1] if "@" in reply_low else ""
             subj_low = subject.lower()
+            from_low = from_display.lower()
             refs = f"{hdr_msg.get('In-Reply-To', '')} {hdr_msg.get('References', '')}".lower()
-            is_bounce = any(k in sender_low for k in ("mailer-daemon", "postmaster")) or "delivery status notification" in subj_low
+            is_bounce = (
+                any(k in sender_low for k in ("mailer-daemon", "postmaster"))
+                or any(k in subj_low for k in ("delivery status notification", "undeliverable", "failure notice", "mail delivery"))
+            )
 
             if not is_bounce:
                 if sender_dom in _NOISE_REPLY_DOMAINS or any(sender_dom.endswith("." + d) for d in _NOISE_REPLY_DOMAINS):
@@ -2116,7 +2227,13 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                 if any(k in sender_low for k in ("newsletter", "jobalerts", "accommodat", "accessib", "recruiting-support")):
                     continue
 
-            st, msg_data = mail.fetch(num, "(BODY.PEEK[])")
+            if not _header_might_match_tracked(
+                sender_low, sender_dom, reply_low, reply_dom, subj_low, from_low, refs,
+                is_bounce, tracked_mids, tracked_emails, tracked_domains, tracked_companies,
+            ):
+                continue
+
+            st, msg_data = mail.uid("fetch", uid_b, "(BODY.PEEK[])")
             if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                 continue
             msg = email_pkg.message_from_bytes(msg_data[0][1])
@@ -2162,7 +2279,7 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                 continue
             uj, listing = best
             subj_saved = f"[Delivery Notice] {subject}" if is_bounce and not subject.startswith("[Delivery") else subject
-            snippet = body[:500]
+            snippet = body[:220]
             was_empty = uj.replied_at is None
             rkind = classify_reply_kind(subj_saved, body, sender_email=sender_email, is_bounce=is_bounce)
             is_failure = (rkind == "bounce")
@@ -2186,8 +2303,8 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                 elif next_stage == "rejected" and uj.status in ("applied", "new"):
                     uj.status = "rejected"
             if (from_display or sender_email or subj_saved or snippet) and (uj.reply_date != dt_iso or uj.reply_subject != subj_saved):
-                uj.reply_from = from_display or sender_email
-                uj.reply_subject = subj_saved
+                uj.reply_from = (from_display or sender_email)[:160]
+                uj.reply_subject = subj_saved[:180]
                 uj.reply_date = dt_iso
                 uj.reply_snippet = snippet
                 uj.replied_at = utcnow()
@@ -2195,15 +2312,31 @@ def check_user_replies(db: Session, user_id: int, profile: UserProfile, secrets_
                     new_replies += 1
             next_step = analyze_reply_next_step(uj, listing, subject=subj_saved, body=body, sender_email=from_display or sender_email)
             uj.notes = upsert_next_action_note(uj.notes or "", next_step)
+            compact_user_job_row(uj)
             matches.append({
                 "job_id": uj.id, "title": listing.title, "company": listing.company,
                 "from": uj.reply_from, "subject": subj_saved, "date": dt_iso,
                 "is_bounce": is_failure, "next_action": next_step, "snippet": snippet[:180],
             })
+
+    if max_seen_uid > last_uid:
+        ap_st.last_reply_uid = max_seen_uid
+    if uidv:
+        ap_st.imap_uid_validity = uidv[:32]
+    ap_st.last_reply_checked_at = utcnow().isoformat(timespec="seconds")
     safe_commit(db)
     recovered = analyze_and_recover_bounced_jobs(db, user_id, profile, limit=25, force=False) if bounces > 0 else {"checked": 0, "converted_web_apply": 0, "found_alt_email": 0, "fixed_typo": 0}
-    analyzed = refresh_job_next_step_notes(db, user_id, weekend_policy="smart", only_replied=False)
-    return {"checked": checked, "matched": len(matches), "new_replies": new_replies, "bounces": bounces, "analyzed": analyzed, "recovered": recovered, "matches": matches}
+    analyzed = refresh_job_next_step_notes(db, user_id, weekend_policy="smart", only_replied=refresh_only_replied)
+    return {
+        "checked": checked,
+        "matched": len(matches),
+        "new_replies": new_replies,
+        "bounces": bounces,
+        "analyzed": analyzed,
+        "recovered": recovered,
+        "incremental": use_uid_delta,
+        "matches": matches,
+    }
 
 
 _AGGREGATOR_ONLY_SOURCES = {
@@ -2506,6 +2639,7 @@ def recheck_skipped_and_failed_jobs(
     checked = 0
     recovered_ids: list[int] = []
     discarded = 0
+    bounced_kept = 0
     discard_reasons: Counter = Counter()
     probe_used = 0
     _MAX_PROBES = 15
@@ -2571,15 +2705,28 @@ def recheck_skipped_and_failed_jobs(
             ).delete(synchronize_session=False)
             recovered_ids.append(uj.id)
         else:
-            # Transition failed/unapply-able jobs through skip cleanly, record dismissal snapshot, and remove from user_jobs
-            uj.status = "skip"
-            record_dismissed_job(db, user_id, listing, ev["reason"], prof_sig)
-            discard_reasons[ev["reason"]] += 1
-            discarded += 1
-            db.delete(uj)
+            if uj.status == "bounced":
+                # Keep bounced record permanently per user in minimal compacted space & quarantine the bad email
+                em_b = (uj.email_override or listing.email or "").strip().lower()
+                if em_b:
+                    quarantine_email(db, user_id, em_b, reason=uj.reply_subject or "bounced email")
+                uj.notes = _SKIP_NOISE_TAG_RE.sub("", uj.notes or "").strip()
+                compact_user_job_row(uj)
+                bounced_kept += 1
+            else:
+                # Transition unapply-able skipped jobs through dismissal snapshot and remove bloated user_job
+                uj.status = "skip"
+                record_dismissed_job(db, user_id, listing, ev["reason"], prof_sig)
+                discard_reasons[ev["reason"]] += 1
+                discarded += 1
+                db.delete(uj)
 
     ap_st.last_recheck_at = now_dt.isoformat(timespec="seconds")
     safe_commit(db)
+    try:
+        prune_compact_storage(db, user_id=user_id, force=False)
+    except Exception:
+        pass
 
     if recovered_ids:
         refresh_job_next_step_notes(db, user_id, only_replied=False)
@@ -2589,6 +2736,7 @@ def recheck_skipped_and_failed_jobs(
         "checked": checked,
         "recovered": len(recovered_ids),
         "discarded": discarded,
+        "bounced_kept": bounced_kept,
         "recovered_ids": recovered_ids,
         "discard_reasons": dict(discard_reasons),
         "last_recheck_at": ap_st.last_recheck_at,

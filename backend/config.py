@@ -22,7 +22,7 @@ DATABASE_URL = _raw_db_url
 SESSION_COOKIE_NAME = "jobpilot_session"
 ADMIN_SESSION_COOKIE_NAME = "pinghr_admin_session"
 SESSION_TTL_DAYS = 14
-MAX_RESUME_BYTES = 8 * 1024 * 1024  # 8 MB
+MAX_RESUME_BYTES = 3 * 1024 * 1024  # 3 MB (compressed in DB)
 
 FREE_DAILY_CAP = 5
 PREMIUM_DAILY_CAP = 100

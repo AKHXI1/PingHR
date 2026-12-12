@@ -18,6 +18,12 @@ from backend.services.matcher import (
 )
 from backend.services.outreach import test_user_smtp
 from backend.services.scraper import ALL_SOURCES, rescore_user_jobs
+from backend.services.storage import (
+    get_user_storage_stats,
+    prune_compact_storage,
+    save_user_resume_file,
+    unpack_resume_blob,
+)
 
 router = APIRouter(prefix="/api/profile", tags=["profile"])
 
@@ -172,17 +178,20 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
         if prof.resume_text:
             prof.resume_skills_json = json.dumps(find_skills(prof.resume_text, extra_skills=cleaned_custom))
     if payload.resume_text_override is not None:
-        prof.resume_text = payload.resume_text_override
+        prof.resume_text = payload.resume_text_override[:40000]
         custom = json.loads(prof.custom_skills_json or "[]")
-        prof.resume_skills_json = json.dumps(find_skills(prof.resume_text, extra_skills=custom))
+        res_skills = find_skills(prof.resume_text, extra_skills=custom)
+        prof.resume_skills_json = json.dumps(res_skills)
         if not prof.resume_filename:
-            prof.resume_filename = "pasted_resume.txt"
-            user_dir = UPLOADS_DIR / str(current_user.id)
-            user_dir.mkdir(parents=True, exist_ok=True)
-            txt_path = user_dir / "pasted_resume.txt"
-            txt_path.write_text(prof.resume_text, encoding="utf-8")
-            prof.resume_path = str(txt_path)
-            prof.resume_blob = prof.resume_text.encode("utf-8")
+            save_user_resume_file(
+                prof,
+                current_user.id,
+                prof.resume_text.encode("utf-8"),
+                "pasted_resume.txt",
+                prof.resume_text,
+                "pasted_resume.txt",
+                res_skills,
+            )
 
     if payload.search is not None:
         s = payload.search
@@ -297,26 +306,18 @@ async def upload_resume(
         raise HTTPException(status_code=400, detail="Unsupported file type. Upload .pdf, .docx, .txt, or .md.")
     raw = await file.read()
     if len(raw) > MAX_RESUME_BYTES:
-        raise HTTPException(status_code=400, detail="Resume exceeds 8 MB limit.")
+        mb = MAX_RESUME_BYTES // (1024 * 1024)
+        raise HTTPException(status_code=400, detail=f"Resume exceeds {mb} MB limit (keeps cloud database compact).")
     try:
         text = extract_resume_text(raw, filename=filename)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Could not parse resume: {e}")
 
-    user_dir = UPLOADS_DIR / str(current_user.id)
-    user_dir.mkdir(parents=True, exist_ok=True)
-    dest = user_dir / f"resume{ext}"
-    dest.write_bytes(raw)
-
     prof = _get_or_init_profile(db, current_user)
     custom = json.loads(prof.custom_skills_json or "[]")
     res_skills = find_skills(text, extra_skills=custom)
-    prof.resume_filename = filename
-    prof.resume_path = str(dest)
-    prof.resume_blob = raw
-    prof.resume_text = text
-    prof.resume_skills_json = json.dumps(res_skills)
-    db.commit()
+    save_user_resume_file(prof, current_user.id, raw, filename, text, f"resume{ext}", res_skills)
+    safe_commit(db)
 
     return {
         "ok": True,
@@ -331,7 +332,7 @@ async def upload_resume(
 def download_resume_file(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Serve the user's uploaded resume binary for local browser auto-fill & Chrome extension attachment."""
     prof = _get_or_init_profile(db, current_user)
-    raw = bytes(prof.resume_blob) if prof.resume_blob else b""
+    raw = unpack_resume_blob(prof.resume_blob) if prof.resume_blob else b""
     if not raw and prof.resume_path:
         p = Path(prof.resume_path)
         if p.is_file():
@@ -463,3 +464,14 @@ def test_smtp_conn(current_user: User = Depends(get_current_user), db: Session =
         return {"ok": True, **res}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@router.get("/storage")
+def profile_storage_stats(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return {"ok": True, **get_user_storage_stats(db, current_user.id)}
+
+
+@router.post("/compact-storage")
+def compact_profile_storage(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    res = prune_compact_storage(db, user_id=current_user.id, force=True)
+    return {"ok": True, "compacted": res, "storage": get_user_storage_stats(db, current_user.id)}

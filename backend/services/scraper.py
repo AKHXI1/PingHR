@@ -1097,7 +1097,7 @@ def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, 
     new_objs: list[JobListing] = []
     for raw_src, raw_ext, item in prepared:
         raw_desc_full = str(item.get("description") or "")
-        desc_clean = _clean_str(raw_desc_full, 6000)
+        desc_clean = _clean_str(raw_desc_full, 3000)
         raw_email = _clean_str(item.get("email") or find_email_in_text(raw_desc_full), 255)
         title_val = _clean_str(item.get("title"), 300)
         company_val = _clean_str(item.get("company"), 200)
@@ -1151,7 +1151,7 @@ def _upsert_listing(db: Session, item: dict) -> JobListing:
     src = _clean_str(item.get("source") or "unknown", 50)
     ext_id = _clean_str(item.get("ext_id"), 255)
     existing = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id).first()
-    desc_clean = _clean_str(item.get("description"), 6000)
+    desc_clean = _clean_str(item.get("description"), 3000)
     raw_email = _clean_str(item.get("email") or find_email_in_text(desc_clean), 255)
     title_val = _clean_str(item.get("title"), 300)
     company_val = _clean_str(item.get("company"), 200)
@@ -1480,23 +1480,16 @@ def fetch_and_score_for_user(
             added += 1
         safe_commit(db)
 
-        # Draft fast initial cover letters (AI runs on Redraft or Send so scanning stays fast)
-        for uj, listing, matched in sorted(new_user_jobs, key=lambda x: x[0].score, reverse=True)[:150]:
-            j_dict = {
-                "id": uj.id,
-                "title": listing.title,
-                "company": listing.company,
-                "location": listing.location,
-                "description": listing.description,
-                "exp_label": uj.exp_label,
-            }
-            letter, subject, fit_reason = generate_cover_letter(
-                profile, secrets_dict, j_dict, matched, gh, sent_hashes=sent_hashes, use_ai=False
-            )
-            uj.cover_letter = letter
-            uj.email_subject = subject
-            uj.fit_reason = fit_reason
+        # Store lightweight fit_reason only; cover letters draft lazily on view/send to save DB storage
+        for uj, listing, matched in new_user_jobs:
+            top_sk = ", ".join(matched[:5]) or "general fit"
+            uj.fit_reason = f"Skills: {top_sk} | Level: {uj.exp_label or 'Any'}"[:240]
         safe_commit(db)
+        try:
+            from backend.services.storage import prune_compact_storage
+            prune_compact_storage(db, user_id=user_id, force=False)
+        except Exception:
+            pass
 
     return {
         "added": added,
@@ -2317,6 +2310,9 @@ def import_and_match_job_url(
             verify_mx=bool(profile.verify_mx),
             allow_ai=allow_ai,
         )
+        if send_res.get("sent"):
+            from backend.services.autopilot import autopilot_manager
+            autopilot_manager.schedule_post_send_reply_check(user_id)
 
     if matched_ids:
         refresh_job_next_step_notes(db, user_id)

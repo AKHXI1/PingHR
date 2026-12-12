@@ -9,6 +9,7 @@ from pathlib import Path
 
 from backend.config import DATA_DIR
 from backend.models import DEFAULT_ATS_DEFAULTS, JobListing, User, UserJob, UserProfile
+from backend.services.storage import unpack_resume_blob
 
 
 def _load_ats_defaults(profile: UserProfile | None) -> dict:
@@ -144,11 +145,13 @@ def _resolve_resume_temp_file(resume_path: str, resume_blob: bytes | None, resum
     if resume_path and Path(resume_path).exists():
         return str(resume_path), False
     if resume_blob:
-        suffix = Path(resume_filename or "resume.pdf").suffix or ".pdf"
-        fd, tmp_path = tempfile.mkstemp(prefix="pinghr_resume_", suffix=suffix)
-        with os.fdopen(fd, "wb") as f:
-            f.write(resume_blob)
-        return tmp_path, True
+        raw = unpack_resume_blob(resume_blob)
+        if raw:
+            suffix = Path(resume_filename or "resume.pdf").suffix or ".pdf"
+            fd, tmp_path = tempfile.mkstemp(prefix="pinghr_resume_", suffix=suffix)
+            with os.fdopen(fd, "wb") as f:
+                f.write(raw)
+            return tmp_path, True
     return "", False
 
 

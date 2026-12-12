@@ -30,6 +30,7 @@ from backend.services.outreach import (
     verify_email_deliverability,
 )
 from backend.services.scraper import REGION_DEFS, ROLE_PRESETS, fetch_and_score_for_user
+from backend.services.storage import prune_compact_storage
 
 
 def _get_secrets_dict(secrets: UserSecrets | None) -> dict:
@@ -208,11 +209,36 @@ class UserAutopilotWorker:
                 next_run_str = st.next_run
             finally:
                 db.close()
-            self.log("SLEEP", f"Sleeping {mins}m until {next_run_str}...")
-            for _ in range(mins * 60):
+            self.log("SLEEP", f"Sleeping {mins}m until {next_run_str} (instant IMAP reply watch active)...")
+            for sec_i in range(mins * 60):
                 if self._stop_event.is_set():
                     break
                 time.sleep(1)
+                if sec_i > 0 and sec_i % 30 == 0 and not self._cycle_running:
+                    try:
+                        wdb = SessionLocal()
+                        try:
+                            prof_w = wdb.query(UserProfile).filter(UserProfile.user_id == self.user_id).first()
+                            sec_w = wdb.query(UserSecrets).filter(UserSecrets.user_id == self.user_id).first()
+                            sd_w = _get_secrets_dict(sec_w)
+                            if prof_w and (prof_w.smtp_user or prof_w.contact_email) and sd_w.get("smtp_password"):
+                                rep_w = check_user_replies(
+                                    wdb,
+                                    self.user_id,
+                                    prof_w,
+                                    sd_w,
+                                    incremental=True,
+                                    refresh_only_replied=True,
+                                )
+                                if rep_w.get("new_replies") or rep_w.get("bounces"):
+                                    self.log(
+                                        "INSTANT-REPLY",
+                                        f"Analyzed {rep_w.get('new_replies', 0)} new reply(ies), {rep_w.get('bounces', 0)} bounce(s) immediately.",
+                                    )
+                        finally:
+                            wdb.close()
+                    except Exception:
+                        pass
 
     def _dispatch_eligible_emails(
         self,
@@ -338,6 +364,8 @@ class UserAutopilotWorker:
                 self.log("MX-GUARD", f"Skipped [{sk['id']}]: {sk['reason']}")
             for er in res["errors"]:
                 self.log("ERROR", f"Stopped [{er['id']}]: {er['error']}")
+            if res["sent"]:
+                autopilot_manager.schedule_post_send_reply_check(self.user_id)
         elif log_empty:
             if held_count > 0:
                 self.log(
@@ -787,6 +815,11 @@ class UserAutopilotWorker:
             except Exception:
                 pass
 
+            try:
+                prune_compact_storage(db, user_id=self.user_id, force=False)
+            except Exception:
+                pass
+
             st.last_stats_json = json.dumps(stats)
             safe_commit(db)
             return stats
@@ -800,12 +833,79 @@ class AutopilotManager:
     def __init__(self):
         self._lock = threading.Lock()
         self._workers: dict[int, UserAutopilotWorker] = {}
+        self._watch_last: dict[int, float] = {}
+        self._watch_locks: dict[int, threading.Lock] = {}
+        self._post_send_gen: dict[int, int] = {}
 
     def get_worker(self, user_id: int) -> UserAutopilotWorker:
         with self._lock:
             if user_id not in self._workers:
                 self._workers[user_id] = UserAutopilotWorker(user_id)
             return self._workers[user_id]
+
+    def _get_watch_lock(self, user_id: int) -> threading.Lock:
+        with self._lock:
+            if user_id not in self._watch_locks:
+                self._watch_locks[user_id] = threading.Lock()
+            return self._watch_locks[user_id]
+
+    def _run_incremental_reply_check(self, db, user_id: int) -> dict:
+        prof = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
+        sec = db.query(UserSecrets).filter(UserSecrets.user_id == user_id).first()
+        sd = _get_secrets_dict(sec)
+        if not prof or not (prof.smtp_user or prof.contact_email) or not sd.get("smtp_password"):
+            return {"ok": True, "skipped": True, "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
+        res = check_user_replies(db, user_id, prof, sd, incremental=True, refresh_only_replied=True)
+        self._watch_last[user_id] = time.time()
+        return {"ok": True, "skipped": False, **res}
+
+    def schedule_post_send_reply_check(self, user_id: int, delays: tuple[int, ...] = (12, 45)) -> None:
+        """Schedule fast debounced incremental IMAP reply checks right after sending emails."""
+        with self._lock:
+            gen = self._post_send_gen.get(user_id, 0) + 1
+            self._post_send_gen[user_id] = gen
+
+        def _runner():
+            prev_delay = 0
+            for d in delays:
+                time.sleep(max(1, d - prev_delay))
+                prev_delay = d
+                with self._lock:
+                    if self._post_send_gen.get(user_id) != gen:
+                        return
+                wlock = self._get_watch_lock(user_id)
+                if not wlock.acquire(blocking=False):
+                    continue
+                db = SessionLocal()
+                try:
+                    rep = self._run_incremental_reply_check(db, user_id)
+                    if rep.get("new_replies") or rep.get("bounces"):
+                        self.get_worker(user_id).log(
+                            "INSTANT-REPLY",
+                            f"Post-send watch: {rep.get('new_replies', 0)} reply(ies), {rep.get('bounces', 0)} bounce(s) analyzed.",
+                        )
+                except Exception:
+                    pass
+                finally:
+                    db.close()
+                    wlock.release()
+
+        threading.Thread(target=_runner, daemon=True, name=f"reply-watch-u{user_id}").start()
+
+    def watch_replies_if_due(self, db, user_id: int, min_interval_sec: int = 20) -> dict:
+        """Throttled fast UI reply watch using IMAP UID delta (skipped if checked recently or no IMAP)."""
+        now_ts = time.time()
+        last_ts = self._watch_last.get(user_id, 0.0)
+        if (now_ts - last_ts) < min_interval_sec:
+            return {"ok": True, "throttled": True, "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
+        wlock = self._get_watch_lock(user_id)
+        if not wlock.acquire(blocking=False):
+            return {"ok": True, "throttled": True, "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
+        try:
+            self._watch_last[user_id] = time.time()
+            return self._run_incremental_reply_check(db, user_id)
+        finally:
+            wlock.release()
 
     def stop_all(self, persist_disable: bool = False):
         with self._lock:

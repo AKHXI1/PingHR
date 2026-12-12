@@ -85,6 +85,29 @@ export default function App() {
   }, [])
 
   const autopilotRunning = Boolean(jobsData?.stats?.autopilot_running)
+  const imapReady = Boolean((profile?.apply?.smtp_user || profile?.contact_email) && profile?.keys?.smtp_password_set)
+  const appliedTotal = Number(jobsData?.stats?.applied_total ?? 0)
+  const bouncedTotal = Number(jobsData?.stats?.bounced ?? 0)
+  const prevAppliedRef = useRef(0)
+
+  async function checkInboxIncrementalQuiet() {
+    if (!imapReady || document.visibilityState !== 'visible') return
+    try {
+      const res = await apiFetch('/api/outreach/watch-replies', { method: 'POST' })
+      if (res && !res.skipped && !res.throttled && (res.new_replies > 0 || res.bounces > 0 || res.matched > 0)) {
+        await refreshJobsQuiet()
+        if (res.new_replies > 0 || res.bounces > 0) {
+          const first = (res.matches || [])[0]
+          const summary = first?.next_action
+            ? `${first.company}: ${first.next_action}`
+            : `Analyzed ${res.new_replies || 0} new reply(ies), ${res.bounces || 0} bounce(s).`
+          notify(summary, res.bounces > 0 && !res.new_replies ? 'warn' : 'ok')
+        }
+      }
+    } catch {
+      // ignore transient background reply watch errors
+    }
+  }
 
   useEffect(() => {
     if (!user) return
@@ -106,6 +129,24 @@ export default function App() {
       if (timer) clearInterval(timer)
     }
   }, [Boolean(user), autopilotRunning])
+
+  useEffect(() => {
+    if (!user || !imapReady || (appliedTotal === 0 && bouncedTotal === 0)) return
+    let postSendTimer = null
+    if (appliedTotal > prevAppliedRef.current && prevAppliedRef.current > 0) {
+      postSendTimer = setTimeout(() => {
+        checkInboxIncrementalQuiet()
+      }, 15000)
+    }
+    prevAppliedRef.current = appliedTotal
+    const watchTimer = setInterval(() => {
+      checkInboxIncrementalQuiet()
+    }, 25000)
+    return () => {
+      if (postSendTimer) clearTimeout(postSendTimer)
+      clearInterval(watchTimer)
+    }
+  }, [Boolean(user), imapReady, appliedTotal, bouncedTotal])
 
   async function handleAuthSuccess(authedUser) {
     setUser(authedUser)

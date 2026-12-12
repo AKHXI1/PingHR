@@ -124,3 +124,9 @@ def init_db():
                 conn.execute(text(f"ALTER TABLE user_autopilot_states ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT {bool_false}"))
             if "last_recheck_at" not in acols:
                 conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_recheck_at VARCHAR(40) NOT NULL DEFAULT ''"))
+            if "imap_uid_validity" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN imap_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
+            if "last_reply_uid" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_uid INTEGER NOT NULL DEFAULT 0"))
+            if "last_reply_checked_at" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_checked_at VARCHAR(40) NOT NULL DEFAULT ''"))
