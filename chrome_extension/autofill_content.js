@@ -313,9 +313,9 @@
       const origin = res.origin || '';
       const stagedRecently = res.stagedAt && (Date.now() - res.stagedAt) < 20 * 60 * 1000;
 
-      if (looksLikeApplicationForm() || stagedRecently) {
+      if (looksLikeApplicationForm()) {
         mountWidget(cachedKit, origin);
-        if (stagedRecently && looksLikeApplicationForm() && autoRanUrl !== window.location.href) {
+        if (stagedRecently && autoRanUrl !== window.location.href) {
           autoRanUrl = window.location.href;
           const fillRes = await runAutoFill(cachedKit, true, origin);
           if (fillRes.filled.length > 0) {
