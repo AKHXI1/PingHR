@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react'
-import { Database, FilePenLine, FileUp, Github, Plus, Save } from 'lucide-react'
+import { Database, Download, FilePenLine, FileUp, Github, MailCheck, Plus, Save, Upload } from 'lucide-react'
 import { apiFetch } from '../api'
 
 export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onNotify, onOpenResumeEditor }) {
@@ -141,6 +141,42 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
       onNotify('Compacted user storage & preserved bounced blocklist in minimal space.', 'ok')
     } catch (e) {
       onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleSyncSentMail() {
+    setBusy('sync-sent')
+    try {
+      const res = await apiFetch('/api/outreach/sync-sent-mail', { method: 'POST', body: { days: 180 } })
+      onNotify(
+        `Scanned ${res.scanned_sent} Sent emails (${res.mailbox}) -> synced ${res.new_sent_recipients} recipient(s), marked ${res.queue_marked_applied} queued job(s) Already Applied!`,
+        'ok',
+      )
+      await Promise.all([onReloadJobs(), loadStorage()])
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleImportSyncFile(file) {
+    if (!file) return
+    setBusy('import-sync')
+    try {
+      const txt = await file.text()
+      const bundle = JSON.parse(txt)
+      const res = await apiFetch('/api/profile/import-sync', { method: 'POST', body: bundle })
+      if (res?.storage) setStorageInfo(res.storage)
+      onNotify(
+        `Synced ${res.jobs_imported} imported + ${res.jobs_updated} updated jobs, ${res.queue_marked_applied} queued job(s) marked Applied, ${res.bounced_emails_added} bounced email(s) guarded!`,
+        'ok',
+      )
+      await Promise.all([onReloadProfile(), onReloadJobs()])
+    } catch (e) {
+      onNotify(`Sync import failed: ${e.message}`, 'err')
     } finally {
       setBusy('')
     }
@@ -351,14 +387,36 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
       <div className="card">
         <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10, marginBottom: 10 }}>
           <h3 style={{ margin: 0, display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Database size={18} /> Per-User Storage &amp; Bounce Protection
+            <Database size={18} /> Per-User Storage, Sent Mail &amp; Local History Sync
           </h3>
-          <button type="button" className="btn sm" disabled={!!busy} onClick={handleCompactStorage}>
-            {busy === 'compact' ? 'Compacting...' : 'Compact Storage'}
-          </button>
+          <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+            <button type="button" className="btn sm primary" disabled={!!busy} onClick={handleSyncSentMail}>
+              <MailCheck size={14} /> {busy === 'sync-sent' ? 'Scanning Sent Mail...' : 'Sync From Sent Mail'}
+            </button>
+            <a className="btn sm" href="/api/profile/export-sync" style={{ textDecoration: 'none' }}>
+              <Download size={14} /> Export Sync (.json)
+            </a>
+            <label className="btn sm" style={{ cursor: busy ? 'not-allowed' : 'pointer' }}>
+              <Upload size={14} /> {busy === 'import-sync' ? 'Importing...' : 'Import Local Sync (.json)'}
+              <input
+                type="file"
+                accept=".json"
+                style={{ display: 'none' }}
+                disabled={!!busy}
+                onChange={(e) => {
+                  const f = e.target.files?.[0]
+                  e.target.value = ''
+                  handleImportSyncFile(f)
+                }}
+              />
+            </label>
+            <button type="button" className="btn sm" disabled={!!busy} onClick={handleCompactStorage}>
+              {busy === 'compact' ? 'Compacting...' : 'Compact Storage'}
+            </button>
+          </div>
         </div>
         <div style={{ fontSize: '0.82rem', color: 'var(--muted)', marginBottom: 10 }}>
-          Each account stays completely isolated with zlib-compressed resume blobs, lazy cover letters, and permanent compact bounced-email tracking.
+          Cross-check your queued jobs against Gmail Sent Mail or import a local PingHR sync bundle so already-applied companies never receive duplicate applications. Each account stays isolated with compressed resume blobs and permanent compact bounce guards.
         </div>
         {storageInfo && (
           <div className="chip-grid">
@@ -366,6 +424,9 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
               Resume DB: {storageInfo.resume_stored_kb} KB (orig {storageInfo.resume_original_kb} KB)
             </span>
             <span className="pill">Your Jobs: {storageInfo.user_jobs_count}</span>
+            <span className="pill high">
+              Sent Guarded: {storageInfo.sent_recipients_kept ?? 0} contacts/roles
+            </span>
             <span className="pill bounce">
               Bounced Kept: {storageInfo.bounced_jobs_kept} jobs · {storageInfo.bounced_emails_blocked} blocked emails
             </span>

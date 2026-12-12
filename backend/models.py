@@ -335,6 +335,23 @@ class SentHash(Base):
     created_at = Column(DateTime, default=utcnow, nullable=False)
 
 
+class SentRecipient(Base):
+    """Compact lifetime record of emails/roles already contacted (local sync, Sent Mail, or PingHR dispatch)."""
+    __tablename__ = "sent_recipients"
+    __table_args__ = (UniqueConstraint("user_id", "dedupe_key", name="uq_user_sent_recipient"),)
+
+    id = Column(Integer, primary_key=True)
+    user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
+    dedupe_key = Column(String(255), nullable=False)
+    email = Column(String(255), default="", nullable=False)
+    company_key = Column(String(120), default="", nullable=False)
+    role_key = Column(String(120), default="", nullable=False)
+    company = Column(String(160), default="", nullable=False)
+    title = Column(String(200), default="", nullable=False)
+    source_tag = Column(String(40), default="direct_send", nullable=False)
+    sent_at = Column(DateTime, default=utcnow, nullable=False)
+
+
 class Feedback(Base):
     __tablename__ = "feedbacks"
 

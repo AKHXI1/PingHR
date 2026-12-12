@@ -19,7 +19,9 @@ from backend.services.matcher import (
 from backend.services.outreach import test_user_smtp
 from backend.services.scraper import ALL_SOURCES, rescore_user_jobs
 from backend.services.storage import (
+    export_user_sync_bundle,
     get_user_storage_stats,
+    import_user_sync_bundle,
     prune_compact_storage,
     save_user_resume_file,
     unpack_resume_blob,
@@ -475,3 +477,22 @@ def profile_storage_stats(current_user: User = Depends(get_current_user), db: Se
 def compact_profile_storage(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     res = prune_compact_storage(db, user_id=current_user.id, force=True)
     return {"ok": True, "compacted": res, "storage": get_user_storage_stats(db, current_user.id)}
+
+
+@router.get("/export-sync")
+def export_sync_history(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    bundle = export_user_sync_bundle(db, current_user.id)
+    return Response(
+        content=json.dumps(bundle, separators=(",", ":")),
+        media_type="application/json",
+        headers={"Content-Disposition": 'attachment; filename="pinghr_sync_history.json"'},
+    )
+
+
+@router.post("/import-sync")
+def import_sync_history(payload: dict, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    try:
+        res = import_user_sync_bundle(db, current_user.id, payload)
+        return {"ok": True, **res, "storage": get_user_storage_stats(db, current_user.id)}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))

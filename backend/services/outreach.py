@@ -25,7 +25,7 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from backend.database import safe_commit
-from backend.models import BouncedEmail, JobListing, SentHash, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, utcnow
+from backend.models import BouncedEmail, JobListing, SentHash, SentRecipient, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, utcnow
 from backend.services.matcher import generate_cover_letter, strip_html
 from backend.services.storage import compact_user_job_row, prune_compact_storage, unpack_resume_blob
 
@@ -354,8 +354,66 @@ def normalize_role_key(title: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
 
 
-def recent_applied_keys(db: Session, user_id: int, days: int = 15) -> dict:
+def record_sent_recipient(
+    db: Session,
+    user_id: int,
+    email_addr: str = "",
+    company: str = "",
+    title: str = "",
+    source_tag: str = "direct_send",
+    sent_at: datetime | None = None,
+    company_key: str = "",
+    role_key: str = "",
+    seen_keys: set[str] | None = None,
+) -> bool:
+    """Persist a compact (~150B) permanent dedupe marker for an applied job or Sent Mail contact."""
+    em_low = (email_addr or "").strip().lower()[:255]
+    ck = (company_key or normalize_company_key(company))[:120]
+    rk = (role_key or normalize_role_key(title))[:120]
+    if em_low:
+        dkey = f"er:{em_low}|{rk or ck or '-'}"[:255]
+    elif ck and rk:
+        dkey = f"rk:{ck}|{rk}"[:255]
+    else:
+        return False
+
+    sess_bucket = db.info.setdefault("_sr_keys", {}).setdefault(user_id, set())
+    if seen_keys is not None:
+        if dkey in seen_keys or dkey in sess_bucket:
+            return False
+        seen_keys.add(dkey)
+    else:
+        if dkey in sess_bucket:
+            return False
+        exists = (
+            db.query(SentRecipient.id)
+            .filter(SentRecipient.user_id == user_id, SentRecipient.dedupe_key == dkey)
+            .first()
+        )
+        if exists:
+            sess_bucket.add(dkey)
+            return False
+    sess_bucket.add(dkey)
+
+    db.add(
+        SentRecipient(
+            user_id=user_id,
+            dedupe_key=dkey,
+            email=em_low,
+            company_key=ck,
+            role_key=rk,
+            company=(company or "")[:160],
+            title=(title or "")[:200],
+            source_tag=(source_tag or "direct_send")[:40],
+            sent_at=sent_at or utcnow(),
+        )
+    )
+    return True
+
+
+def recent_applied_keys(db: Session, user_id: int, days: int = 15, sent_days: int = 180) -> dict:
     cutoff = utcnow() - timedelta(days=days)
+    sent_cutoff = utcnow() - timedelta(days=sent_days)
     rows = (
         db.query(UserJob, JobListing)
         .join(JobListing, UserJob.job_id == JobListing.id)
@@ -364,6 +422,7 @@ def recent_applied_keys(db: Session, user_id: int, days: int = 15) -> dict:
     )
     role_company_keys = set()
     recent_emails = set()
+    synced_emails = set()
     for uj, listing in rows:
         if uj.applied_at and uj.applied_at < cutoff:
             continue
@@ -373,7 +432,26 @@ def recent_applied_keys(db: Session, user_id: int, days: int = 15) -> dict:
         rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
         if rk[0] and rk[1]:
             role_company_keys.add(rk)
-    return {"role_company_keys": role_company_keys, "recent_emails": recent_emails}
+
+    sr_rows = (
+        db.query(SentRecipient)
+        .filter(SentRecipient.user_id == user_id, SentRecipient.sent_at >= sent_cutoff)
+        .all()
+    )
+    for sr in sr_rows:
+        if sr.email:
+            em = sr.email.strip().lower()
+            recent_emails.add(em)
+            if sr.source_tag in ("sent_mail", "local_sync", "legacy_sync") or not sr.role_key:
+                synced_emails.add(em)
+        if sr.company_key and sr.role_key:
+            role_company_keys.add((sr.company_key, sr.role_key))
+
+    return {
+        "role_company_keys": role_company_keys,
+        "recent_emails": recent_emails,
+        "synced_emails": synced_emails,
+    }
 
 
 def _try_fix_typo_email(email_addr: str) -> str:
@@ -1407,24 +1485,9 @@ def apply_user_jobs_batch(
         raise RuntimeError("Email sending not configured: save a Brevo/Resend API Key (for Render Free) or Gmail App Password in Settings & Keys.")
     _get_resume_attachment(profile)
 
-    applied_rows = (
-        db.query(UserJob, JobListing)
-        .join(JobListing, UserJob.job_id == JobListing.id)
-        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
-        .all()
-    )
-    cutoff = utcnow() - timedelta(days=15)
-    recent_role_keys = set()
-    recent_emails = set()
-    for a_uj, a_listing in applied_rows:
-        if a_uj.applied_at and a_uj.applied_at < cutoff:
-            continue
-        em_a = (a_uj.email_override or a_listing.email or "").strip().lower()
-        if em_a:
-            recent_emails.add(em_a)
-        rk = (normalize_company_key(a_listing.company), normalize_role_key(a_listing.title))
-        if rk[0] and rk[1]:
-            recent_role_keys.add(rk)
+    recent = recent_applied_keys(db, user_id, days=15)
+    recent_role_keys = recent["role_company_keys"]
+    recent_synced_emails = recent.get("synced_emails", set())
 
     max_per_day = max_per_day_override if max_per_day_override is not None else (profile.max_per_day or 25)
     sent, skipped, errors = [], [], []
@@ -1452,6 +1515,21 @@ def apply_user_jobs_batch(
             if not email_addr:
                 skipped.append({"id": ujid, "reason": "no HR email (apply via URL)"})
                 continue
+            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+            already_role = bool(dedupe_domain and rk[0] and rk[1] and rk in recent_role_keys)
+            already_synced_email = bool(dedupe_domain and email_addr.lower() in recent_synced_emails)
+            if already_role or already_synced_email:
+                uj.status = "skip"
+                reason_txt = (
+                    f"already contacted {email_addr} previously"
+                    if already_synced_email
+                    else "already applied to this role within 15 days"
+                )
+                uj.notes = ((uj.notes or "") + f" [Auto-Skipped: {reason_txt}]").strip()
+                compact_user_job_row(uj)
+                safe_commit(db)
+                skipped.append({"id": ujid, "reason": reason_txt})
+                continue
             ok_mx, mx_reason = verify_email_deliverability(db, user_id, email_addr, excluded_domains=excluded_domains, check_mx=verify_mx)
             if not ok_mx:
                 uj.status = "bounced"
@@ -1459,14 +1537,6 @@ def apply_user_jobs_batch(
                 compact_user_job_row(uj)
                 safe_commit(db)
                 skipped.append({"id": ujid, "reason": f"MX-Guard: {mx_reason}"})
-                continue
-            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-            if dedupe_domain and rk[0] and rk[1] and rk in recent_role_keys:
-                uj.status = "skip"
-                uj.notes = ((uj.notes or "") + " [Auto-Skipped: already applied to this role within 15 days]").strip()
-                compact_user_job_row(uj)
-                safe_commit(db)
-                skipped.append({"id": ujid, "reason": "already applied to this role within 15 days"})
                 continue
             if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
                 errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
@@ -1499,6 +1569,15 @@ def apply_user_jobs_batch(
                 uj.status = "applied"
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id
+                record_sent_recipient(
+                    db,
+                    user_id,
+                    email_addr=email_addr,
+                    company=listing.company,
+                    title=listing.title,
+                    source_tag="direct_send",
+                    sent_at=uj.applied_at,
+                )
                 safe_commit(db)
                 if rk[0] and rk[1]:
                     recent_role_keys.add(rk)
@@ -2740,4 +2819,215 @@ def recheck_skipped_and_failed_jobs(
         "recovered_ids": recovered_ids,
         "discard_reasons": dict(discard_reasons),
         "last_recheck_at": ap_st.last_recheck_at,
+    }
+
+
+def reconcile_queue_with_sent_history(db: Session, user_id: int) -> dict:
+    """Cross-check active 'new' queue against Sent Mail, synced local DB history, and bounced emails so already-applied jobs are marked Applied."""
+    applied_rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
+        .all()
+    )
+    sent_emails: dict[str, datetime | None] = {}
+    sent_rks: dict[tuple[str, str], datetime | None] = {}
+    sent_urls: dict[str, datetime | None] = {}
+    for a_uj, a_l in applied_rows:
+        em = (a_uj.email_override or a_l.email or "").strip().lower()
+        if em:
+            sent_emails.setdefault(em, a_uj.applied_at)
+        rk = (normalize_company_key(a_l.company), normalize_role_key(a_l.title))
+        if rk[0] and rk[1]:
+            sent_rks.setdefault(rk, a_uj.applied_at)
+        for u_cand in ((getattr(a_l, "apply_url", "") or "").strip(), (a_l.url or "").strip()):
+            if u_cand:
+                sent_urls.setdefault(u_cand, a_uj.applied_at)
+
+    for sr in db.query(SentRecipient).filter(SentRecipient.user_id == user_id).all():
+        if sr.email:
+            sent_emails.setdefault(sr.email.strip().lower(), sr.sent_at)
+        if sr.company_key and sr.role_key:
+            sent_rks.setdefault((sr.company_key, sr.role_key), sr.sent_at)
+
+    bounced_set = {
+        b[0].strip().lower()
+        for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
+        if b[0]
+    }
+
+    queued_rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == user_id, UserJob.status == "new")
+        .all()
+    )
+    marked_applied = 0
+    marked_bounced = 0
+    for uj, listing in queued_rows:
+        em = (uj.email_override or listing.email or "").strip().lower()
+        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
+        urls = [u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u]
+
+        matched_dt = None
+        if em and em in sent_emails:
+            matched_dt = sent_emails[em]
+        elif rk[0] and rk[1] and rk in sent_rks:
+            matched_dt = sent_rks[rk]
+        else:
+            for u_cand in urls:
+                if u_cand in sent_urls:
+                    matched_dt = sent_urls[u_cand]
+                    break
+
+        if matched_dt is not None or (em and em in sent_emails) or (rk[0] and rk[1] and rk in sent_rks):
+            uj.status = "applied"
+            if not uj.applied_at:
+                uj.applied_at = matched_dt or utcnow()
+            if "[Synced: already applied" not in (uj.notes or ""):
+                uj.notes = ((uj.notes or "") + " [Synced: already applied via mail/local history]").strip()
+            marked_applied += 1
+            continue
+
+        if em and em in bounced_set:
+            uj.status = "bounced"
+            if "[MX-Guard" not in (uj.notes or "") and "[Bounce" not in (uj.notes or ""):
+                uj.notes = ((uj.notes or "") + f" [Bounce-Blocked: {em} quarantined]").strip()
+            compact_user_job_row(uj)
+            marked_bounced += 1
+
+    if marked_applied or marked_bounced:
+        safe_commit(db)
+    return {"marked_applied": marked_applied, "marked_bounced": marked_bounced, "checked": len(queued_rows)}
+
+
+_APP_SUBJECT_HINT_RE = re.compile(
+    r"(?:application|applying|resume|cv|candidate|developer|engineer|programmer|intern|analyst|opening|position|job|role)",
+    re.I,
+)
+
+
+def _parse_sent_subject_hint(subject: str) -> tuple[str, str]:
+    """Extract optional (company_hint, role_hint) from an outreach subject like 'Application for Python Dev — Akhil'."""
+    s = (subject or "").strip()
+    if not s:
+        return "", ""
+    s_clean = re.sub(r"^(?:re|fwd?)\s*:\s*", "", s, flags=re.I).strip()
+    comp = ""
+    role = ""
+    m_at = re.search(r"^(?:application\s+(?:for|to)\s+)?(.+?)\s+(?:at|@)\s+([^—|\-\n]+)", s_clean, re.I)
+    if m_at:
+        role = m_at.group(1).strip()
+        comp = m_at.group(2).strip()
+    else:
+        m_for = re.search(r"^application(?:\s+for)?\s*[:\-]?\s*([^—|]+)", s_clean, re.I)
+        if m_for:
+            role = m_for.group(1).strip()
+    return comp[:160], role[:200]
+
+
+def _find_sent_mailbox(mail) -> str:
+    """Locate the user's Sent mailbox cleanly across Gmail, Outlook, Yahoo, and generic IMAP servers."""
+    try:
+        st, boxes = mail.list()
+        if st == "OK" and boxes:
+            for b in boxes:
+                line = b.decode("utf-8", errors="ignore") if isinstance(b, bytes) else str(b)
+                if "\\Sent" in line:
+                    m = re.search(r'"([^"]+)"\s*$', line) or re.search(r"(\S+)\s*$", line)
+                    if m:
+                        return m.group(1)
+    except Exception:
+        pass
+    for candidate in ('"[Gmail]/Sent Mail"', '"[Google Mail]/Sent Mail"', '"Sent"', '"Sent Items"', '"Sent Messages"', 'INBOX.Sent'):
+        try:
+            st, _ = mail.select(candidate, readonly=True)
+            if st == "OK":
+                return candidate
+        except Exception:
+            continue
+    return ""
+
+
+def sync_user_sent_mail(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, days: int = 180) -> dict:
+    """Scan headers in IMAP Sent folder to import already-sent emails and prevent re-applying to the same companies/HR emails."""
+    user = (profile.smtp_user or profile.contact_email or "").strip()
+    pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
+    if not (user and pwd):
+        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password in Settings & Keys.")
+    smtp_host = profile.smtp_host or "smtp.gmail.com"
+    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
+    imap_port = int(profile.imap_port or 993)
+
+    since_str = (date.today() - timedelta(days=days)).strftime("%d-%b-%Y")
+    existing_keys = {
+        r[0] for r in db.query(SentRecipient.dedupe_key).filter(SentRecipient.user_id == user_id).all()
+    }
+    queued_emails = {
+        (uj.email_override or l.email or "").strip().lower()
+        for uj, l in db.query(UserJob, JobListing).join(JobListing, UserJob.job_id == JobListing.id).filter(UserJob.user_id == user_id).all()
+        if (uj.email_override or l.email or "").strip()
+    }
+
+    scanned = 0
+    added_recipients = 0
+    mailbox_used = ""
+    with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20) as mail:
+        mail.login(user, pwd)
+        mailbox_used = _find_sent_mailbox(mail)
+        if not mailbox_used:
+            raise RuntimeError("Could not locate Sent folder on IMAP server.")
+        st_sel, _ = mail.select(mailbox_used, readonly=True)
+        if st_sel != "OK":
+            raise RuntimeError(f"Could not open Sent folder {mailbox_used}.")
+        status, data = mail.uid("search", None, f'(SINCE "{since_str}")')
+        uids = [u for u in (data[0].split() if status == "OK" and data and data[0] else []) if u.isdigit()][-600:]
+        for uid_b in uids:
+            scanned += 1
+            st_h, hdr_data = mail.uid("fetch", uid_b, "(BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE MESSAGE-ID)])")
+            if st_h != "OK" or not hdr_data or not isinstance(hdr_data[0], tuple):
+                continue
+            hdr_msg = email_pkg.message_from_bytes(hdr_data[0][1])
+            subject = _decode_mime(hdr_msg.get("Subject", ""))
+            date_hdr = hdr_msg.get("Date", "")
+            try:
+                sent_dt = parsedate_to_datetime(date_hdr)
+                if sent_dt.tzinfo is not None:
+                    sent_dt = sent_dt.astimezone(timezone.utc).replace(tzinfo=None)
+            except Exception:
+                sent_dt = utcnow()
+
+            to_raw = f"{hdr_msg.get('To', '')}, {hdr_msg.get('Cc', '')}"
+            recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
+            recips = [r for r in recips if r != user.lower()]
+            if not recips:
+                continue
+            comp_hint, role_hint = _parse_sent_subject_hint(subject)
+            looks_like_job = bool(_APP_SUBJECT_HINT_RE.search(subject))
+
+            for rec_em in recips:
+                dom = rec_em.split("@")[-1]
+                if dom in _FREEMAIL_DOMAINS and not (looks_like_job or rec_em in queued_emails):
+                    continue
+                if record_sent_recipient(
+                    db,
+                    user_id,
+                    email_addr=rec_em,
+                    company=comp_hint,
+                    title=role_hint,
+                    source_tag="sent_mail",
+                    sent_at=sent_dt,
+                    seen_keys=existing_keys,
+                ):
+                    added_recipients += 1
+                _record_sent_hash(db, user_id, subject, "")
+
+    safe_commit(db)
+    rec = reconcile_queue_with_sent_history(db, user_id)
+    return {
+        "mailbox": mailbox_used,
+        "scanned_sent": scanned,
+        "new_sent_recipients": added_recipients,
+        "queue_marked_applied": rec["marked_applied"],
+        "queue_marked_bounced": rec["marked_bounced"],
     }

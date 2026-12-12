@@ -13,6 +13,7 @@ from backend.services.outreach import (
     recheck_skipped_and_failed_jobs,
     refresh_job_next_step_notes,
     send_follow_ups_batch,
+    sync_user_sent_mail,
 )
 
 router = APIRouter(prefix="/api/outreach", tags=["outreach"])
@@ -84,6 +85,27 @@ def watch_replies(current_user: User = Depends(get_current_user), db: Session = 
         return autopilot_manager.watch_replies_if_due(db, current_user.id, min_interval_sec=20)
     except Exception as e:
         return {"ok": False, "error": str(e), "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
+
+
+class SyncSentIn(BaseModel):
+    days: int = 180
+
+
+@router.post("/sync-sent-mail")
+def sync_sent_mail_endpoint(
+    payload: SyncSentIn | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Scan IMAP Sent folder headers to cross-check & mark already-applied jobs so no duplicates are sent."""
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+    days = max(14, min(365, int(payload.days if payload else 180)))
+    try:
+        res = sync_user_sent_mail(db, current_user.id, prof, _secrets_dict(sec), days=days)
+        return {"ok": True, **res}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
 
 
 @router.post("/analyze-jobs")

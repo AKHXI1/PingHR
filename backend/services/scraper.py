@@ -1486,6 +1486,11 @@ def fetch_and_score_for_user(
             uj.fit_reason = f"Skills: {top_sk} | Level: {uj.exp_label or 'Any'}"[:240]
         safe_commit(db)
         try:
+            from backend.services.outreach import reconcile_queue_with_sent_history
+            reconcile_queue_with_sent_history(db, user_id)
+        except Exception:
+            pass
+        try:
             from backend.services.storage import prune_compact_storage
             prune_compact_storage(db, user_id=user_id, force=False)
         except Exception:

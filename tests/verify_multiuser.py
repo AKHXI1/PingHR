@@ -964,6 +964,86 @@ def main():
                 assert res_2["incremental"] is True and res_2["matched"] == 1, res_2
                 assert sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first().last_reply_uid == 12
 
+            # 7m. Sent Mail IMAP header sync & portable Export/Import sync prevents duplicate outreach across deployments
+            from backend.services.outreach import sync_user_sent_mail, apply_user_jobs_batch
+            from backend.services.storage import export_user_sync_bundle, import_user_sync_bundle
+
+            jl_dup_sent = _JL(source="infopark", ext_id="dup-sent-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/881", description="Python FastAPI role", email="hr@alreadyemailed.example")
+            jl_dup_sync = _JL(source="company_careers", ext_id="dup-sync-1", title="Full Stack Developer", company="SyncedLocalCo", location="Remote", url="https://syncedlocal.example/jobs/2", description="Python React", email="talent@syncedlocal.example")
+            sdb.add_all([jl_dup_sent, jl_dup_sync])
+            sdb.flush()
+            uj_dup_sent = _UJ(user_id=alice_uid, job_id=jl_dup_sent.id, score=85.0, status="new")
+            uj_dup_sync = _UJ(user_id=alice_uid, job_id=jl_dup_sync.id, score=84.0, status="new")
+            sdb.add_all([uj_dup_sent, uj_dup_sync])
+            sdb.commit()
+            id_dup_sent, id_dup_sync = uj_dup_sent.id, uj_dup_sync.id
+
+            class _MockSentIMAP:
+                def __init__(self, *args, **kwargs):
+                    pass
+                def __enter__(self):
+                    return self
+                def __exit__(self, *args):
+                    return False
+                def login(self, u, p):
+                    return ("OK", [b"ok"])
+                def list(self):
+                    return ("OK", [b'(\\Sent) "/" "[Gmail]/Sent Mail"'])
+                def select(self, mbox, readonly=True):
+                    return ("OK", [b"2"])
+                def uid(self, cmd, *args):
+                    if cmd == "search":
+                        return ("OK", [b"201 202"])
+                    uid_val = args[0].decode() if isinstance(args[0], bytes) else str(args[0])
+                    if uid_val == "201":
+                        hdr = b"To: hr@alreadyemailed.example\r\nSubject: Application for Backend Python Engineer at AlreadyEmailedCo\r\nDate: Fri, 11 Dec 2026 09:00:00 +0000\r\n\r\n"
+                    else:
+                        hdr = b"To: mom@gmail.com\r\nSubject: Weekend dinner plans\r\nDate: Fri, 11 Dec 2026 09:05:00 +0000\r\n\r\n"
+                    return ("OK", [(b"hdr", hdr)])
+
+            with patch("backend.services.outreach.imaplib.IMAP4_SSL", _MockSentIMAP):
+                s_res = sync_user_sent_mail(sdb, alice_uid, prof_a, {"smtp_password": "app-pw"}, days=180)
+                assert s_res["mailbox"] == "[Gmail]/Sent Mail" and s_res["queue_marked_applied"] >= 1, s_res
+                assert sdb.query(_UJ).filter(_UJ.id == id_dup_sent).first().status == "applied"
+
+            # Export from Alice and import into Carol (simulating local DB -> deployed Vercel/Render website!)
+            carol_uid = cr_res["user"]["id"]
+            jl_carol_queued = _JL(source="infopark", ext_id="carol-q-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/881", description="Python role", email="hr@alreadyemailed.example")
+            # Re-use jl_dup_sent / jl_dup_sync on Carol cleanly as unapplied 'new' website queue items
+            uj_c1 = _UJ(user_id=carol_uid, job_id=jl_dup_sent.id, score=85.0, status="new")
+            uj_c2 = _UJ(user_id=carol_uid, job_id=jl_dup_sync.id, score=84.0, status="new")
+            sdb.add_all([uj_c1, uj_c2])
+            # Mark uj_dup_sync applied on Alice first so Carol receives it in Alice's export bundle
+            sdb.query(_UJ).filter(_UJ.id == id_dup_sync).first().status = "applied"
+            sdb.commit()
+
+            alice_bundle = export_user_sync_bundle(sdb, alice_uid)
+            assert any(j["company"] == "SyncedLocalCo" and j["status"] == "applied" for j in alice_bundle["jobs"])
+            imp_res = import_user_sync_bundle(sdb, carol_uid, alice_bundle)
+            assert imp_res["jobs_updated"] >= 1 or imp_res["queue_marked_applied"] >= 1, imp_res
+            assert sdb.query(_UJ).filter(_UJ.id == uj_c1.id).first().status == "applied"
+            assert sdb.query(_UJ).filter(_UJ.id == uj_c2.id).first().status == "applied"
+
+            # Even if a brand-new job later arrives with alreadyemailed email, apply_user_jobs_batch skips it!
+            jl_future_dup = _JL(source="company_careers", ext_id="future-dup-1", title="Software Engineer", company="AnyNewName", location="Kochi", url="https://other.example/j", description="Python", email="hr@alreadyemailed.example")
+            sdb.add(jl_future_dup)
+            sdb.flush()
+            uj_fd = _UJ(user_id=carol_uid, job_id=jl_future_dup.id, score=80.0, status="new")
+            sdb.add(uj_fd)
+            sdb.commit()
+            prof_c = sdb.query(_UP).filter(_UP.user_id == carol_uid).first()
+            prof_c.smtp_user = "carol@example.com"
+            prof_c.resume_text = "Carol Python FastAPI Developer"
+            prof_c.verify_mx = False
+            sdb.commit()
+            b_res = apply_user_jobs_batch(sdb, carol_uid, prof_c, {"brevo_api_key": "fake-key"}, [uj_fd.id], refresh_content=False)
+            assert len(b_res["sent"]) == 0 and any("already contacted" in sk["reason"].lower() for sk in b_res["skipped"]), b_res
+
+        st_exp, exp_api = alice.req("GET", "/api/profile/export-sync")
+        assert st_exp == 200 and isinstance(exp_api, dict) and "jobs" in exp_api, (st_exp, type(exp_api))
+        st_imp, imp_api = carol.req("POST", "/api/profile/import-sync", exp_api)
+        assert st_imp == 200 and imp_api.get("ok") is True, (st_imp, imp_api)
+
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
         assert st == 200

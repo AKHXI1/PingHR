@@ -764,6 +764,22 @@ export default function JobsTab({
     }
   }
 
+  async function handleSyncSentMail() {
+    setBusy('sync-sent')
+    try {
+      const res = await apiFetch('/api/outreach/sync-sent-mail', { method: 'POST', body: { days: 180 } })
+      onNotify(
+        `Scanned ${res.scanned_sent} Sent emails -> marked ${res.queue_marked_applied} queued job(s) Already Applied & guarded ${res.new_sent_recipients} recipient(s)!`,
+        'ok',
+      )
+      await onReload()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function handleRecheckSkippedFailed() {
     setBusy('recheck')
     try {
@@ -884,6 +900,15 @@ export default function JobsTab({
                 title="Check inbox mail responses, decide next step, and write a note on every job"
               >
                 <Mail size={13} /> {busy === 'analyze' ? 'Analyzing...' : 'Check Mails & Analyze'}
+              </button>
+              <button
+                type="button"
+                className="btn sm"
+                disabled={!!busy}
+                onClick={handleSyncSentMail}
+                title="Check Sent Mail folder and mark already-emailed companies/jobs as Applied so no duplicates are sent"
+              >
+                <ShieldCheck size={13} /> {busy === 'sync-sent' ? 'Syncing Sent...' : 'Sync Sent Mail'}
               </button>
               <button
                 type="button"
