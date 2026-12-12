@@ -8,7 +8,29 @@
   let autoRanUrl = '';
   let panelEl = null;
 
-  const ATS_HOST_RE = /(greenhouse\.io|lever\.co|ashbyhq\.com|smartrecruiters\.com|myworkdayjobs\.com|workable\.com|breezy\.hr|recruitee\.com|bamboohr\.com|pinpointhq\.com|dover\.com|rippling\.com|linkedin\.com|indeed\.com|naukri\.com|tally\.so|typeform\.com|docs\.google\.com|jotform\.com)/i;
+  const STRICT_ATS_HOST_RE = /(greenhouse\.io|lever\.co|ashbyhq\.com|smartrecruiters\.com|myworkdayjobs\.com|workable\.com|breezy\.hr|recruitee\.com|bamboohr\.com|pinpointhq\.com|dover\.com|rippling\.com|icims\.com|taleo\.net|successfactors\.com|zohorecruit\.com|keka\.com|darwinbox\.com|freshteam\.com|wellfound\.com|smartapply\.indeed\.com|naukri\.com)/i;
+  const FORM_HOST_RE = /(docs\.google\.com|tally\.so|typeform\.com|jotform\.com)/i;
+  const NON_JOB_HOST_RE = /(^|\.)(youtube\.com|youtu\.be|music\.youtube\.com|github\.com|gitlab\.com|bitbucket\.org|stackoverflow\.com|mail\.google\.com|drive\.google\.com|calendar\.google\.com|meet\.google\.com|sheets\.google\.com|slides\.google\.com|web\.whatsapp\.com|instagram\.com|facebook\.com|x\.com|twitter\.com|reddit\.com|chatgpt\.com|openai\.com|claude\.ai|gemini\.google\.com|netflix\.com|primevideo\.com|hotstar\.com|spotify\.com|amazon\.[a-z.]+|flipkart\.com|wikipedia\.org|medium\.com|twitch\.tv)$/i;
+
+  function isOwnAppPage() {
+    if (document.documentElement?.dataset?.pinghrExt === '1') return true;
+    if (/\bPingHR\b/i.test(document.title || '')) return true;
+    if (document.querySelector('.auth-minimal-page, .shell')) return true;
+    return false;
+  }
+
+  function isBlockedNonJobHost() {
+    const host = (window.location.hostname || '').toLowerCase();
+    if (!host) return true;
+    if (NON_JOB_HOST_RE.test(host)) return true;
+    if (host === 'docs.google.com' && !window.location.pathname.includes('/forms')) return true;
+    if (/^www\.google\.[a-z.]+$/i.test(host)) return true;
+    return false;
+  }
+
+  if (isOwnAppPage() || isBlockedNonJobHost()) {
+    return;
+  }
 
   function setNativeValue(el, value) {
     if (el.value === value) return false;
@@ -231,11 +253,67 @@
   }
 
   function looksLikeApplicationForm() {
-    if (document.querySelector('input[type="file"]')) return true;
-    if (document.querySelector('form[action*="apply" i], #application-form, #application_form, .jobs-easy-apply-modal, [data-automation-id="applyManually"]')) return true;
-    if (ATS_HOST_RE.test(window.location.hostname)) return true;
-    const emailInputs = document.querySelectorAll('input[type="email"], input[name*="first_name" i], input[name*="linkedin" i]').length;
-    return emailInputs >= 1;
+    if (isOwnAppPage() || isBlockedNonJobHost()) return false;
+    const host = (window.location.hostname || '').toLowerCase();
+
+    if (/linkedin\.com$/i.test(host)) {
+      return Boolean(document.querySelector('.jobs-easy-apply-modal'));
+    }
+
+    const controls = Array.from(document.querySelectorAll('input, textarea, select'));
+    let visiblePasswords = 0;
+    let fileInputs = 0;
+    let applicantFields = 0;
+
+    for (const el of controls) {
+      if (el.disabled || el.readOnly) continue;
+      const t = (el.type || '').toLowerCase();
+      if (t === 'hidden' || t === 'submit' || t === 'button') continue;
+      const st = window.getComputedStyle(el);
+      if (st.display === 'none' || st.visibility === 'hidden') continue;
+      if (t === 'password') {
+        visiblePasswords += 1;
+        continue;
+      }
+      const hint = getFieldLabelText(el);
+      if (isSearchOrNonAppInput(el, hint)) continue;
+      if (t === 'file') {
+        if (!/\b(avatar|profile\s*photo|video|thumbnail|comment|chat|attachment)\b/i.test(hint)) {
+          fileInputs += 1;
+        }
+        continue;
+      }
+      if (t === 'email' || t === 'tel') {
+        applicantFields += 1;
+      } else if (
+        /\b(first[ _-]?name|last[ _-]?name|full[ _-]?name|candidate|applicant|linkedin|github|portfolio|website|resume|cv|cover|notice|salary|ctc|experience|city|location|authorized|sponsor|relocat|why\s+you)\b/i.test(hint)
+      ) {
+        applicantFields += 1;
+      }
+    }
+
+    // Ignore pure sign-in / create-account walls with password fields
+    if (visiblePasswords > 0 && applicantFields < 3) return false;
+
+    const explicitAppForm = Boolean(
+      document.querySelector('#application_form, #application-form, form[action*="apply" i], [data-automation-id="applyManually"]')
+    );
+
+    if (STRICT_ATS_HOST_RE.test(host)) {
+      return explicitAppForm || fileInputs >= 1 || applicantFields >= 2;
+    }
+
+    if (FORM_HOST_RE.test(host)) {
+      const txtSample = (document.body?.innerText || '').slice(0, 5000);
+      const hasJobFormText = /\b(resume|cv|cover\s*letter|apply\s+for|job\s+application|position|years?\s+of\s+experience|expected\s+ctc|notice\s+period|work\s+authorization)\b/i.test(txtSample);
+      return hasJobFormText && (fileInputs >= 1 || applicantFields >= 2);
+    }
+
+    // Generic company career portals: require job/apply URL/title/form cue PLUS real applicant inputs
+    const jobContext = explicitAppForm
+      || /(careers?|jobs?|apply|application|recruit|hiring|candidate|opening|position|vacancy)/i.test(`${window.location.href} ${document.title || ''}`);
+    if (!jobContext) return false;
+    return (fileInputs >= 1 && applicantFields >= 1) || applicantFields >= 3;
   }
 
   function updateStatus(msg) {
@@ -305,22 +383,31 @@
     });
   }
 
+  async function ensureKitLoaded() {
+    if (cachedKit) return { kit: cachedKit, origin: '', stagedAt: 0 };
+    const res = await chrome.runtime.sendMessage({ type: 'PINGHR_GET_KIT' });
+    if (res && res.kit) {
+      cachedKit = res.kit;
+      return res;
+    }
+    return null;
+  }
+
   async function initAndMaybeFill() {
     try {
-      const res = await chrome.runtime.sendMessage({ type: 'PINGHR_GET_KIT' });
+      if (!looksLikeApplicationForm()) return;
+      const res = await ensureKitLoaded();
       if (!res || !res.kit) return;
       cachedKit = res.kit;
       const origin = res.origin || '';
       const stagedRecently = res.stagedAt && (Date.now() - res.stagedAt) < 20 * 60 * 1000;
 
-      if (looksLikeApplicationForm()) {
-        mountWidget(cachedKit, origin);
-        if (stagedRecently && autoRanUrl !== window.location.href) {
-          autoRanUrl = window.location.href;
-          const fillRes = await runAutoFill(cachedKit, true, origin);
-          if (fillRes.filled.length > 0) {
-            updateStatus(`Auto-filled ${fillRes.filled.length} field(s): ${fillRes.filled.join(', ')}`);
-          }
+      mountWidget(cachedKit, origin);
+      if (stagedRecently && autoRanUrl !== window.location.href) {
+        autoRanUrl = window.location.href;
+        const fillRes = await runAutoFill(cachedKit, true, origin);
+        if (fillRes.filled.length > 0) {
+          updateStatus(`Auto-filled ${fillRes.filled.length} field(s): ${fillRes.filled.join(', ')}`);
         }
       }
     } catch {
@@ -329,6 +416,16 @@
   }
 
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (isOwnAppPage()) return false;
+    if (msg.type === 'PINGHR_SHOW_WIDGET' && msg.kit) {
+      cachedKit = msg.kit;
+      if (IS_TOP) {
+        mountWidget(msg.kit, msg.origin || '');
+        updateStatus('Activated on this tab — click Auto-Fill Form when ready.');
+      }
+      sendResponse({ ok: true });
+      return false;
+    }
     if (msg.type === 'PINGHR_DO_FILL' && msg.kit) {
       if (msg.skipTopFrame && IS_TOP) {
         sendResponse({ ok: true, filled: [] });
@@ -338,7 +435,11 @@
       runAutoFill(msg.kit, msg.attachResume !== false, msg.origin || '').then((r) => {
         if (IS_TOP) {
           mountWidget(msg.kit, msg.origin || '');
-          if (r.filled.length) updateStatus(`Filled: ${r.filled.join(', ')}`);
+          updateStatus(
+            r.filled.length
+              ? `Filled: ${r.filled.join(', ')}. Review & Submit.`
+              : 'Bar turned on — open Apply modal/fields first, then click Auto-Fill.'
+          );
         }
         sendResponse({ ok: true, filled: r.filled });
       });
@@ -346,30 +447,43 @@
     }
   });
 
+  function shouldObserveSpaChanges() {
+    const host = (window.location.hostname || '').toLowerCase();
+    if (STRICT_ATS_HOST_RE.test(host) || FORM_HOST_RE.test(host) || /linkedin\.com$/i.test(host)) {
+      return true;
+    }
+    return /(careers?|jobs?|apply|application|recruit|hiring|candidate|opening)/i.test(window.location.href);
+  }
+
   if (document.body) {
     initAndMaybeFill();
-    let timer = null;
-    const obs = new MutationObserver(() => {
-      if (timer) clearTimeout(timer);
-      timer = setTimeout(async () => {
-        if (!cachedKit) return;
-        const hasForm = looksLikeApplicationForm();
-        if (!panelEl && hasForm) {
-          mountWidget(cachedKit, '');
-        }
-        if (hasForm && autoRanUrl !== window.location.href) {
-          const st = await chrome.storage.local.get(['pinghrStagedAt']);
-          const stagedRecently = st.pinghrStagedAt && (Date.now() - st.pinghrStagedAt) < 20 * 60 * 1000;
-          if (stagedRecently) {
-            autoRanUrl = window.location.href;
-            const fillRes = await runAutoFill(cachedKit, true, '');
-            if (fillRes.filled.length > 0) {
-              updateStatus(`Auto-filled ${fillRes.filled.length} field(s): ${fillRes.filled.join(', ')}`);
+    if (shouldObserveSpaChanges()) {
+      let timer = null;
+      const obs = new MutationObserver(() => {
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(async () => {
+          const hasForm = looksLikeApplicationForm();
+          if (!hasForm) return;
+          const res = await ensureKitLoaded();
+          if (!res || !res.kit) return;
+          const origin = res.origin || '';
+          if (!panelEl) {
+            mountWidget(cachedKit, origin);
+          }
+          if (autoRanUrl !== window.location.href) {
+            const st = await chrome.storage.local.get(['pinghrStagedAt']);
+            const stagedRecently = st.pinghrStagedAt && (Date.now() - st.pinghrStagedAt) < 20 * 60 * 1000;
+            if (stagedRecently) {
+              autoRanUrl = window.location.href;
+              const fillRes = await runAutoFill(cachedKit, true, origin);
+              if (fillRes.filled.length > 0) {
+                updateStatus(`Auto-filled ${fillRes.filled.length} field(s): ${fillRes.filled.join(', ')}`);
+              }
             }
           }
-        }
-      }, 900);
-    });
-    obs.observe(document.body, { childList: true, subtree: true });
+        }, 900);
+      });
+      obs.observe(document.body, { childList: true, subtree: true });
+    }
   }
 })();

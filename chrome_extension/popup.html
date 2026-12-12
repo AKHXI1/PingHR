@@ -21,18 +21,23 @@
 </head>
 <body>
   <h3>⚡ PingHR Chrome Auto-Fill</h3>
-  <div class="muted" id="job-label">Loading staged job or profile...</div>
-  <label style="font-size:11px;color:#94a3b8;display:block;margin-bottom:3px;">PingHR App URL</label>
-  <input id="origin" value="http://127.0.0.1:8765" />
-  <button class="btn primary" id="fill-btn">⚡ Auto-Fill This Tab Now</button>
+  <div class="muted" id="job-label">Checking PingHR profile &amp; active job...</div>
+  <button class="btn primary" id="fill-btn">⚡ Auto-Fill Form Now</button>
+  <button class="btn alt" id="show-btn">📌 Show On-Page Fill Bar (This Tab)</button>
   <button class="btn teal" id="import-btn">🚀 Scan &amp; Auto-Apply Page in PingHR</button>
   <div class="opt-row">
     <label><input type="checkbox" id="scan-dir" checked /> Scan sibling jobs</label>
     <label><input type="checkbox" id="watch-site" checked /> Watch career site</label>
   </div>
   <button class="btn green" id="mark-btn" style="display:none;">✓ Mark Job Applied in PingHR</button>
-  <button class="btn alt" id="sync-btn">↻ Sync Latest Profile &amp; Job from PingHR</button>
-  <div id="status">Uses your current signed-in Chrome profile.</div>
+  <details style="margin-top:4px;">
+    <summary style="font-size:11px;color:#94a3b8;cursor:pointer;user-select:none;">Connection &amp; PingHR App URL</summary>
+    <div style="margin-top:6px;">
+      <input id="origin" value="http://127.0.0.1:8765" />
+      <button class="btn alt" id="sync-btn" style="margin-bottom:0;">↻ Sync Latest Profile &amp; Job from PingHR</button>
+    </div>
+  </details>
+  <div id="status">Auto-appears only on job forms. Click extension icon anytime to fill on demand.</div>
   <script src="popup.js"></script>
 </body>
 </html>
