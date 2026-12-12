@@ -1,15 +1,47 @@
 # PingHR — Multi-User AI Job Discovery & Outreach Platform
 
-A multi-user web platform built with **FastAPI + SQLAlchemy (SQLite / PostgreSQL-ready) + React/Vite**. Any user can sign up, log in, upload their own resume, link their GitHub, store encrypted SMTP/AI keys, and run personalized job matching and outreach in an isolated workspace.
+A multi-user platform built with **FastAPI + SQLAlchemy (SQLite / PostgreSQL-ready) + React/Vite + Manifest V3 Chrome Extension**. Sign up, upload your resume, link your GitHub, store encrypted SMTP/AI keys, and run automated job discovery, direct HR email outreach, browser auto-fill, and inbox reply tracking in an isolated workspace.
+
+![PingHR Command Center Dashboard](docs/screenshots/dashboard.png)
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Auto Apply Jobs &amp; Company Career URL Importer</strong><br />
+      <img src="docs/screenshots/auto-apply.png" alt="Auto Apply Jobs and Direct URL Importer" />
+    </td>
+    <td width="50%">
+      <strong>Manual Apply Launchpad &amp; Chrome Auto-Fill Kit</strong><br />
+      <img src="docs/screenshots/manual-apply.png" alt="Manual Apply Queue and Chrome Auto-Fill Kit" />
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Pipeline Kanban, Reply Analyzer &amp; Failure Redirects</strong><br />
+      <img src="docs/screenshots/pipeline-kanban.png" alt="Application Pipeline Kanban and Next-Action Notes" />
+    </td>
+    <td width="50%">
+      <strong>24/7 Autopilot, 24h Recheck &amp; Global HR Radar</strong><br />
+      <img src="docs/screenshots/autopilot-radar.png" alt="24/7 Autopilot and Global HR Timezone Radar" />
+    </td>
+  </tr>
+</table>
+
+<p align="center">
+  <img src="docs/screenshots/resume-ats.png" alt="Resume ATS-Friendly Checker and Diagnostic Breakdown" width="90%" />
+</p>
 
 ## Key Capabilities
 
-- **User Authentication & Isolation**: Email/password registration and login with `scrypt` password hashing and HTTP-only session cookies. Every user's profile, resume, jobs, drafts, bounced emails, and autopilot loop are isolated by `user_id`.
-- **Encrypted Credentials at Rest**: Per-user SMTP App Passwords, Gemini/Claude API keys, and Adzuna keys are encrypted with Fernet (`APP_SECRET_KEY` or persisted `data/.app_secret`) and never returned in API responses.
-- **Dynamic Resume & GitHub Matching**: Upload `.pdf`, `.docx`, `.txt`, or `.md` resumes (or paste text) to automatically extract skills, combine with custom skills and GitHub repositories, and score jobs dynamically.
-- **Shared Job Catalog + Per-User Scoring**: Live scraping from 20 global job boards & MNC portals (Workday, SmartRecruiters, Greenhouse, Lever, Ashby, Remotive, RemoteOK, Arbeitnow, Jobicy, WeWorkRemotely, Himalayas, WorkingNomads, HN Who's Hiring, Infopark, Technopark, CyberPark, Adzuna, JSearch, Jooble, and Partners) populates a shared job catalog (`job_listings`), scored dynamically per user (`user_jobs`).
-- **Resume ATS-Friendly Checker**: Built-in structural PDF/DOCX parseability check, section/impact audit, JD keyword gap analyzer, and optional AI bullet rewrites.
-- **Per-User 24/7 Autopilot & Deliverability Guard**: DNS MX checks, bounce quarantine, HR timezone radar, and background outreach loops per user.
+- **Dedicated Auto Apply &amp; Manual Apply Menus**: Splits direct HR email outreach (`Auto Apply Jobs`) from browser portals like LinkedIn, Workday, Greenhouse, Lever, and CAPTCHA forms (`Manual Apply Jobs`).
+- **Company Career Site Scraper &amp; URL Importer**: Paste any company `/jobs/` or `/careers/` URL (or capture directly from the **PingHR Chrome Extension** popup) to extract body HR emails, crawl sibling openings, score fit, and auto-send or monitor in Autopilot.
+- **Running Chrome Profile Auto-Fill Extension**: Manifest V3 extension in `chrome_extension/` connects directly to your signed-in Chrome profile (`Load unpacked` or download `.zip` from Manual Apply) for 1-click form auto-fill, resume attachment, and page import.
+- **Inbox Reply &amp; Failure Analyzer (`Next Action` Notes)**: Inspects IMAP responses to distinguish interviews, offers, rejections, auto-acknowledgements, and bounces/delivery redirects—automatically moving failed email applications to Manual Apply and writing actionable Next-Step guidance on every Kanban card.
+- **24/7 Autopilot, Timezone Radar &amp; Within-24h Skip/Fail Recheck**: Runs live discovery and instant/scheduled outreach respecting regional workweeks &amp; MX deliverability, plus rechecks skipped/failed jobs within 24 hours to recover apply-able matches and clean out dead listings (`user_dismissed_jobs` re-evaluates automatically if future scans bring a new HR email or portal link).
+- **Dynamic Resume, GitHub &amp; ATS Suite**: Upload `.pdf`, `.docx`, `.txt`, or `.md` resumes to extract skills, audit ATS parseability (`Resume ATS Check`), edit tailored resumes (`Resume Editor`), and generate grounded cover letters.
+- **Multi-User Isolation &amp; Encrypted Secrets**: `scrypt` password hashing, HTTP-only session cookies, and Fernet-encrypted SMTP/Gemini/Claude/Brevo/Resend/Gmail-Bridge credentials per `user_id`.
 
 ## Quick Start
 
