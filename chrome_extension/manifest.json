@@ -4,13 +4,23 @@
   "version": "1.0.0",
   "description": "Connects your running Chrome profile & logins directly with PingHR Manual Apply for 1-click form auto-fill and resume attachment.",
   "permissions": ["storage", "activeTab", "scripting"],
-  "host_permissions": ["http://127.0.0.1/*", "http://localhost/*"],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "https://pinghr.onrender.com/*",
+    "https://*.vercel.app/*"
+  ],
   "background": {
     "service_worker": "background.js"
   },
   "content_scripts": [
     {
-      "matches": ["http://127.0.0.1/*", "http://localhost/*"],
+      "matches": [
+        "http://127.0.0.1/*",
+        "http://localhost/*",
+        "https://pinghr.onrender.com/*",
+        "https://*.vercel.app/*"
+      ],
       "js": ["pinghr_bridge.js"],
       "run_at": "document_idle"
     },

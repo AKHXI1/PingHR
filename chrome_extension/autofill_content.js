@@ -1,4 +1,7 @@
 (() => {
+  if (/\bPingHR\b/i.test(document.title || '') || document.querySelector('.auth-minimal-page')) {
+    return;
+  }
   const IS_TOP = window === window.top;
   let cachedKit = null;
   let cachedResume = null;

@@ -1,5 +1,8 @@
 // Marks PingHR web UI as connected to this running Chrome profile's extension and relays active job kits.
 (() => {
+  if (!/\bPingHR\b/i.test(document.title || '') && !document.querySelector('.auth-minimal-page, .shell')) {
+    return;
+  }
   try {
     document.documentElement.dataset.pinghrExt = '1';
     window.dispatchEvent(new CustomEvent('pinghr:ext-ready', { detail: { version: '1.0.0' } }));
