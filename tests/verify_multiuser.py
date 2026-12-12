@@ -1044,6 +1044,24 @@ def main():
         st_imp, imp_api = carol.req("POST", "/api/profile/import-sync", exp_api)
         assert st_imp == 200 and imp_api.get("ok") is True, (st_imp, imp_api)
 
+        # 7n. Realistic ATS audit avoids fake 100% on resumes with unquantified bullets / hyphen breaks / padding / wrong JD
+        from backend.services.ats_checker import analyze_resume_ats as _analyze_ats
+        messy_resume = (
+            "JANE DOE\njane@example.com | +91 9876543210 | linkedin.com/in/janedoe | github.com/janedoe\n"
+            "SUMMARY\nHardworking fast learner software developer.\n"
+            "SKILLS\nPython, Django, FastAPI, PostgreSQL, HTML, CSS, Git, Figma, Photoshop, Premiere Pro\n"
+            "EXPERIENCE\nSoftware Developer — FooCorp\nOctober 2025 – april 2026\n"
+            "– Worked on backend modules with comprehen-\nsive client workflows and regis-\ntrations.\n"
+            "– Implemented database queries for portal views.\n"
+            "EDUCATION\nB.Tech Computer Science 2021 – 2025\n"
+            "Higher Secondary Class XII 2021 — 78.5%\nSecondary School Class X 2019 — 69.6%\n"
+        )
+        rep_messy = _analyze_ats(messy_resume, "messy.txt")
+        assert rep_messy["overall_score"] < 85, f"Unpolished resume should not score >= 85: {rep_messy}"
+        assert any("lowercase month" in c["title"].lower() or "hyphenated" in c["title"].lower() for c in rep_messy["checks"])
+        rep_mismatch = _analyze_ats(messy_resume, "messy.txt", job_description="Looking for React, TypeScript, Kubernetes, AWS, Docker, CI/CD engineer.")
+        assert rep_mismatch["jd_match"]["score"] < 30 and rep_mismatch["overall_score"] < 65, rep_mismatch
+
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
         assert st == 200

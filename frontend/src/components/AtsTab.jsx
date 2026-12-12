@@ -15,7 +15,7 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
   const hasAiKey = Boolean(profile?.keys?.gemini_key_set || profile?.keys?.anthropic_key_set)
   const hasSavedResume = Boolean((profile?.resume_text || '').trim())
 
-  async function runAnalyze(includeAi = false, fileOverride = draftFile) {
+  async function runAnalyze(includeAi = false, fileOverride = draftFile, jobIdOverride = selectedJobId) {
     if (!fileOverride && !hasSavedResume) {
       onNotify('Upload a resume file first to run the ATS check.', 'warn')
       return
@@ -27,7 +27,7 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
         fd.append('file', fileOverride)
         fd.append('set_as_profile_resume', setAsActive ? 'true' : 'false')
       }
-      if (selectedJobId) fd.append('user_job_id', selectedJobId)
+      if (jobIdOverride) fd.append('user_job_id', jobIdOverride)
       if (jobDesc.trim()) fd.append('job_description', jobDesc.trim())
       fd.append('include_ai', includeAi ? 'true' : 'false')
 
@@ -122,14 +122,32 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
           </div>
 
           <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 12 }}>
-            <label className="field-label">Optional: Compare Against a Job Description</label>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 6, flexWrap: 'wrap' }}>
+              <label className="field-label" style={{ margin: 0 }}>
+                Per-Job ATS Check (Compare Against Specific Job)
+              </label>
+              {jobs.length > 0 && (
+                <button
+                  type="button"
+                  className="btn sm"
+                  disabled={!!busy}
+                  onClick={() => {
+                    const topId = String(jobs[0].id)
+                    setSelectedJobId(topId)
+                    runAnalyze(false, draftFile, topId)
+                  }}
+                >
+                  Check Top Job ({jobs[0].score}%)
+                </button>
+              )}
+            </div>
             <select
               className="input"
               style={{ marginBottom: 8 }}
               value={selectedJobId}
               onChange={(e) => setSelectedJobId(e.target.value)}
             >
-              <option value="">General ATS Health Audit (no specific job)</option>
+              <option value="">General Resume Quality Audit (No specific job selected)</option>
               {jobs.slice(0, 60).map((j) => (
                 <option key={j.id} value={j.id}>
                   [{j.score}%] {j.title} — {j.company}
@@ -160,6 +178,15 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
               <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 8, textAlign: 'center' }}>
                 {report.stats.pages} page(s) · {report.stats.word_count} words · {report.stats.bullet_count} bullets · {report.stats.metric_count} metrics
               </div>
+              {report.jd_match ? (
+                <div style={{ fontSize: '0.74rem', color: 'var(--accent-2)', marginTop: 4, textAlign: 'center' }}>
+                  45% Structure ({report.structure_score}%) + 55% JD Fit ({report.jd_match.score}%)
+                </div>
+              ) : (
+                <div style={{ fontSize: '0.74rem', color: 'var(--amber)', marginTop: 6, textAlign: 'center' }}>
+                  General audit only — select a job to score per-application ATS fit
+                </div>
+              )}
             </div>
 
             <div className="card" style={{ display: 'grid', gap: 10 }}>

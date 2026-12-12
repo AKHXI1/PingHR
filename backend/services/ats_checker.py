@@ -10,14 +10,30 @@ from backend.models import UserProfile
 from backend.services.matcher import extract_resume_text, find_skills
 
 _ACTION_VERBS = {
-    "accelerated", "architected", "automated", "built", "configured", "created",
-    "debugged", "delivered", "deployed", "designed", "developed", "engineered",
-    "enhanced", "established", "executed", "expanded", "implemented", "improved",
-    "increased", "integrated", "launched", "led", "maintained", "migrated",
-    "modernized", "optimized", "orchestrated", "owned", "pioneered", "reduced",
-    "refactored", "resolved", "scaled", "shipped", "simplified", "spearheaded",
-    "streamlined", "tested", "trained", "transformed", "upgraded",
+    "accelerated", "accelerate", "architected", "architect", "automated", "automate",
+    "built", "build", "conducted", "conduct", "configured", "configure",
+    "created", "create", "debugged", "debug", "delivered", "deliver",
+    "deployed", "deploy", "designed", "design", "developed", "develop",
+    "engineered", "engineer", "enhanced", "enhance", "established", "establish",
+    "executed", "execute", "expanded", "expand", "implemented", "implement",
+    "improved", "improve", "increased", "increase", "integrated", "integrate",
+    "launched", "launch", "led", "lead", "maintained", "maintain",
+    "migrated", "migrate", "modernized", "modernize", "optimized", "optimize",
+    "orchestrated", "orchestrate", "owned", "own", "pioneered", "pioneer",
+    "progressed", "reduced", "reduce", "refactored", "refactor",
+    "resolved", "resolve", "scaled", "scale", "secured", "secure",
+    "shipped", "ship", "simplified", "simplify", "spearheaded", "spearhead",
+    "streamlined", "streamline", "tested", "test", "trained", "train",
+    "transformed", "transform", "upgraded", "upgrade",
 }
+
+_CREATIVE_NOISE_TOOLS = {
+    "photoshop", "adobe illustrator", "illustrator", "premiere pro",
+    "after effects", "canva", "coreldraw", "indesign",
+}
+
+_WEAK_BULLET_PREFIX_RE = re.compile(r"^[•\-*–◦▪]\s*(?:worked\s+on|responsible\s+for|helped\s+with|assisted\s+in|tasked\s+with|involved\s+in)\b", re.I)
+_CLICHE_FLUFF_RE = re.compile(r"\b(?:hard[\s-]?working|fast\s+learner|quick\s+learner|team\s+player|self[\s-]?motivated|go[\s-]?getter|passionate\s+individual)\b", re.I)
 
 _JD_STOPWORDS = {
     "about", "above", "across", "after", "again", "against", "all", "also", "among", "and",
@@ -28,7 +44,7 @@ _JD_STOPWORDS = {
     "help", "high", "including", "into", "job", "join", "knowledge", "like", "looking",
     "maintain", "make", "more", "most", "must", "need", "new", "not", "other", "our", "out",
     "over", "part", "people", "position", "preferred", "problem", "product", "products",
-    "projects", "required", "requirements", "responsibilities", "role", "same", "should",
+    "projects", "required", "requirements", "responsibilities", "role", "roles", "same", "senior", "junior", "fresher", "lead", "staff", "intern", "should",
     "skills", "software", "solutions", "some", "strong", "such", "support", "system",
     "systems", "team", "teams", "tech", "technical", "technology", "than", "that", "their",
     "them", "then", "there", "these", "they", "this", "those", "through", "time", "tools",
@@ -43,12 +59,14 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
     info = {
         "ext": ext,
         "pages": 1,
+        "last_page_chars": len(extracted_text),
         "images": 0,
         "tables": 0,
         "textboxes": 0,
         "chars_per_page": len(extracted_text),
         "short_line_ratio": 0.0,
         "garbled_chars": 0,
+        "hyphen_breaks": [],
     }
     if raw_bytes and ext == ".pdf":
         try:
@@ -56,6 +74,10 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
             reader = PdfReader(io.BytesIO(raw_bytes))
             info["pages"] = max(1, len(reader.pages))
             info["chars_per_page"] = round(len(extracted_text) / info["pages"])
+            try:
+                info["last_page_chars"] = len((reader.pages[-1].extract_text() or "").strip())
+            except Exception:
+                pass
             img_cnt = 0
             for pg in reader.pages:
                 try:
@@ -83,14 +105,19 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
         short_lines = sum(1 for ln in lines if 1 <= len(ln.split()) <= 2)
         info["short_line_ratio"] = round(short_lines / len(lines), 2)
     info["garbled_chars"] = len(re.findall(r"[\ufffd\x00-\x08\x0b\x0c\x0e-\x1f]", extracted_text or ""))
+    info["hyphen_breaks"] = [
+        f"{m[0]}-{m[1]}"
+        for m in re.findall(r"\b([A-Za-z]{3,})-\s*\r?\n\s*([a-z]{2,})\b", extracted_text or "")
+    ]
     return info
 
 
 def _extract_jd_keywords(jd_text: str, extra_skills: list[str] | None = None) -> list[str]:
     skills = find_skills(jd_text, extra_skills=extra_skills)
-    words = re.findall(r"[A-Za-z][A-Za-z0-9+#.\-]{2,}", (jd_text or "").lower())
-    counts = Counter(w for w in words if w not in _JD_STOPWORDS and not w.isdigit())
-    extra_kws = [w for w, cnt in counts.most_common(25) if cnt >= 2 and w not in skills]
+    raw_words = re.findall(r"[A-Za-z][A-Za-z0-9+#/\-]*", (jd_text or "").lower())
+    words = [w.strip("./-") for w in raw_words if len(w.strip("./-")) >= 2]
+    counts = Counter(w for w in words if len(w) >= 3 and w not in _JD_STOPWORDS and not w.isdigit())
+    extra_kws = [w for w, cnt in counts.most_common(25) if (cnt >= 2 or len(counts) <= 18) and w not in skills]
     combined = list(dict.fromkeys(skills + extra_kws[:12]))
     return combined[:30]
 
@@ -149,16 +176,36 @@ def analyze_resume_ats(
         parse_score -= 5
         add_check("parseability", "warn", "Encoding / special glyph artifacts", f"Detected {struct['garbled_chars']} unreadable control/replacement characters.")
 
+    hy_breaks = struct["hyphen_breaks"]
+    if len(hy_breaks) >= 2:
+        parse_score -= 3
+        add_check(
+            "parseability",
+            "warn",
+            f"Hyphenated words split across lines ({len(hy_breaks)} found)",
+            f"Broken words ({', '.join(hy_breaks[:4])}) split ATS tokens across line wraps — disable hyphenation or widen margins.",
+        )
+
+    if struct["ext"] == ".pdf" and struct["pages"] >= 2 and (word_count <= 650 or struct["last_page_chars"] < 1100):
+        parse_score -= 3
+        add_check(
+            "parseability",
+            "warn",
+            f"Sparse Page {struct['pages']} overflow ({word_count} words total)",
+            f"Page {struct['pages']} holds only {struct['last_page_chars']} characters. Tighten spacing/older school lines to fit cleanly on 1 page.",
+        )
+
     parse_score = max(0, min(25, parse_score))
 
-    # 2. Sections & Contact Info (0-25)
+    # 2. Sections, Dates & Contact Info (0-25)
     sec_score = 0
     has_email = bool(re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt))
-    has_phone = bool(re.search(r"(?:\+?\d[\d\s\-().]{7,}\d)", txt))
-    has_links = bool(re.search(r"(?:linkedin\.com|github\.com|https?://)", txt, re.I))
+    has_phone = bool(re.search(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\d{5}[\s.-]?\d{5})", txt))
+    has_linkedin = bool(re.search(r"linkedin\.com", txt, re.I))
+    has_code_or_site = bool(re.search(r"(?:github\.com|gitlab\.com|https?://|[a-z0-9-]+\.(?:dev|io|me|com)/?)", txt, re.I))
 
     if has_email:
-        sec_score += 5
+        sec_score += 4
         add_check("sections", "pass", "Email address detected", "Recruiters and ATS parsers can capture your email.")
     else:
         add_check("sections", "critical", "Missing email address", "Include a plain-text email address in the main body (not inside a header/footer image).")
@@ -166,103 +213,190 @@ def analyze_resume_ats(
     if has_phone:
         sec_score += 4
     else:
-        add_check("sections", "warn", "Phone number not clearly detected", "Add a standard phone number with country/area code.")
+        add_check("sections", "warn", "Phone number not clearly detected", "Add a standard 10+ digit phone number with country/area code.")
 
-    if has_links:
+    if has_linkedin and has_code_or_site:
         sec_score += 4
-        add_check("sections", "pass", "Portfolio / GitHub / LinkedIn URL found", "Links are extractable in plain text.")
+        add_check("sections", "pass", "LinkedIn & GitHub/Portfolio URLs found", "Key profile links are extractable in plain text.")
+    elif has_linkedin or has_code_or_site:
+        sec_score += 2
+        add_check("sections", "warn", "Add both LinkedIn and GitHub/Portfolio links", "Including both LinkedIn and GitHub improves recruiter verification.")
     else:
         add_check("sections", "warn", "No LinkedIn / GitHub URL found", "Include full plain-text URLs to your GitHub or LinkedIn profile.")
 
+    heading_lines = [ln for ln in lines if len(ln.split()) <= 5]
     section_defs = [
-        ("Experience", r"\b(work\s+experience|professional\s+experience|experience|employment|internships?)\b", 4),
-        ("Education", r"\b(education|academic|qualifications?|university|b\.?tech|bachelor|master)\b", 3),
-        ("Skills", r"\b(technical\s+skills|core\s+skills|skills|technologies|tech\s+stack)\b", 3),
-        ("Projects / Summary", r"\b(projects?|summary|profile|objective|achievements?)\b", 2),
+        ("Experience", r"\b(work\s+experience|professional\s+experience|experience|employment|internships?)\b", 2),
+        ("Education", r"\b(education|academic|qualifications?)\b", 2),
+        ("Skills", r"\b(technical\s+skills|core\s+skills|skills|technologies|tech\s+stack)\b", 2),
+        ("Projects / Summary", r"\b(projects?|technical\s+projects|summary|professional\s+summary|profile|objective)\b", 2),
     ]
     missing_secs = []
+    prose_only_secs = []
     for sec_name, pat, pts in section_defs:
-        if re.search(pat, txt, re.I):
+        if any(re.search(pat, hln, re.I) for hln in heading_lines):
             sec_score += pts
+        elif re.search(pat, txt, re.I):
+            sec_score += max(1, pts // 2)
+            prose_only_secs.append(sec_name)
         else:
             missing_secs.append(sec_name)
-    if not missing_secs:
-        add_check("sections", "pass", "All standard ATS section headings present", "Detected Experience, Education, Skills, and Projects/Summary.")
+    if not missing_secs and not prose_only_secs:
+        add_check("sections", "pass", "Standard standalone ATS headings present", "Detected Experience, Education, Skills, and Projects/Summary headings.")
     else:
-        add_check("sections", "warn", f"Missing standard headings: {', '.join(missing_secs)}", "Use standard labels like 'Experience', 'Education', 'Skills', and 'Projects'.")
+        msg_parts = []
+        if missing_secs:
+            msg_parts.append(f"Missing: {', '.join(missing_secs)}")
+        if prose_only_secs:
+            msg_parts.append(f"Use dedicated heading lines for: {', '.join(prose_only_secs)}")
+        add_check("sections", "warn", "Section heading structure can be clearer", " | ".join(msg_parts))
+
+    has_date_ranges = bool(
+        re.search(
+            r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})\s*[–\-—to]+\s*(?:present|current|(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})",
+            txt,
+            re.I,
+        )
+    )
+    lowercase_months = re.findall(r"\b(january|february|march|april|june|july|august|september|october|november|december)\s+\d{4}\b", txt)
+    if has_date_ranges:
+        sec_score += 5
+        if lowercase_months:
+            sec_score -= 2
+            add_check("sections", "warn", f"Lowercase month formatting ({lowercase_months[0]})", "Capitalize all month names consistently (e.g. 'April 2026', not 'april 2026').")
+    else:
+        sec_score += 1
+        add_check("sections", "warn", "Standard date ranges not clearly detected", "Use standard 'Month YYYY – Month YYYY' or 'Present' dates for ATS timeline parsing.")
 
     sec_score = max(0, min(25, sec_score))
 
-    # 3. Impact, Action Verbs & Formatting (0-25)
+    # 3. Quantified Impact & Action Verbs (0-25)
     imp_score = 0
-    metrics = re.findall(r"(?:\b\d+(?:\.\d+)?%|\$\s?\d+[\d,.kKmMbB]*|₹\s?\d+[\d,.kKlLcC]*|\b\d+(?:\+(?!\w)|x\b)|\b\d{2,}\s*(?:ms|sec|users|clients|requests|repos|students|modules|projects|schools|colleges|integrations)\b)", txt, re.I)
+    all_bullets = [ln for ln in lines if re.match(r"^[•\-*–◦▪]\s+", ln)]
+    work_bullets = [
+        ln for ln in all_bullets
+        if len(ln.split()) >= 6 and not re.match(r"^[•\-*–◦▪]\s*(?:cgpa|gpa|percentage|score)\b", ln, re.I)
+    ]
+    eval_bullets = work_bullets or all_bullets
+    metric_pat = re.compile(
+        r"(?:\b\d+(?:\.\d+)?%|\$\s?\d+[\d,.kKmMbB]*|₹\s?\d+[\d,.kKlLcC]*|\b\d+(?:\+|x)\b|\b\d{2,}\s*(?:ms|sec|min|hr|hrs|users|clients|requests|repos|students|modules|projects|schools|colleges|integrations|orders|customers)\b)",
+        re.I,
+    )
+    metrics = metric_pat.findall(txt)
     metric_cnt = len(metrics)
-    if metric_cnt >= 4:
-        imp_score += 10
-        add_check("impact", "pass", f"Strong quantified impact ({metric_cnt} metrics)", "Numbers, percentages, and scale metrics stand out to both ATS rankings and recruiters.")
-    elif metric_cnt >= 1:
-        imp_score += 6
-        add_check("impact", "warn", f"Limited quantified metrics ({metric_cnt} found)", "Aim for 4+ quantified outcomes (e.g. 'Reduced API latency by 35%', 'Served 2,000+ users').")
-    else:
-        imp_score += 1
-        add_check("impact", "critical", "No quantified metrics detected", "Add measurable results (%, latency, revenue, users, time saved) to your bullets.")
+    quant_bullets = [b for b in eval_bullets if metric_pat.search(b)]
+    metric_bullet_cnt = len(quant_bullets)
+    quant_ratio = (metric_bullet_cnt / len(eval_bullets)) if eval_bullets else 0.0
 
+    if quant_ratio >= 0.50 and metric_bullet_cnt >= 3:
+        imp_score += 11
+        add_check("impact", "pass", f"Strong quantified impact ({metric_bullet_cnt}/{len(eval_bullets)} bullets)", "Numbers, percentages, and scale metrics back up your impact clearly.")
+    elif quant_ratio >= 0.25 or metric_bullet_cnt >= 2:
+        imp_score += 6
+        add_check(
+            "impact",
+            "warn",
+            f"Only {metric_bullet_cnt}/{max(1, len(eval_bullets))} work/project bullets quantified ({round(quant_ratio * 100)}%)",
+            "Add measurable results (%, response time, throughput, users, or scale) to at least 50% of your experience & project bullets.",
+        )
+    elif metric_bullet_cnt >= 1:
+        imp_score += 3
+        add_check("impact", "warn", f"Limited quantified metrics ({metric_bullet_cnt} bullet)", "Aim for 4+ bullets with concrete numbers or percentages.")
+    else:
+        add_check("impact", "critical", "No quantified metrics in experience/project bullets", "Add measurable outcomes (%, latency, users, revenue, time saved) to your bullets.")
+
+    bullet_verb_starts = 0
+    weak_starts = 0
+    for b in eval_bullets:
+        cleaned_b = re.sub(r"^[•\-*–◦▪]\s+", "", b).strip()
+        first_w = re.split(r"[^A-Za-z]+", cleaned_b)[0].lower() if cleaned_b else ""
+        if first_w in _ACTION_VERBS:
+            bullet_verb_starts += 1
+        if _WEAK_BULLET_PREFIX_RE.match(b):
+            weak_starts += 1
     lower_words = {w.lower() for w in words}
     used_verbs = sorted(lower_words & _ACTION_VERBS)
-    if len(used_verbs) >= 6:
-        imp_score += 9
-        add_check("impact", "pass", f"Strong action verbs ({len(used_verbs)} used)", f"Examples: {', '.join(used_verbs[:6])}.")
-    elif len(used_verbs) >= 2:
-        imp_score += 5
-        add_check("impact", "warn", f"Could use stronger action verbs ({len(used_verbs)} found)", "Start bullet points with strong verbs like Built, Architected, Automated, Optimized, Led.")
-    else:
-        imp_score += 1
-        add_check("impact", "warn", "Very few action verbs detected", "Replace passive phrasing ('Responsible for...') with action verbs ('Built...', 'Deployed...').")
+    verb_start_ratio = (bullet_verb_starts / len(eval_bullets)) if eval_bullets else (1.0 if len(used_verbs) >= 6 else 0.0)
 
-    bullet_lines = [ln for ln in lines if re.match(r"^[•\-*–◦▪]\s+", ln)]
-    if len(bullet_lines) >= 4:
+    if verb_start_ratio >= 0.80 and len(used_verbs) >= 5 and weak_starts == 0:
+        imp_score += 8
+        add_check("impact", "pass", f"Strong action-verb bullet openings ({len(used_verbs)} verbs)", f"Examples: {', '.join(used_verbs[:6])}.")
+    elif verb_start_ratio >= 0.50 or len(used_verbs) >= 3:
+        imp_score += 5
+        add_check("impact", "warn", f"Improve action-verb consistency ({bullet_verb_starts}/{max(1, len(eval_bullets))} bullets)", "Start every work/project bullet with a decisive past/present action verb (avoid 'Worked on...', 'Responsible for...').")
+    else:
+        imp_score += 2
+        add_check("impact", "warn", "Very few action verbs leading bullets", "Start bullets with Built, Architected, Engineered, Automated, Optimized, Reduced.")
+    if weak_starts > 0:
+        imp_score = max(0, imp_score - 2)
+
+    bullet_lines = all_bullets
+    if len(eval_bullets) >= 5:
         imp_score += 4
-        add_check("impact", "pass", f"Clean bulleted structure ({len(bullet_lines)} bullets)", "Bullet points make achievements easy to scan.")
+        add_check("impact", "pass", f"Clean bulleted structure ({len(eval_bullets)} work/project bullets)", "Bullet points make achievements easy to scan.")
     else:
         imp_score += 1
-        add_check("impact", "warn", "Few bullet points detected", "Use concise bullet points instead of dense paragraphs for experience & projects.")
+        add_check("impact", "warn", "Few work/project bullet points detected", "Use concise bullet points instead of dense paragraphs for experience & projects.")
 
     pronouns = len(re.findall(r"\b(i|my|me|myself)\b", txt))
-    if pronouns <= 2:
+    if pronouns <= 1:
         imp_score += 2
     else:
         add_check("impact", "warn", f"First-person pronouns used ({pronouns}x)", "Resumes traditionally omit 'I', 'my', and 'me' for crisper ATS readability.")
 
     imp_score = max(0, min(25, imp_score))
 
-    # 4. Length, Readability & Skills Density (0-25)
+    # 4. Focus, Length & Skills Density (0-25)
     read_score = 0
-    if 280 <= word_count <= 900:
-        read_score += 13
-        add_check("readability", "pass", f"Ideal resume length ({word_count} words)", "Fits cleanly within the standard 1-2 page ATS sweet spot.")
-    elif 180 <= word_count < 280:
-        read_score += 8
-        add_check("readability", "warn", f"Resume is quite short ({word_count} words)", "Consider expanding project details and technical skills (target 350-750 words).")
-    elif word_count > 900:
-        read_score += 7
-        add_check("readability", "warn", f"Resume may be too long ({word_count} words, ~{struct['pages']} pages)", "Trim older/redundant bullets so key keywords stay high-density.")
+    if 300 <= word_count <= 850 and not (struct["ext"] == ".pdf" and struct["pages"] >= 2 and word_count <= 650):
+        read_score += 9
+        add_check("readability", "pass", f"Ideal resume length ({word_count} words)", "Fits cleanly within the standard ATS sweet spot.")
+    elif 200 <= word_count <= 950:
+        read_score += 6
+        add_check("readability", "warn", f"Length / page fit needs tightening ({word_count} words, {struct['pages']} page(s))", "Target 350–700 concise words fitting cleanly on 1 page (or full 2 pages for 5+ yrs).")
     else:
         read_score += 3
-        add_check("readability", "critical", f"Very little content ({word_count} words)", "Resume lacks enough content for reliable ATS matching.")
+        add_check("readability", "warn" if word_count > 180 else "critical", f"Resume word count ({word_count}) outside optimal range", "Aim for 350–750 focused words.")
 
-    if len(detected_skills) >= 8:
-        read_score += 12
+    if len(detected_skills) >= 10:
+        read_score += 10
         add_check("readability", "pass", f"Rich technical keyword density ({len(detected_skills)} skills)", "ATS keyword filters can easily index your stack.")
-    elif len(detected_skills) >= 4:
-        read_score += 8
-        add_check("readability", "warn", f"Moderate skill count ({len(detected_skills)} skills)", "Explicitly list frameworks, databases, and tools in a dedicated Skills section.")
+    elif len(detected_skills) >= 5:
+        read_score += 7
+        add_check("readability", "warn", f"Moderate technical skill count ({len(detected_skills)} skills)", "Explicitly list frameworks, databases, and tools in a dedicated Skills section.")
     else:
         read_score += 3
         add_check("readability", "critical", f"Low recognizable technical skills ({len(detected_skills)})", "Spell out technologies clearly (avoid vague terms or abbreviations only).")
 
+    focus_score = 6
+    txt_low = txt.lower()
+    creative_hits = [t for t in _CREATIVE_NOISE_TOOLS if t in txt_low]
+    if len(detected_skills) >= 6 and len(creative_hits) >= 2:
+        focus_score -= 2
+        add_check(
+            "readability",
+            "warn",
+            f"Unfocused non-SWE design tools ({', '.join(creative_hits[:4])})",
+            "Trim Photoshop/Illustrator/Premiere tools when applying to backend or software engineering ATS portals.",
+        )
+    if re.search(r"\b(?:b\.?tech|bachelor|b\.?s\.?|mca)\b", txt, re.I) and re.search(r"\b(?:class\s*x+|secondary\s+school|higher\s+secondary)\b", txt, re.I):
+        focus_score -= 2
+        add_check(
+            "readability",
+            "warn",
+            "School marks (Class X / XII) take space below Bachelor's degree",
+            "Remove Class X / XII percentages after graduation to shorten to 1 page and improve keyword density.",
+        )
+    if _CLICHE_FLUFF_RE.search(txt):
+        focus_score -= 1
+        add_check("readability", "warn", "Generic buzzwords detected", "Replace soft filler ('fast learner', 'team player', 'hardworking') with concrete technical outcomes.")
+
+    read_score += max(0, focus_score)
     read_score = max(0, min(25, read_score))
 
-    # 5. Optional Job Description Keyword Match
+    structure_score = max(0, min(100, parse_score + sec_score + imp_score + read_score))
+
+    # 5. Optional Job Description Keyword Match ("As Per Apply")
     jd_clean = (job_description or "").strip()
     jd_match = None
     if jd_clean:
@@ -283,21 +417,16 @@ def analyze_resume_ats(
         else:
             add_check("keywords", "critical", f"Low JD keyword overlap ({jd_pct}%)", f"Only matched {len(matched_kws)}/{len(jd_kws)} terms. Missing: {', '.join(missing_kws[:8])}.")
 
-        overall = round(
-            (parse_score / 25) * 20
-            + (sec_score / 25) * 20
-            + (imp_score / 25) * 20
-            + (read_score / 25) * 15
-            + (jd_pct / 100) * 25
-        )
+        overall = round(structure_score * 0.45 + jd_pct * 0.55)
     else:
-        overall = parse_score + sec_score + imp_score + read_score
+        overall = structure_score
 
     overall = max(0, min(100, int(overall)))
     grade = "ATS Ready" if overall >= 80 else ("Needs Polish" if overall >= 60 else "High ATS Risk")
 
     return {
         "overall_score": overall,
+        "structure_score": structure_score,
         "grade": grade,
         "filename": filename,
         "categories": {
