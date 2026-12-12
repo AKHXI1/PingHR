@@ -796,6 +796,28 @@ export default function JobsTab({
     }
   }
 
+  async function downloadBlobFile(urlPath, fallbackName, okLabel) {
+    try {
+      const resp = await fetch(urlPath, { credentials: 'include' })
+      if (!resp.ok) throw new Error(`Download failed (${resp.status})`)
+      const blob = await resp.blob()
+      const cd = resp.headers.get('content-disposition') || ''
+      const m = cd.match(/filename="([^"]+)"/)
+      const url = URL.createObjectURL(blob)
+      const a = document.createElement('a')
+      a.href = url
+      a.download = m ? m[1] : fallbackName
+      document.body.appendChild(a)
+      a.click()
+      a.remove()
+      URL.revokeObjectURL(url)
+      const tNote = resp.headers.get('x-tailor-note')
+      onNotify(tNote ? `${okLabel}: ${tNote}` : okLabel, 'ok')
+    } catch (e) {
+      onNotify(e.message, 'err')
+    }
+  }
+
   async function handleSaveNote() {
     if (!detail) return
     await apiFetch(`/api/jobs/${detail.id}/note`, { method: 'POST', body: { notes } })
@@ -1583,27 +1605,16 @@ export default function JobsTab({
                   <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                     <button
                       type="button"
+                      className="btn sm primary"
+                      onClick={() => downloadBlobFile(`/api/jobs/${detail.id}/tailored-resume.pdf`, 'Tailored_Resume.pdf', 'Downloaded Tailored Resume PDF')}
+                      title="Download per-job tailored Resume PDF (prioritizes JD-matching real skills & projects)"
+                    >
+                      <Download size={11} /> Tailored Resume PDF
+                    </button>
+                    <button
+                      type="button"
                       className="btn sm"
-                      onClick={async () => {
-                        try {
-                          const resp = await fetch(`/api/jobs/${detail.id}/cover-letter.pdf`, { credentials: 'include' })
-                          if (!resp.ok) throw new Error(`Download failed (${resp.status})`)
-                          const blob = await resp.blob()
-                          const cd = resp.headers.get('content-disposition') || ''
-                          const m = cd.match(/filename="([^"]+)"/)
-                          const url = URL.createObjectURL(blob)
-                          const a = document.createElement('a')
-                          a.href = url
-                          a.download = m ? m[1] : 'Cover_Letter.pdf'
-                          document.body.appendChild(a)
-                          a.click()
-                          a.remove()
-                          URL.revokeObjectURL(url)
-                          onNotify('Downloaded Cover Letter PDF', 'ok')
-                        } catch (e) {
-                          onNotify(e.message, 'err')
-                        }
-                      }}
+                      onClick={() => downloadBlobFile(`/api/jobs/${detail.id}/cover-letter.pdf`, 'Cover_Letter.pdf', 'Downloaded Cover Letter PDF')}
                       title="Download tailored Cover Letter as PDF (auto-attached when applying)"
                     >
                       <Download size={11} /> Cover Letter PDF
@@ -1613,6 +1624,11 @@ export default function JobsTab({
                     </button>
                   </div>
                 </div>
+                {detail.tailor_note && (
+                  <div style={{ fontSize: '0.76rem', color: 'var(--green)', marginBottom: 6 }}>
+                    ✓ {detail.tailor_note}
+                  </div>
+                )}
                 <textarea className="input" rows={isManual ? 8 : 11} value={letter} onChange={(e) => setLetter(e.target.value)} />
               </div>
 

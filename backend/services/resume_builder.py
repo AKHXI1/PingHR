@@ -7,7 +7,7 @@ from datetime import datetime
 from typing import Any
 
 from backend.models import UserProfile
-from backend.services.ats_checker import analyze_resume_ats
+from backend.services.ats_checker import _extract_jd_keywords, analyze_resume_ats
 from backend.services.matcher import find_skills, get_profile_skills, latex_to_plain_text, read_latex_args
 
 VALID_TEMPLATES = ("modern", "classic", "minimal", "latex")
@@ -216,31 +216,33 @@ def _split_role_company(line: str) -> tuple[str, str, str, str]:
 
 def parse_resume_to_draft(profile: UserProfile) -> dict:
     """Auto-import a structured ResumeDraft from UserProfile + extracted resume_text + GitHub."""
-    txt = (profile.resume_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    txt = (getattr(profile, "resume_text", "") or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     lines = [ln.strip() for ln in txt.splitlines() if ln.strip()]
 
     # Contact info from profile, with regex fallback from resume text
-    email = (profile.contact_email or "").strip()
+    email = (getattr(profile, "contact_email", "") or "").strip()
     if not email and txt:
         em = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", txt)
         if em:
             email = em.group(0)
 
-    phone = (profile.phone or "").strip()
+    phone = (getattr(profile, "phone", "") or "").strip()
     if not phone and txt:
         ph = re.search(r"(?:\+?\d[\d\s\-().]{7,}\d)", txt)
         if ph:
             phone = ph.group(0).strip()
 
-    links = json.loads(profile.links_json or "[]") if profile.links_json else []
+    raw_links = getattr(profile, "links_json", "[]")
+    links = json.loads(raw_links or "[]") if raw_links else []
     if txt:
         for url in re.findall(r"(?:https?://[^\s,;|)]+|(?:github\.com|linkedin\.com/in)/[^\s,;|)]+)", txt, re.I):
             norm = url if url.lower().startswith("http") else f"https://{url}"
             norm = norm.rstrip(".,;)")
             if norm not in links:
                 links.append(norm)
-    if profile.github_user and not any("github.com" in lk.lower() for lk in links):
-        links.append(f"https://github.com/{profile.github_user.strip().lstrip('@')}")
+    gh_user = (getattr(profile, "github_user", "") or "").strip()
+    if gh_user and not any("github.com" in lk.lower() for lk in links):
+        links.append(f"https://github.com/{gh_user.lstrip('@')}")
 
     # Partition resume lines into sections
     sections: dict[str, list[str]] = {
@@ -260,13 +262,13 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             continue
         sections[current].append(ln)
 
-    full_name = (profile.full_name or "").strip()
+    full_name = (getattr(profile, "full_name", "") or "").strip()
     if not full_name and sections["header"]:
         first = sections["header"][0]
         if "@" not in first and len(first.split()) <= 5:
             full_name = first
 
-    headline = (profile.headline or "").strip()
+    headline = (getattr(profile, "headline", "") or "").strip()
     if not headline and len(sections["header"]) >= 2:
         cand = sections["header"][1]
         if "@" not in cand and not re.search(r"\d{5,}", cand) and len(cand) <= 100:
@@ -275,7 +277,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
     # Summary
     summary = " ".join(sections["summary"]).strip()
     if not summary:
-        summary = (profile.summary or "").strip()
+        summary = (getattr(profile, "summary", "") or "").strip()
 
     # Skills
     skills_groups: list[dict] = []
@@ -350,7 +352,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
     # Fallback: pull top GitHub repos if no projects parsed
     if not projects:
         try:
-            gh = json.loads(profile.github_cache_json or "{}")
+            gh = json.loads(getattr(profile, "github_cache_json", "{}") or "{}")
             for repo in (gh.get("projects") or [])[:3]:
                 if repo.get("name"):
                     projects.append({
@@ -409,7 +411,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             experience.append({
                 "role": headline or "Experience",
                 "company": "",
-                "location": profile.location or "",
+                "location": getattr(profile, "location", "") or "",
                 "start": "",
                 "end": "",
                 "bullets": bullets[:10],
@@ -423,7 +425,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             "headline": headline,
             "email": email,
             "phone": phone,
-            "location": (profile.location or "").strip(),
+            "location": (getattr(profile, "location", "") or "").strip(),
             "links": links,
         },
         "summary": summary,
@@ -1865,4 +1867,214 @@ def ai_tailor_resume(
         "suggested_skills": [_clean_str(x, 60) for x in (ai_out.get("suggested_skills") or []) if _clean_str(x, 60)][:8],
         "bullet_updates": safe_updates[:8],
         "notes": [_clean_str(x, 300) for x in (ai_out.get("notes") or []) if _clean_str(x, 300)][:5],
+    }
+
+
+def resolve_base_resume_draft(profile: UserProfile) -> tuple[dict, bool]:
+    """Return `(draft, has_saved_draft)` using saved editor draft, `.tex` source, or Overleaf default."""
+    raw_saved = (getattr(profile, "resume_draft_json", "") or "").strip()
+    if raw_saved:
+        try:
+            d = normalize_draft(json.loads(raw_saved))
+            if d["experience"] or d["projects"] or d["skills"] or d["summary"]:
+                return d, True
+        except Exception:
+            pass
+
+    fname = (getattr(profile, "resume_filename", "") or "").lower()
+    if fname.endswith(".tex"):
+        raw_bytes = b""
+        if getattr(profile, "resume_path", ""):
+            try:
+                from pathlib import Path
+                p = Path(profile.resume_path)
+                if p.is_file():
+                    raw_bytes = p.read_bytes()
+            except Exception:
+                raw_bytes = b""
+        if not raw_bytes and getattr(profile, "resume_blob", None):
+            from backend.services.storage import unpack_resume_blob
+            raw_bytes = unpack_resume_blob(profile.resume_blob)
+        if raw_bytes:
+            return parse_latex_to_draft(raw_bytes.decode("utf-8", errors="replace"), profile=profile), False
+
+    d = parse_resume_to_draft(profile)
+    # Default unedited resumes to the 1-page compact Overleaf LaTeX PDF template
+    if d.get("template") == "modern":
+        d["template"] = "latex"
+    return d, False
+
+
+def tailor_draft_for_job(
+    profile: UserProfile,
+    draft: dict,
+    job_title: str = "",
+    company: str = "",
+    job_description: str = "",
+    matched_skills: list[str] | None = None,
+) -> tuple[dict, list[str], str]:
+    """Adapt headline, summary, verified skills order, and project rank for a job without altering employers/dates."""
+    d = normalize_draft(draft)
+    custom_skills = json.loads(getattr(profile, "custom_skills_json", "[]") or "[]")
+    jd_blob = f"{job_title or ''}\n{job_description or ''}".strip()
+    jd_skills = find_skills(jd_blob, extra_skills=custom_skills) if jd_blob else []
+    jd_kws = _extract_jd_keywords(jd_blob, extra_skills=custom_skills) if jd_blob else []
+
+    # Build verified-skills lookup solely from the candidate's real profile, GitHub, and resume
+    verified_map: dict[str, str] = {}
+    for g in d["skills"]:
+        for item in g.get("items") or []:
+            verified_map.setdefault(item.strip().lower(), item.strip())
+    for sk in get_profile_skills(profile):
+        verified_map.setdefault(sk.strip().lower(), sk.strip())
+    draft_txt_low = draft_to_plain_text(d).lower()
+    for sk in find_skills(draft_txt_low, extra_skills=custom_skills):
+        verified_map.setdefault(sk.strip().lower(), sk.strip())
+
+    # Preserve exact JD ordering across real verified candidate skills
+    matched_real: list[str] = []
+    seen_low: set[str] = set()
+    for raw_k in list(jd_skills) + list(matched_skills or []) + list(jd_kws):
+        low = str(raw_k or "").strip().lower()
+        if low in verified_map and low not in seen_low:
+            seen_low.add(low)
+            matched_real.append(verified_map[low])
+
+    jd_kw_low = {str(k).lower() for k in jd_kws} | {str(k).lower() for k in jd_skills} | seen_low
+    changes: list[str] = []
+
+    # 1. Promote JD-matching verified skills to front of skill groups (+ add up to 3 missed verified skills)
+    if matched_real:
+        existing_skill_low = {s.strip().lower() for g in d["skills"] for s in (g.get("items") or [])}
+        add_verified = [s for s in matched_real if s.lower() not in existing_skill_low][:3]
+        if add_verified:
+            if d["skills"]:
+                d["skills"][0]["items"] = add_verified + d["skills"][0]["items"]
+            else:
+                d["skills"] = [{"category": "Technical Skills", "items": add_verified}]
+        reordered_any = bool(add_verified)
+        for g in d["skills"]:
+            items = list(g.get("items") or [])
+            if len(items) < 2:
+                continue
+            front = [s for s in items if s.strip().lower() in seen_low]
+            back = [s for s in items if s.strip().lower() not in seen_low]
+            combined = front + back
+            if combined != items:
+                g["items"] = combined
+                reordered_any = True
+        if reordered_any:
+            changes.append(f"skills prioritized ({', '.join(matched_real[:4])})")
+
+    # 2. Sort projects so highest JD keyword overlap is #1
+    if len(d["projects"]) > 1 and jd_kw_low:
+        orig_first = d["projects"][0].get("name", "")
+        scored_projects = []
+        for idx, pr in enumerate(d["projects"]):
+            blob = f"{pr.get('name', '')} {pr.get('tech', '')} {' '.join(pr.get('bullets') or [])}".lower()
+            overlap = sum(1 for kw in jd_kw_low if kw and re.search(r"(?<![\w+#.])" + re.escape(kw) + r"(?![\w+#])", blob))
+            scored_projects.append((-overlap, idx, pr))
+        scored_projects.sort(key=lambda x: (x[0], x[1]))
+        if scored_projects[0][0] < 0:
+            d["projects"] = [x[2] for x in scored_projects]
+            new_first = d["projects"][0].get("name", "")
+            if new_first and new_first != orig_first:
+                changes.append(f"featured '{new_first}' first")
+
+    # 3. Align headline cleanly to target role & real top matched skills
+    clean_role = re.sub(r"\s*[\[(].*?[\])]\s*$", "", job_title or "").strip()[:54]
+    clean_role = re.sub(r"\s+[-–—|]\s+.*$", "", clean_role).strip() or clean_role
+    if clean_role and matched_real:
+        tailored_hl = f"{clean_role} | {' · '.join(matched_real[:3])}"[:95]
+        if tailored_hl.lower() != (d["personal"].get("headline") or "").lower():
+            d["personal"]["headline"] = tailored_hl
+            changes.append("headline aligned")
+
+    # 4. Adapt summary opener cleanly around real matching stack without altering work history/dates
+    if clean_role and matched_real:
+        top_stack = ", ".join(matched_real[:4])
+        orig_sum = (d.get("summary") or "").strip()
+        if not orig_sum:
+            d["summary"] = (
+                f"{clean_role} experienced in designing and shipping scalable applications using {top_stack}."
+            )
+            changes.append("summary tailored")
+        elif clean_role.lower() not in orig_sum[:90].lower():
+            lead = f"{clean_role} focused on {top_stack}."
+            merged = f"{lead} {orig_sum}"
+            if len(merged) > 460:
+                # Trim gently at word boundary to keep clean 1-page Overleaf density
+                merged = merged[:455].rsplit(" ", 1)[0].rstrip(",;.") + "."
+            d["summary"] = merged
+            changes.append("summary focused")
+
+    note = f"Tailored Resume PDF ({company or clean_role}): {'; '.join(changes[:3])}" if changes else ""
+    return d, changes, note
+
+
+def build_tailored_resume_for_job(
+    profile: UserProfile,
+    job_title: str = "",
+    company: str = "",
+    job_description: str = "",
+    matched_skills: list[str] | None = None,
+    require_ats_gate: bool = True,
+) -> dict:
+    """Build a verified, ATS-checked per-job tailored PDF on-the-fly with 0 extra DB storage."""
+    base_draft, _ = resolve_base_resume_draft(profile)
+    p = base_draft.get("personal") or {}
+    if not ((p.get("email") or "").strip() and (base_draft.get("experience") or base_draft.get("projects"))):
+        return {
+            "used_tailored": False,
+            "pdf_bytes": None,
+            "filename": "",
+            "note": "",
+            "changes": [],
+            "ats": None,
+            "fallback_reason": "Base resume draft lacks contact email or experience/projects; keeping original file.",
+        }
+
+    tailored_draft, changes, note = tailor_draft_for_job(
+        profile,
+        base_draft,
+        job_title=job_title,
+        company=company,
+        job_description=job_description,
+        matched_skills=matched_skills,
+    )
+    pdf_bytes = draft_to_pdf_bytes(tailored_draft)
+
+    name_slug = re.sub(r"[^A-Za-z0-9]+", "_", (p.get("full_name") or "Candidate").strip()).strip("_")[:24] or "Candidate"
+    comp_slug = re.sub(r"[^A-Za-z0-9]+", "_", (company or "").strip()).strip("_")[:24]
+    fname = f"{name_slug}_Resume_{comp_slug}.pdf" if comp_slug else f"{name_slug}_Resume.pdf"
+
+    custom_skills = json.loads(getattr(profile, "custom_skills_json", "[]") or "[]")
+    jd_blob = f"{job_title or ''}\n{job_description or ''}".strip()
+    ats_rep = analyze_resume_ats(
+        resume_text=draft_to_plain_text(tailored_draft),
+        filename=fname,
+        raw_bytes=pdf_bytes,
+        job_description=jd_blob,
+        custom_skills=custom_skills,
+    )
+    if require_ats_gate and not ats_rep.get("ats_friendly", False):
+        blockers = "; ".join(ats_rep.get("gate_blockers") or ["ATS pre-check failed"])
+        return {
+            "used_tailored": False,
+            "pdf_bytes": None,
+            "filename": "",
+            "note": "",
+            "changes": changes,
+            "ats": ats_rep,
+            "fallback_reason": f"ATS gate fallback to original PDF ({blockers})",
+        }
+
+    return {
+        "used_tailored": True,
+        "pdf_bytes": pdf_bytes,
+        "filename": fname,
+        "note": note,
+        "changes": changes,
+        "ats": ats_rep,
+        "fallback_reason": "",
     }

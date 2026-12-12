@@ -141,7 +141,18 @@ _FIELD_SELECTORS = [
 ]
 
 
-def _resolve_resume_temp_file(resume_path: str, resume_blob: bytes | None, resume_filename: str) -> tuple[str, bool]:
+def _resolve_resume_temp_file(
+    resume_path: str,
+    resume_blob: bytes | None,
+    resume_filename: str,
+    raw_resume_bytes: bytes = b"",
+) -> tuple[str, bool]:
+    if raw_resume_bytes:
+        suffix = Path(resume_filename or "resume.pdf").suffix or ".pdf"
+        fd, tmp_path = tempfile.mkstemp(prefix="pinghr_resume_", suffix=suffix)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw_resume_bytes)
+        return tmp_path, True
     if resume_path and Path(resume_path).exists():
         return str(resume_path), False
     if resume_blob:
@@ -470,6 +481,7 @@ def auto_fill_application_form(
     resume_filename: str = "",
     headless: bool = False,
     auto_submit: bool = False,
+    raw_resume_bytes: bytes = b"",
 ) -> dict:
     """Open an external ATS URL in local Chromium via Playwright and pre-fill (or auto-submit) applicant fields."""
     url = (kit.get("apply_url") or kit.get("job_url") or "").strip()
@@ -513,7 +525,9 @@ def auto_fill_application_form(
         return False
 
     def _worker():
-        tmp_resume, should_cleanup = _resolve_resume_temp_file(resume_path, resume_blob, resume_filename)
+        tmp_resume, should_cleanup = _resolve_resume_temp_file(
+            resume_path, resume_blob, resume_filename, raw_resume_bytes=raw_resume_bytes
+        )
         is_linkedin = "linkedin.com" in url.lower()
         if is_linkedin and headless:
             result_box.update({

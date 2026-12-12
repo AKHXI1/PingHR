@@ -75,6 +75,9 @@ def init_db():
         if "attach_cover_letter_pdf" not in cols:
             with engine.begin() as conn:
                 conn.execute(text(f"ALTER TABLE user_profiles ADD COLUMN attach_cover_letter_pdf BOOLEAN NOT NULL DEFAULT {bool_true}"))
+        if "tailor_resume_per_job" not in cols:
+            with engine.begin() as conn:
+                conn.execute(text(f"ALTER TABLE user_profiles ADD COLUMN tailor_resume_per_job BOOLEAN NOT NULL DEFAULT {bool_true}"))
         if "resume_draft_json" not in cols:
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN resume_draft_json TEXT NOT NULL DEFAULT ''"))

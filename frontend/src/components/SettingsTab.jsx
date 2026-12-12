@@ -51,6 +51,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [verifyMx, setVerifyMx] = useState(true)
   const [dedupeDomain, setDedupeDomain] = useState(true)
   const [attachCoverLetterPdf, setAttachCoverLetterPdf] = useState(true)
+  const [tailorResumePerJob, setTailorResumePerJob] = useState(true)
 
   const [smtpPassword, setSmtpPassword] = useState('')
   const [gmailBridgeUrl, setGmailBridgeUrl] = useState('')
@@ -86,6 +87,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
     setVerifyMx(profile.safety?.verify_mx ?? true)
     setDedupeDomain(profile.safety?.dedupe_domain ?? true)
     setAttachCoverLetterPdf(profile.apply?.attach_cover_letter_pdf ?? true)
+    setTailorResumePerJob(profile.apply?.tailor_resume_per_job ?? true)
   }, [profile])
 
   async function savePreferences(rescore = false) {
@@ -115,6 +117,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             max_per_day: Number(maxPerDay),
             email_provider: emailProvider,
             attach_cover_letter_pdf: attachCoverLetterPdf,
+            tailor_resume_per_job: tailorResumePerJob,
             smtp_host: smtpHost,
             smtp_port: Number(smtpPort),
             smtp_user: smtpUser,
@@ -319,6 +322,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         </div>
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 14, fontSize: '0.86rem' }}>
+          <label><input type="checkbox" checked={tailorResumePerJob} onChange={(e) => setTailorResumePerJob(e.target.checked)} /> Auto-tailor Resume PDF per job (real skills &amp; projects)</label>
           <label><input type="checkbox" checked={attachCoverLetterPdf} onChange={(e) => setAttachCoverLetterPdf(e.target.checked)} /> Attach tailored Cover Letter PDF (with Resume)</label>
           <label><input type="checkbox" checked={verifyMx} onChange={(e) => setVerifyMx(e.target.checked)} /> Verify DNS MX before sending</label>
           <label><input type="checkbox" checked={dedupeDomain} onChange={(e) => setDedupeDomain(e.target.checked)} /> Dedupe company domains</label>

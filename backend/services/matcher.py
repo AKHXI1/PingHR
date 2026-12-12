@@ -340,9 +340,11 @@ def find_skills(text: str, extra_skills: list[str] | None = None) -> list[str]:
 
 
 def get_profile_skills(profile: UserProfile) -> list[str]:
-    resume_skills = _loads_list(profile.resume_skills_json)
-    custom_skills = [s.strip().lower() for s in _loads_list(profile.custom_skills_json) if s and s.strip()]
-    gh = _loads_dict(profile.github_cache_json)
+    if not profile:
+        return []
+    resume_skills = _loads_list(getattr(profile, "resume_skills_json", "[]"))
+    custom_skills = [s.strip().lower() for s in _loads_list(getattr(profile, "custom_skills_json", "[]")) if s and s.strip()]
+    gh = _loads_dict(getattr(profile, "github_cache_json", "{}"))
     gh_skills = [sk for sk in (gh.get("skills") or []) if sk in SKILLS or sk in custom_skills]
     return sorted(set(resume_skills) | set(gh_skills) | set(custom_skills))
 

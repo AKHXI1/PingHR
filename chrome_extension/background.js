@@ -24,12 +24,21 @@ async function fetchActiveKit(origin) {
   return data;
 }
 
-async function fetchResumeBase64(origin) {
+async function fetchResumeBase64(origin, userJobId = null) {
   const base = (origin || DEFAULT_ORIGIN).replace(/\/+$/, '');
-  const resp = await fetch(`${base}/api/profile/resume-file`, {
-    method: 'GET',
-    credentials: 'include',
-  });
+  let resp = null;
+  if (userJobId) {
+    resp = await fetch(`${base}/api/jobs/${userJobId}/tailored-resume.pdf`, {
+      method: 'GET',
+      credentials: 'include',
+    }).catch(() => null);
+  }
+  if (!resp || !resp.ok) {
+    resp = await fetch(`${base}/api/profile/resume-file`, {
+      method: 'GET',
+      credentials: 'include',
+    });
+  }
   if (!resp.ok) {
     throw new Error(`Resume unavailable (${resp.status})`);
   }
@@ -115,7 +124,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       if (msg.type === 'PINGHR_GET_RESUME') {
         const st = await getStored();
         const origin = msg.origin || st.pinghrOrigin || DEFAULT_ORIGIN;
-        const fileData = await fetchResumeBase64(origin);
+        const jobId = msg.userJobId || (st.pinghrKit && st.pinghrKit.user_job_id) || null;
+        const fileData = await fetchResumeBase64(origin, jobId);
         sendResponse({ ok: true, ...fileData });
         return;
       }

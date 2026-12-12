@@ -19,8 +19,9 @@ from backend.security import decrypt_secret, effective_daily_cap, get_current_us
 from backend.services.autopilot import autopilot_manager
 from backend.services.form_filler import auto_fill_application_form, build_applicant_kit, is_playwright_available
 from backend.services.matcher import extract_experience, generate_cover_letter, get_profile_skills, matches_target_regions
-from backend.services.resume_builder import cover_letter_to_pdf_bytes
+from backend.services.resume_builder import cover_letter_to_pdf_bytes, resolve_base_resume_draft, tailor_draft_for_job
 from backend.services.outreach import (
+    _mime_for_ext,
     analyze_and_recover_bounced_jobs,
     applied_today_count,
     audit_user_mx_queue,
@@ -31,6 +32,7 @@ from backend.services.outreach import (
     get_radar_hubs,
     get_region_schedule_info,
     resolve_job_destination_url,
+    resolve_job_resume_attachment,
     verify_email_deliverability,
 )
 from backend.services.scraper import (
@@ -86,6 +88,29 @@ def _build_recruiter_boosters(prof: UserProfile | None, uj: UserJob, listing: Jo
     kw = urllib.parse.quote(f"{comp} hiring manager recruiter engineering")
     search_url = f"https://www.linkedin.com/search/results/people/?keywords={kw}"
     return dm, search_url
+
+
+def _lazy_tailor_summary(prof: UserProfile | None, uj: UserJob, listing: JobListing) -> str:
+    """Fast <2ms summary of what per-job tailored resume highlights without rendering PDF bytes."""
+    if not prof or not getattr(prof, "tailor_resume_per_job", True):
+        return ""
+    try:
+        base_draft, _ = resolve_base_resume_draft(prof)
+        p = base_draft.get("personal") or {}
+        if not ((p.get("email") or "").strip() and (base_draft.get("experience") or base_draft.get("projects"))):
+            return ""
+        matched = json.loads(uj.matched_skills_json or "[]")
+        _, _, note = tailor_draft_for_job(
+            prof,
+            base_draft,
+            job_title=listing.title,
+            company=listing.company,
+            job_description=listing.description,
+            matched_skills=matched,
+        )
+        return note
+    except Exception:
+        return ""
 
 router = APIRouter(prefix="/api/jobs", tags=["jobs"])
 
@@ -701,6 +726,7 @@ def get_job_detail(user_job_id: int, current_user: User = Depends(get_current_us
     recruiter_dm, linkedin_search_url = _build_recruiter_boosters(prof, uj, listing)
     item["recruiter_dm"] = recruiter_dm
     item["linkedin_search_url"] = linkedin_search_url
+    item["tailor_note"] = _lazy_tailor_summary(prof, uj, listing)
     return item
 
 
@@ -1004,13 +1030,20 @@ def web_apply_batch(payload: WebApplyBatchIn, current_user: User = Depends(get_c
                 listing.apply_url = res_dest["apply_url"]
                 safe_commit(db)
         kit = build_applicant_kit(current_user, prof, uj, listing)
+        raw_res_bytes, raw_res_fname = b"", (prof.resume_filename if prof else "") or ""
+        if prof:
+            try:
+                raw_res_bytes, raw_res_fname, _, _ = resolve_job_resume_attachment(prof, uj, listing)
+            except Exception:
+                raw_res_bytes = b""
         wres = auto_fill_application_form(
             kit,
             resume_path=(prof.resume_path if prof else "") or "",
             resume_blob=(prof.resume_blob if prof else None),
-            resume_filename=(prof.resume_filename if prof else "") or "",
+            resume_filename=raw_res_fname,
             headless=True,
             auto_submit=True,
+            raw_resume_bytes=raw_res_bytes,
         )
         final_url = (wres.get("final_url") or "").strip()
         if final_url and final_url != (listing.url or "").strip() and not getattr(listing, "apply_url", ""):
@@ -1069,6 +1102,36 @@ def download_job_cover_letter_pdf(user_job_id: int, current_user: User = Depends
     )
 
 
+@router.get("/{user_job_id}/tailored-resume.pdf")
+def download_job_tailored_resume_pdf(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Serve per-job tailored PDF (or original fallback) with 0 extra DB storage."""
+    row = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id)
+        .first()
+    )
+    if not row:
+        raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
+    prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+    if not prof:
+        raise HTTPException(status_code=400, detail="Profile not initialized")
+    try:
+        raw, fname, ext, note = resolve_job_resume_attachment(prof, uj, listing)
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return Response(
+        content=raw,
+        media_type=_mime_for_ext(ext),
+        headers={
+            "Content-Disposition": f'attachment; filename="{fname}"',
+            "X-Resume-Filename": fname,
+            "X-Tailor-Note": re.sub(r"[\r\n]+", " ", note)[:180],
+        },
+    )
+
+
 @router.get("/{user_job_id}/apply-kit")
 def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     row = (
@@ -1089,6 +1152,7 @@ def get_apply_kit(user_job_id: int, current_user: User = Depends(get_current_use
     dm, srch = _build_recruiter_boosters(prof, uj, listing)
     kit["recruiter_dm"] = dm
     kit["linkedin_search_url"] = srch
+    kit["tailor_note"] = _lazy_tailor_summary(prof, uj, listing)
     return {"ok": True, "kit": kit}
 
 
@@ -1141,9 +1205,16 @@ def auto_fill_job_form(user_job_id: int, current_user: User = Depends(get_curren
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     letter, _, _ = _lazy_cover_preview(prof, uj, listing)
     kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)
+    raw_res_bytes, raw_res_fname = b"", (prof.resume_filename if prof else "") or ""
+    if prof:
+        try:
+            raw_res_bytes, raw_res_fname, _, _ = resolve_job_resume_attachment(prof, uj, listing)
+        except Exception:
+            raw_res_bytes = b""
     return auto_fill_application_form(
         kit,
         resume_path=(prof.resume_path if prof else "") or "",
         resume_blob=(prof.resume_blob if prof else None),
-        resume_filename=(prof.resume_filename if prof else "") or "",
+        resume_filename=raw_res_fname,
+        raw_resume_bytes=raw_res_bytes,
     )

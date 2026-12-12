@@ -1142,6 +1142,124 @@ def main():
             assert gb_payload["attachment_name"] == gb_payload["attachments"][0]["name"]
             assert len(br_payload["attachment"]) == 2 and br_payload["attachment"][1]["name"] == "Cover_Letter_TestCorp.pdf"
 
+        # 7p. Per-job safe resume tailoring, ATS Gate fallback, /tailored-resume.pdf & batch outreach attachment
+        from backend.services.resume_builder import build_tailored_resume_for_job, tailor_draft_for_job
+        multi_draft = {
+            **edited_draft,
+            "skills": [
+                {"category": "Core", "items": ["Python", "FastAPI", "Django", "React", "TypeScript", "Docker", "PostgreSQL"]},
+            ],
+            "projects": [
+                {
+                    "name": "FastAPI Pipeline",
+                    "tech": "Python, FastAPI, PostgreSQL",
+                    "link": "",
+                    "bullets": ["Processed 10,000+ daily async jobs with 99.9% uptime."],
+                },
+                {
+                    "name": "React Dashboard UI",
+                    "tech": "React, TypeScript, Docker",
+                    "link": "",
+                    "bullets": ["Built interactive analytics dashboard cutting load time by 40%."],
+                },
+            ],
+        }
+        prof_tailor = SimpleNamespace(
+            full_name="Alice Python",
+            contact_email="alice@example.com",
+            phone="+1 555 234 5678",
+            location="Remote",
+            headline="Software Engineer",
+            custom_skills_json='["react", "typescript", "docker"]',
+            resume_skills_json='["python", "fastapi", "postgresql"]',
+            github_cache_json='{"skills": ["docker"]}',
+            links_json='["https://github.com/alicepython"]',
+            resume_draft_json=json.dumps(multi_draft),
+            resume_filename="alice.pdf",
+            resume_text="Alice Python React TypeScript FastAPI",
+            tailor_resume_per_job=True,
+        )
+        t_draft, t_changes, t_note = tailor_draft_for_job(
+            prof_tailor,
+            multi_draft,
+            job_title="Frontend React Developer",
+            company="VisualLabs",
+            job_description="We need React, TypeScript, Docker frontend skills plus Rust and SAP experience.",
+            matched_skills=["react", "typescript"],
+        )
+        assert t_draft["projects"][0]["name"] == "React Dashboard UI", f"Expected React project ranked first: {t_draft['projects']}"
+        assert t_draft["skills"][0]["items"][0].lower() in ("react", "typescript", "docker")
+        # Never invent unverified skills (Rust / SAP)
+        flat_sk = " ".join(s.lower() for g in t_draft["skills"] for s in g["items"])
+        assert "rust" not in flat_sk and "sap" not in flat_sk and "Acme Cloud" == t_draft["experience"][0]["company"]
+        assert "Tailored Resume PDF" in t_note and len(t_changes) >= 2
+
+        t_built = build_tailored_resume_for_job(
+            prof_tailor,
+            job_title="Frontend React Developer",
+            company="VisualLabs",
+            job_description="Looking for React, TypeScript, Docker engineers.",
+            matched_skills=["react", "typescript"],
+            require_ats_gate=True,
+        )
+        assert t_built["used_tailored"] is True and t_built["pdf_bytes"].startswith(b"%PDF-1.4")
+        assert t_built["filename"] == "Alice_Python_Resume_VisualLabs.pdf"
+        assert t_built["ats"]["ats_friendly"] is True
+
+        # Incomplete resume draft safely falls back rather than sending a broken generated PDF
+        incomplete_prof = SimpleNamespace(full_name="New", contact_email="", resume_draft_json="", resume_text="Too short", resume_filename="short.txt", tailor_resume_per_job=True)
+        t_fallback = build_tailored_resume_for_job(incomplete_prof, "Dev", "NoCo", "Python", require_ats_gate=True)
+        assert t_fallback["used_tailored"] is False and t_fallback["pdf_bytes"] is None
+
+        # Live API endpoints: /api/jobs/{id}/tailored-resume.pdf + tailor_resume_per_job toggle in settings
+        if jobs_a.get("jobs"):
+            jid_t = jobs_a["jobs"][0]["id"]
+            st_jd2, jd_det2 = alice.req("GET", f"/api/jobs/{jid_t}")
+            assert st_jd2 == 200 and "tailor_note" in jd_det2
+            with alice.opener.open(f"{alice.base_url}/api/jobs/{jid_t}/tailored-resume.pdf", timeout=15) as tr_resp:
+                tr_raw = tr_resp.read()
+                assert tr_resp.status == 200 and tr_raw.startswith(b"%PDF-1.4") and tr_resp.headers.get("X-Resume-Filename")
+        st_pt, pt_res = alice.req("PUT", "/api/profile", {"apply": {"tailor_resume_per_job": False}})
+        assert st_pt == 200 and pt_res["profile"]["apply"]["tailor_resume_per_job"] is False
+        st_pt2, pt_res2 = alice.req("PUT", "/api/profile", {"apply": {"tailor_resume_per_job": True}})
+        assert st_pt2 == 200 and pt_res2["profile"]["apply"]["tailor_resume_per_job"] is True
+
+        # Batch send attaches per-job tailored resume PDF + Cover Letter PDF and records note
+        from backend.models import JobListing as _JL2, UserJob as _UJ2
+        with _SL() as sdb3:
+            prof_t3 = sdb3.query(_UP).filter(_UP.resume_text != "").first()
+            prof_t3.email_provider = "brevo"
+            prof_t3.verify_mx = False
+            prof_t3.tailor_resume_per_job = True
+            prof_t3.attach_cover_letter_pdf = True
+            jl_tailor = _JL2(
+                source="company_careers", ext_id="tailor-batch-1", title="Python FastAPI Engineer",
+                company="TailorCorp", location="Remote", url="https://tailorcorp.example/jobs/1",
+                description="Build FastAPI Docker APIs.", email="careers@tailorcorp.example",
+            )
+            sdb3.add(jl_tailor)
+            sdb3.flush()
+            uj_tailor = _UJ2(
+                user_id=prof_t3.user_id, job_id=jl_tailor.id, score=90.0,
+                matched_skills_json='["python","fastapi","docker"]', status="new",
+            )
+            sdb3.add(uj_tailor)
+            sdb3.commit()
+            batch_payloads = []
+            def _fake_batch_https(url, headers, payload=None):
+                batch_payloads.append(payload)
+                return {"messageId": "<tailor-batch@test>"}
+            with _mock_patch("backend.services.outreach._https_email_request", side_effect=_fake_batch_https):
+                b_out = apply_user_jobs_batch(
+                    sdb3, prof_t3.user_id, prof_t3, {"brevo_api_key": "fake-brevo"},
+                    [uj_tailor.id], ignore_limit=True, verify_mx=False,
+                )
+            assert len(b_out["sent"]) == 1 and len(batch_payloads) == 1, b_out
+            atts = batch_payloads[0]["attachment"]
+            assert len(atts) == 2 and "TailorCorp.pdf" in atts[0]["name"] and "Cover_Letter_TailorCorp.pdf" == atts[1]["name"], atts
+            sdb3.refresh(uj_tailor)
+            assert "Tailored Resume PDF" in (uj_tailor.notes or ""), uj_tailor.notes
+
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
         assert st == 200

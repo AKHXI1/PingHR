@@ -5,6 +5,7 @@
   const IS_TOP = window === window.top;
   let cachedKit = null;
   let cachedResume = null;
+  let cachedResumeJobId = null;
   let autoRanUrl = '';
   let panelEl = null;
 
@@ -182,14 +183,16 @@
     return '';
   }
 
-  async function ensureResumeFile(origin) {
-    if (cachedResume) return cachedResume;
-    const res = await chrome.runtime.sendMessage({ type: 'PINGHR_GET_RESUME', origin });
+  async function ensureResumeFile(origin, userJobId = null) {
+    const targetId = userJobId || null;
+    if (cachedResume && cachedResumeJobId === targetId) return cachedResume;
+    const res = await chrome.runtime.sendMessage({ type: 'PINGHR_GET_RESUME', origin, userJobId: targetId });
     if (res && res.ok && res.base64) {
       const bin = atob(res.base64);
       const arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; i += 1) arr[i] = bin.charCodeAt(i);
       cachedResume = new File([arr], res.filename || 'resume.pdf', { type: res.mimeType || 'application/pdf' });
+      cachedResumeJobId = targetId;
       return cachedResume;
     }
     return null;
@@ -209,7 +212,7 @@
       if (type === 'file') {
         if (attachResume && !el.files?.length) {
           try {
-            const file = await ensureResumeFile(origin);
+            const file = await ensureResumeFile(origin, kit.user_job_id || null);
             if (file) {
               const dt = new DataTransfer();
               dt.items.add(file);

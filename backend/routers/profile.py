@@ -101,6 +101,7 @@ def _serialize_profile(prof: UserProfile, sec: UserSecrets) -> dict:
             "max_per_day": prof.max_per_day,
             "email_provider": getattr(prof, "email_provider", "auto") or "auto",
             "attach_cover_letter_pdf": bool(getattr(prof, "attach_cover_letter_pdf", True)),
+            "tailor_resume_per_job": bool(getattr(prof, "tailor_resume_per_job", True)),
             "smtp_host": prof.smtp_host,
             "smtp_port": prof.smtp_port,
             "smtp_user": prof.smtp_user,
@@ -237,6 +238,8 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
                 prof.email_provider = ep
         if "attach_cover_letter_pdf" in ap:
             prof.attach_cover_letter_pdf = bool(ap["attach_cover_letter_pdf"])
+        if "tailor_resume_per_job" in ap:
+            prof.tailor_resume_per_job = bool(ap["tailor_resume_per_job"])
         if "smtp_host" in ap:
             prof.smtp_host = str(ap["smtp_host"]).strip() or "smtp.gmail.com"
         if "smtp_port" in ap:

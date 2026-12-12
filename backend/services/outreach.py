@@ -1356,6 +1356,32 @@ def _mime_for_ext(ext: str) -> str:
     }.get((ext or "").lower().lstrip("."), "application/octet-stream")
 
 
+def resolve_job_resume_attachment(
+    profile: UserProfile,
+    uj: UserJob | None = None,
+    listing: JobListing | None = None,
+) -> tuple[bytes, str, str, str]:
+    """Return `(bytes, filename, ext, tailor_note)` — dynamically tailored PDF if enabled & ATS-valid, else original file."""
+    if getattr(profile, "tailor_resume_per_job", True) and uj is not None and listing is not None:
+        try:
+            from backend.services.resume_builder import build_tailored_resume_for_job
+            matched = json.loads(uj.matched_skills_json or "[]")
+            t_res = build_tailored_resume_for_job(
+                profile,
+                job_title=listing.title,
+                company=listing.company,
+                job_description=listing.description,
+                matched_skills=matched,
+                require_ats_gate=True,
+            )
+            if t_res.get("used_tailored") and t_res.get("pdf_bytes"):
+                return t_res["pdf_bytes"], t_res["filename"], "pdf", t_res.get("note", "")
+        except Exception:
+            pass
+    raw, name, ext = _get_resume_attachment(profile)
+    return raw, name, ext, ""
+
+
 def send_user_email(
     db: Session,
     user_id: int,
@@ -1369,8 +1395,13 @@ def send_user_email(
     in_reply_to: str = "",
     attach_resume: bool = True,
     extra_attachments: list[tuple[bytes, str, str]] | None = None,
+    resume_override: tuple[bytes, str, str] | None = None,
 ) -> str:
-    resume_bytes, attach_name, ext = _get_resume_attachment(profile) if attach_resume else (b"", "", "")
+    resume_bytes, attach_name, ext = (
+        resume_override
+        if (attach_resume and resume_override and resume_override[0])
+        else (_get_resume_attachment(profile) if attach_resume else (b"", "", ""))
+    )
     attachments: list[tuple[bytes, str, str]] = []
     if attach_resume and resume_bytes and attach_name:
         attachments.append((resume_bytes, attach_name, ext))
@@ -1575,6 +1606,9 @@ def apply_user_jobs_batch(
             else:
                 letter = uj.cover_letter
 
+            res_bytes, res_name, res_ext, tailor_note = resolve_job_resume_attachment(profile, uj, listing)
+            resume_ov = (res_bytes, res_name, res_ext)
+
             extra_atts: list[tuple[bytes, str, str]] = []
             if getattr(profile, "attach_cover_letter_pdf", True) and (letter or "").strip():
                 try:
@@ -1590,15 +1624,17 @@ def apply_user_jobs_batch(
                     if smtp_conn is None:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
                     try:
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov)
                     except smtplib.SMTPServerDisconnected:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov)
                 else:
-                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, extra_attachments=extra_atts)
+                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, extra_attachments=extra_atts, resume_override=resume_ov)
                 uj.status = "applied"
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id
+                if tailor_note and f"[{tailor_note}]" not in (uj.notes or ""):
+                    uj.notes = ((uj.notes or "") + f" [{tailor_note}]").strip()
                 record_sent_recipient(
                     db,
                     user_id,
