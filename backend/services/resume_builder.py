@@ -27,7 +27,11 @@ _SECTION_HEADERS = {
         re.I,
     ),
     "projects": re.compile(
-        r"^(?:projects?|key\s+projects?|personal\s+projects?|selected\s+projects?|academic\s+projects?|notable\s+projects?)$",
+        r"^(?:technical\s+projects?|software\s+projects?|engineering\s+projects?|academic\s+projects?|major\s+projects?|mini\s+projects?|projects?|key\s+projects?|personal\s+projects?|selected\s+projects?|notable\s+projects?)$",
+        re.I,
+    ),
+    "leadership": re.compile(
+        r"^(?:leadership(?:\s*&\s*community(?:\s+involvement)?)?|community\s+involvement|extracurricular(?:\s+activities)?|volunteering(?:\s+experience)?|activities(?:\s*&\s*leadership)?)$",
         re.I,
     ),
     "education": re.compile(
@@ -251,6 +255,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
         "skills": [],
         "experience": [],
         "projects": [],
+        "leadership": [],
         "education": [],
         "certifications": [],
     }
@@ -261,6 +266,45 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             current = sec
             continue
         sections[current].append(ln)
+
+    def _unwrap_bullet_lines(sec_lines: list[str]) -> list[str]:
+        """Rejoin PDF hyphen splits and wrapped continuation lines back onto their preceding bullet."""
+        out: list[str] = []
+        in_bullet = False
+        n = len(sec_lines)
+        for i, raw in enumerate(sec_lines):
+            ln = raw.strip()
+            if not ln:
+                continue
+            if _BULLET_PREFIX_RE.match(ln):
+                out.append(ln)
+                in_bullet = True
+                continue
+            if _DATE_RANGE_RE.search(ln):
+                out.append(ln)
+                in_bullet = False
+                continue
+            if in_bullet and out:
+                prev = out[-1]
+                next_ln = sec_lines[i + 1].strip() if i + 1 < n else ""
+                if re.search(r"[A-Za-z]-$", prev) and re.match(r"^[a-z]", ln):
+                    out[-1] = prev[:-1] + ln
+                    continue
+                prev_ended_sentence = bool(re.search(r"[.!?][\"'\)]?$", prev))
+                if not prev_ended_sentence:
+                    out[-1] = f"{prev} {ln}"
+                    continue
+                looks_like_new_header = (
+                    len(ln) <= 85
+                    and not ln.endswith(".")
+                    and (not next_ln or bool(_BULLET_PREFIX_RE.match(next_ln)) or len(next_ln) <= 85)
+                )
+                if not looks_like_new_header and ln[0].islower():
+                    out[-1] = f"{prev} {ln}"
+                    continue
+            out.append(ln)
+            in_bullet = False
+        return out
 
     full_name = (getattr(profile, "full_name", "") or "").strip()
     if not full_name and sections["header"]:
@@ -275,7 +319,8 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             headline = cand
 
     # Summary
-    summary = " ".join(sections["summary"]).strip()
+    sum_lines = _unwrap_bullet_lines(sections["summary"])
+    summary = " ".join(sum_lines).strip()
     if not summary:
         summary = (getattr(profile, "summary", "") or "").strip()
 
@@ -299,25 +344,25 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
     if not skills_groups and detected:
         skills_groups.append({"category": "Technical Skills", "items": [s.title() if len(s) > 3 and s.islower() else s for s in detected[:24]]})
 
-    # Experience
+    # Experience (unwrapped cleanly; items lacking both company & dates move to projects)
     experience: list[dict] = []
     cur_exp: dict | None = None
-    for ln in sections["experience"]:
+    for ln in _unwrap_bullet_lines(sections["experience"]):
         is_bullet = bool(_BULLET_PREFIX_RE.match(ln))
         has_date = bool(_DATE_RANGE_RE.search(ln))
         if is_bullet:
             btxt = _BULLET_PREFIX_RE.sub("", ln).strip()
             if cur_exp is None:
-                cur_exp = {"role": "Software Engineer", "company": "", "location": "", "start": "", "end": "", "bullets": []}
+                cur_exp = {"role": "Project", "company": "", "location": "", "start": "", "end": "", "bullets": []}
                 experience.append(cur_exp)
             if btxt:
                 cur_exp["bullets"].append(btxt)
-        elif has_date or cur_exp is None or (len(cur_exp["bullets"]) > 0 and len(ln) < 110):
+        elif has_date or cur_exp is None or (len(cur_exp["bullets"]) > 0 and len(ln) < 95 and not ln.endswith(".")):
             role, comp, st, en = _split_role_company(ln)
             cur_exp = {"role": role, "company": comp, "location": "", "start": st, "end": en, "bullets": []}
             experience.append(cur_exp)
         else:
-            if not cur_exp["company"] and len(ln) < 90:
+            if not cur_exp["company"] and len(ln) < 90 and not ln.endswith("."):
                 _, _, st, en = _split_role_company(ln)
                 if st or en:
                     cur_exp["start"], cur_exp["end"] = st, en
@@ -328,7 +373,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
     # Projects
     projects: list[dict] = []
     cur_proj: dict | None = None
-    for ln in sections["projects"]:
+    for ln in _unwrap_bullet_lines(sections["projects"]):
         is_bullet = bool(_BULLET_PREFIX_RE.match(ln))
         if is_bullet:
             btxt = _BULLET_PREFIX_RE.sub("", ln).strip()
@@ -337,7 +382,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
                 projects.append(cur_proj)
             if btxt:
                 cur_proj["bullets"].append(btxt)
-        elif cur_proj is None or (len(cur_proj["bullets"]) > 0 and len(ln) < 110):
+        elif cur_proj is None or (len(cur_proj["bullets"]) > 0 and len(ln) < 100 and not ln.endswith(".")):
             url_m = re.search(r"https?://\S+", ln)
             link = url_m.group(0).rstrip(".,;)") if url_m else ""
             clean_ln = ln.replace(link, "").strip(" |,-–—") if link else ln
@@ -346,8 +391,46 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             tech = parts[1] if len(parts) > 1 else ""
             cur_proj = {"name": name, "tech": tech, "link": link, "bullets": []}
             projects.append(cur_proj)
+        elif not cur_proj["tech"] and len(ln) < 100 and not ln.endswith("."):
+            cur_proj["tech"] = ln
         else:
             cur_proj["bullets"].append(ln)
+
+    # Demote un-dated, no-company Experience entries into Projects automatically
+    real_experience: list[dict] = []
+    for exp in experience:
+        has_comp = bool((exp.get("company") or "").strip())
+        has_dates = bool((exp.get("start") or "").strip() or (exp.get("end") or "").strip())
+        if has_comp or has_dates:
+            real_experience.append(exp)
+        elif (exp.get("role") or "").strip() or exp.get("bullets"):
+            projects.append({
+                "name": exp.get("role") or "Project",
+                "tech": "",
+                "link": "",
+                "bullets": list(exp.get("bullets") or []),
+            })
+    experience = real_experience
+
+    # Keep Leadership / Community Involvement entries as projects/extracurriculars rather than leaking into Education
+    if sections["leadership"]:
+        cur_lead: dict | None = None
+        for ln in _unwrap_bullet_lines(sections["leadership"]):
+            is_bullet = bool(_BULLET_PREFIX_RE.match(ln))
+            if is_bullet:
+                btxt = _BULLET_PREFIX_RE.sub("", ln).strip()
+                if cur_lead is None:
+                    cur_lead = {"name": "Leadership Activity", "tech": "Leadership & Community", "link": "", "bullets": []}
+                    projects.append(cur_lead)
+                if btxt:
+                    cur_lead["bullets"].append(btxt)
+            elif cur_lead is None or (len(cur_lead["bullets"]) > 0 and len(ln) < 95 and not ln.endswith(".")):
+                cur_lead = {"name": ln, "tech": "Leadership & Community", "link": "", "bullets": []}
+                projects.append(cur_lead)
+            elif cur_lead["tech"] == "Leadership & Community" and len(ln) < 90 and not ln.endswith("."):
+                cur_lead["tech"] = f"{ln} · Leadership"
+            else:
+                cur_lead["bullets"].append(ln)
 
     # Fallback: pull top GitHub repos if no projects parsed
     if not projects:

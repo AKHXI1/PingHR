@@ -385,6 +385,66 @@ export default function ResumeEditorTab({
     onNotify(`Added "${clean}" to Skills.`, 'ok')
   }
 
+  function cleanNoCompanyExperiences() {
+    let mergedFrags = 0
+    let movedProjects = 0
+    updateDraft((cur) => {
+      const cleanExps = []
+      const newProjects = [...(cur.projects || [])]
+      const existingProjNames = new Set(newProjects.map((p) => (p.name || '').trim().toLowerCase()))
+
+      for (const exp of cur.experience || []) {
+        const comp = (exp.company || '').trim()
+        const role = (exp.role || '').trim()
+        const bullets = (exp.bullets || []).map((b) => String(b || '').trim()).filter(Boolean)
+        if (comp) {
+          cleanExps.push({ ...exp, bullets: [...bullets] })
+          continue
+        }
+        const prev = cleanExps[cleanExps.length - 1]
+        const prevLast = prev && prev.bullets.length ? prev.bullets[prev.bullets.length - 1] : ''
+        const isFrag =
+          Boolean(prev) &&
+          role &&
+          (
+            /^[a-z]/.test(role) ||
+            /[A-Za-z]-$/.test(prevLast) ||
+            (prevLast && !/[.!?]$/.test(prevLast)) ||
+            (/\.$/.test(role) && bullets.length === 0)
+          )
+        if (isFrag) {
+          if (prevLast) {
+            if (/[A-Za-z]-$/.test(prevLast) && /^[a-z]/.test(role)) {
+              prev.bullets[prev.bullets.length - 1] = prevLast.slice(0, -1) + role
+            } else {
+              prev.bullets[prev.bullets.length - 1] = `${prevLast} ${role}`
+            }
+          } else {
+            prev.bullets.push(role)
+          }
+          prev.bullets.push(...bullets)
+          mergedFrags += 1
+        } else if (role || bullets.length) {
+          if (!existingProjNames.has(role.toLowerCase())) {
+            existingProjNames.add(role.toLowerCase())
+            newProjects.push({
+              name: role || 'Project',
+              tech: '',
+              link: [exp.start, exp.end].filter(Boolean).join(' - '),
+              bullets,
+            })
+            movedProjects += 1
+          }
+        }
+      }
+      return { ...cur, experience: cleanExps, projects: newProjects }
+    })
+    onNotify(
+      `Cleaned Experience: kept company roles only (${mergedFrags} line wrap(s) merged, ${movedProjects} moved to Projects).`,
+      'ok',
+    )
+  }
+
   function applyBulletSuggestion(upd, key) {
     updateDraft((cur) => {
       const list = [...(cur[upd.section] || [])]
@@ -736,6 +796,24 @@ export default function ResumeEditorTab({
           {/* 4. EXPERIENCE */}
           {section === 'experience' && (
             <div style={{ display: 'grid', gap: 12 }}>
+              {(draft.experience || []).some((e) => !(e.company || '').trim()) && (
+                <div className="banner warn" style={{ display: 'grid', gap: 8, marginBottom: 2 }}>
+                  <div style={{ fontSize: '0.82rem' }}>
+                    <strong>
+                      {(draft.experience || []).filter((e) => !(e.company || '').trim()).length} Experience item(s) have no Company Name.
+                    </strong>{' '}
+                    Real experiences have a company name; broken wrapped lines or projects below can be fixed automatically.
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                    <button type="button" className="btn sm primary" onClick={cleanNoCompanyExperiences}>
+                      <Wand2 size={12} /> Keep Company Experiences Only → Move Rest to Projects
+                    </button>
+                    <button type="button" className="btn sm" disabled={!!busy} onClick={handleReimport}>
+                      <RotateCcw size={12} /> Re-import Cleanly from Uploaded PDF
+                    </button>
+                  </div>
+                </div>
+              )}
               {(draft.experience || []).map((exp, idx) => (
                 <div key={idx} className="resume-item-box">
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>

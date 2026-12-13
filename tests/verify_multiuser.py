@@ -1260,6 +1260,44 @@ def main():
             sdb3.refresh(uj_tailor)
             assert "Tailored Resume PDF" in (uj_tailor.notes or ""), uj_tailor.notes
 
+        # 7q. Wrapped PDF bullet un-hyphenation & TECHNICAL PROJECTS / no-company separation into Projects
+        from backend.services.resume_builder import parse_resume_to_draft
+        wrapped_pdf_text = (
+            "AKHIL TEST\nakhil@example.com\n"
+            "PROFESSIONAL EXPERIENCE\n"
+            "Odoo Developer July 2026 – Present\n"
+            "EMPIRE AE Infopark Phase 2, Kochi\n"
+            "– Develop enterprise Odoo modules including comprehen-\n"
+            "sive jewellery management workflows.\n"
+            "– Engineer POS integrations with Arab\n"
+            "Financial Services and Pine Labs.\n"
+            "Freelance Developer March 2026 – Present\n"
+            "Kovax Studio\n"
+            "– Shipped client portals.\n"
+            "TECHNICAL PROJECTS\n"
+            "Sign Sync\n"
+            "AI Sign Language Translator (Major Project)\n"
+            "– Built bidirectional translation using FastAPI and MediaPipe.\n"
+            "Journey Sync\n"
+            "Smart Ticketing System\n"
+            "– Built MongoDB booking backend.\n"
+            "EDUCATION\n"
+            "B.Tech Computer Science 2021 – 2025\n"
+            "St Joseph College\n"
+            "LEADERSHIP & COMMUNITY INVOLVEMENT\n"
+            "Campus Lead\n"
+            "Mulearn\n"
+            "– Scaled campus chapter to state rank #1.\n"
+        )
+        p_wrap = parse_resume_to_draft(SimpleNamespace(resume_text=wrapped_pdf_text, full_name="Akhil Test", contact_email="akhil@example.com"))
+        assert len(p_wrap["experience"]) == 2, f"Expected 2 real company experiences, got {p_wrap['experience']}"
+        assert p_wrap["experience"][0]["company"] == "EMPIRE AE Infopark Phase 2, Kochi"
+        assert "comprehensive jewellery" in p_wrap["experience"][0]["bullets"][0]
+        assert "Arab Financial Services" in p_wrap["experience"][0]["bullets"][1]
+        proj_names = [pr["name"] for pr in p_wrap["projects"]]
+        assert "Sign Sync" in proj_names and "Journey Sync" in proj_names, proj_names
+        assert all("Mulearn" not in ed.get("details", "") for ed in p_wrap["education"])
+
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")
         assert st == 200
