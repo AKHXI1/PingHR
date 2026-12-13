@@ -1,6 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react'
 import {
-  Activity, Crown, ExternalLink, FileCheck2, FilePenLine, Kanban, LayoutDashboard, LogOut, Menu, MessageSquareHeart, Moon, Settings, Sun, UserCheck, X, Zap,
+  Activity, Crown, ExternalLink, FileCheck2, FilePenLine, HelpCircle, Kanban, LayoutDashboard, LogOut, Menu, MessageSquareHeart, Moon, Settings, Sun, UserCheck, X, Zap,
 } from 'lucide-react'
 import { apiFetch } from './api'
 import AuthPage from './components/AuthPage'
@@ -31,6 +31,8 @@ export default function App() {
   const [atsScore, setAtsScore] = useState(null)
   const [light, setLight] = useState(() => localStorage.getItem('jobpilot_theme') === 'light')
   const [banner, setBanner] = useState(null)
+  const [guideOpen, setGuideOpen] = useState(false)
+  const [guideStep, setGuideStep] = useState(1)
 
   const [profile, setProfile] = useState(null)
   const [jobsData, setJobsData] = useState({ jobs: [], stats: {}, regions: [], roles: [] })
@@ -217,6 +219,12 @@ export default function App() {
     refreshJobsQuiet()
   }
 
+  function openSetupGuide(stepNum = 1) {
+    setGuideStep(stepNum)
+    setGuideOpen(true)
+    setMobileMenuOpen(false)
+  }
+
   function requestPremium() {
     setFeedbackCatIntent('premium_request')
     selectTab('feedback')
@@ -247,13 +255,17 @@ export default function App() {
 
   return (
     <div className="shell">
-      {showOnboarding && (
+      {(showOnboarding || guideOpen) && (
         <OnboardingModal
           profile={profile}
+          initialStep={guideOpen ? guideStep : 1}
+          isReopened={Boolean(guideOpen && !showOnboarding)}
+          onClose={() => setGuideOpen(false)}
+          onNavigateTab={selectTab}
           onNotify={notify}
           onComplete={async () => {
             await loadAll()
-            notify('Workspace personalized! Click "Quick Match" or "Find Live Jobs" to begin.', 'ok')
+            notify('Setup saved & workspace refreshed!', 'ok')
           }}
         />
       )}
@@ -375,6 +387,15 @@ export default function App() {
             </div>
           </div>
           <div className="app-header-actions">
+            <button
+              type="button"
+              className="btn sm"
+              onClick={() => openSetupGuide(1)}
+              title="Open 5-step Guided Setup & How PingHR Works"
+            >
+              <HelpCircle size={15} />
+              <span className="theme-label">Setup Guide</span>
+            </button>
             {isPremium ? (
               <span className="pill pro" style={{ padding: '5px 10px', fontSize: '0.76rem' }}>
                 <Crown size={13} /> PRO Active
@@ -407,6 +428,7 @@ export default function App() {
             onReloadAll={loadAll}
             onNotify={notify}
             onNavigateTab={setTab}
+            onOpenSetupGuide={openSetupGuide}
             onOpenJob={openJobFromDashboard}
             onOpenStatus={openStatusFromDashboard}
           />

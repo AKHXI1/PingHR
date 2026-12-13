@@ -1,34 +1,7 @@
 import React, { useEffect, useState } from 'react'
-import { Copy, ExternalLink, HelpCircle, KeyRound, MailCheck, Save, Sliders } from 'lucide-react'
+import { Copy, ExternalLink, HelpCircle, KeyRound, MailCheck, Save, Sliders, Sparkles } from 'lucide-react'
 import { apiFetch } from '../api'
-
-const ALL_SOURCES = [
-  'remotive', 'remoteok', 'arbeitnow', 'jobicy', 'weworkremotely', 'himalayas', 'workingnomads', 'hn_hiring',
-  'greenhouse', 'lever', 'ashby', 'smartrecruiters', 'workday',
-  'infopark', 'technopark', 'cyberpark', 'adzuna', 'jsearch', 'jooble', 'linkedin', 'partners',
-]
-
-const PREMIUM_SOURCES = new Set(['workday', 'smartrecruiters', 'greenhouse', 'lever', 'ashby'])
-
-const APPS_SCRIPT_SNIPPET = `function doPost(e) {
-  var data = JSON.parse(e.postData.contents);
-  if (data.action === 'ping') {
-    return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail() }))
-      .setMimeType(ContentService.MimeType.JSON);
-  }
-  var opts = { name: data.sender_name || 'Applicant' };
-  if (Array.isArray(data.attachments) && data.attachments.length) {
-    opts.attachments = data.attachments.map(function(att) {
-      return Utilities.newBlob(Utilities.base64Decode(att.content_b64), att.mime || 'application/pdf', att.name || 'attachment.pdf');
-    });
-  } else if (data.attachment_b64 && data.attachment_name) {
-    var bytes = Utilities.base64Decode(data.attachment_b64);
-    opts.attachments = [Utilities.newBlob(bytes, data.attachment_mime || 'application/pdf', data.attachment_name)];
-  }
-  GmailApp.sendEmail(data.to, data.subject, data.body, opts);
-  return ContentService.createTextOutput(JSON.stringify({ ok: true }))
-    .setMimeType(ContentService.MimeType.JSON);
-}`
+import { APPS_SCRIPT_SNIPPET } from '../setupGuides'
 
 export default function SettingsTab({ profile, isPremium = false, onRequestPremium, onReloadProfile, onReloadJobs, onNotify }) {
   const [titles, setTitles] = useState('')
@@ -52,6 +25,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   const [dedupeDomain, setDedupeDomain] = useState(true)
   const [attachCoverLetterPdf, setAttachCoverLetterPdf] = useState(true)
   const [tailorResumePerJob, setTailorResumePerJob] = useState(true)
+  const [showAdvanced, setShowAdvanced] = useState(false)
 
   const [smtpPassword, setSmtpPassword] = useState('')
   const [gmailBridgeUrl, setGmailBridgeUrl] = useState('')
@@ -187,36 +161,73 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   }
 
   const keys = profile?.keys || {}
+  const ALL_SOURCES = [
+    'remotive', 'remoteok', 'arbeitnow', 'jobicy', 'weworkremotely', 'himalayas', 'workingnomads', 'hn_hiring',
+    'greenhouse', 'lever', 'ashby', 'smartrecruiters', 'workday',
+    'infopark', 'technopark', 'cyberpark', 'adzuna', 'jsearch', 'jooble', 'linkedin', 'partners',
+  ]
+  const PREMIUM_SOURCES = new Set(['workday', 'smartrecruiters', 'greenhouse', 'lever', 'ashby'])
 
   return (
     <div style={{ display: 'grid', gap: 14 }}>
+      <div className="card settings-mode-bar" style={{ padding: '10px 14px' }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <div style={{ fontSize: '0.84rem', color: 'var(--muted)' }}>
+            <strong style={{ color: 'var(--text)' }}>
+              {showAdvanced ? '🛠️ Advanced Power Settings' : '⚡ Quick Setup Mode (Essentials Only)'}
+            </strong>{' '}
+            — {showAdvanced ? 'All job boards, custom slugs, and optional API keys shown.' : 'Shows only your core job search & email setup so configuration takes 2 minutes.'}
+          </div>
+          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+            <button
+              type="button"
+              className={`btn sm ${!showAdvanced ? 'primary' : ''}`}
+              onClick={() => setShowAdvanced(false)}
+            >
+              <Sparkles size={13} /> Quick Setup
+            </button>
+            <button
+              type="button"
+              className={`btn sm ${showAdvanced ? 'primary' : ''}`}
+              onClick={() => setShowAdvanced(true)}
+            >
+              <Sliders size={13} /> Advanced Settings
+            </button>
+          </div>
+        </div>
+      </div>
+
     <div className="grid-2">
       <div className="card">
         <h3 style={{ margin: '0 0 12px', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <Sliders size={18} /> Search, Sources & Outreach Rules
+          <Sliders size={18} /> {showAdvanced ? 'Search, Sources & Outreach Rules' : '1. Essential Search & Email Rules'}
         </h3>
         <div className="field">
-          <label className="field-label">Target Job Titles (comma-separated)</label>
+          <label className="field-label">Target Job Titles (comma-separated) <span className="pill high">Required</span></label>
           <textarea className="input" rows={2} value={titles} onChange={(e) => setTitles(e.target.value)} />
         </div>
+        {showAdvanced && (
+          <div className="field">
+            <label className="field-label">Excluded Title Keywords</label>
+            <textarea className="input" rows={2} value={exclude} onChange={(e) => setExclude(e.target.value)} />
+          </div>
+        )}
         <div className="field">
-          <label className="field-label">Excluded Title Keywords</label>
-          <textarea className="input" rows={2} value={exclude} onChange={(e) => setExclude(e.target.value)} />
-        </div>
-        <div className="field">
-          <label className="field-label">Allowed Locations (leave blank for anywhere)</label>
-          <input className="input" value={locations} onChange={(e) => setLocations(e.target.value)} />
+          <label className="field-label">Allowed Locations (leave blank for all worldwide &amp; local jobs)</label>
+          <input className="input" placeholder="e.g. India, Remote (or blank for anywhere)" value={locations} onChange={(e) => setLocations(e.target.value)} />
         </div>
 
-        <div className="grid-3">
+        <div className={showAdvanced ? 'grid-3' : 'grid-2'}>
           <div className="field">
             <label className="field-label">Min Score (%)</label>
             <input className="input" type="number" min={0} max={100} value={minScore} onChange={(e) => setMinScore(e.target.value)} />
           </div>
-          <div className="field">
-            <label className="field-label">Max Exp (yrs)</label>
-            <input className="input" type="number" min={0} max={20} value={maxExp} onChange={(e) => setMaxExp(e.target.value)} />
-          </div>
+          {showAdvanced && (
+            <div className="field">
+              <label className="field-label">Max Exp (yrs)</label>
+              <input className="input" type="number" min={0} max={20} value={maxExp} onChange={(e) => setMaxExp(e.target.value)} />
+            </div>
+          )}
           <div className="field">
             <label className="field-label">Daily Send Cap ({isPremium ? 'max 100' : 'Free max 5'})</label>
             <input
@@ -230,93 +241,97 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           </div>
         </div>
 
-        <div className="field">
-          <label className="field-label">
-            Enabled Job Sources {!isPremium && <span style={{ color: 'var(--amber)' }}>(MNC Portals require PRO)</span>}
-          </label>
-          <div className="chip-grid">
-            {ALL_SOURCES.map((s) => {
-              const locked = !isPremium && PREMIUM_SOURCES.has(s)
-              return (
-                <button
-                  key={s}
-                  type="button"
-                  className={`chip-btn ${sources.includes(s) && !locked ? 'active' : ''}`}
-                  onClick={() => {
-                    if (locked) {
-                      onNotify(`Direct MNC portal '${s}' is a Premium feature.`, 'warn')
-                      onRequestPremium?.()
-                      return
-                    }
-                    setSources((p) => p.includes(s) ? p.filter((x) => x !== s) : [...p, s])
-                  }}
-                >
-                  {s}{locked ? ' 🔒' : ''}
-                </button>
-              )
-            })}
-          </div>
-        </div>
+        {showAdvanced && (
+          <>
+            <div className="field">
+              <label className="field-label">
+                Enabled Job Sources {!isPremium && <span style={{ color: 'var(--amber)' }}>(MNC Portals require PRO)</span>}
+              </label>
+              <div className="chip-grid">
+                {ALL_SOURCES.map((s) => {
+                  const locked = !isPremium && PREMIUM_SOURCES.has(s)
+                  return (
+                    <button
+                      key={s}
+                      type="button"
+                      className={`chip-btn ${sources.includes(s) && !locked ? 'active' : ''}`}
+                      onClick={() => {
+                        if (locked) {
+                          onNotify(`Direct MNC portal '${s}' is a Premium feature.`, 'warn')
+                          onRequestPremium?.()
+                          return
+                        }
+                        setSources((p) => p.includes(s) ? p.filter((x) => x !== s) : [...p, s])
+                      }}
+                    >
+                      {s}{locked ? ' 🔒' : ''}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
 
-        <div className="grid-3">
-          <div className="field">
-            <label className="field-label">Greenhouse Company Slugs</label>
-            <input className="input" placeholder="gitlab, stripe, figma" value={ghBoards} onChange={(e) => setGhBoards(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">Lever Company Slugs</label>
-            <input className="input" placeholder="spotify, palantir" value={leverBoards} onChange={(e) => setLeverBoards(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">Ashby Company Slugs</label>
-            <input className="input" placeholder="linear, ramp" value={ashbyBoards} onChange={(e) => setAshbyBoards(e.target.value)} />
-          </div>
-        </div>
+            <div className="grid-3">
+              <div className="field">
+                <label className="field-label">Greenhouse Company Slugs</label>
+                <input className="input" placeholder="gitlab, stripe, figma" value={ghBoards} onChange={(e) => setGhBoards(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">Lever Company Slugs</label>
+                <input className="input" placeholder="spotify, palantir" value={leverBoards} onChange={(e) => setLeverBoards(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">Ashby Company Slugs</label>
+                <input className="input" placeholder="linear, ramp" value={ashbyBoards} onChange={(e) => setAshbyBoards(e.target.value)} />
+              </div>
+            </div>
+
+            <div className="grid-2">
+              <div className="field">
+                <label className="field-label">SmartRecruiters MNC Slugs</label>
+                <input className="input" placeholder="BoschGroup, ServiceNow" value={srBoards} onChange={(e) => setSrBoards(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">Workday MNC Career URLs (one per line)</label>
+                <textarea className="input" rows={2} placeholder="https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite" value={workdayBoards} onChange={(e) => setWorkdayBoards(e.target.value)} />
+              </div>
+            </div>
+
+            <div className="grid-3">
+              <div className="field">
+                <label className="field-label">SMTP Host</label>
+                <input className="input" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">SMTP Port</label>
+                <input className="input" type="number" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">AI Provider</label>
+                <select className="input" value={aiProvider} onChange={(e) => setAiProvider(e.target.value)}>
+                  <option value="auto">Auto (Gemini/Claude/Smart)</option>
+                  <option value="gemini">Gemini Only</option>
+                  <option value="claude">Claude Only</option>
+                  <option value="template">Built-in Smart Matcher</option>
+                </select>
+              </div>
+            </div>
+          </>
+        )}
 
         <div className="grid-2">
           <div className="field">
-            <label className="field-label">SmartRecruiters MNC Slugs</label>
-            <input className="input" placeholder="BoschGroup, ServiceNow" value={srBoards} onChange={(e) => setSrBoards(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">Workday MNC Career URLs (one per line)</label>
-            <textarea className="input" rows={2} placeholder="https://nvidia.wd5.myworkdayjobs.com/NVIDIAExternalCareerSite" value={workdayBoards} onChange={(e) => setWorkdayBoards(e.target.value)} />
-          </div>
-        </div>
-
-        <div className="grid-3">
-          <div className="field">
-            <label className="field-label">SMTP Host</label>
-            <input className="input" value={smtpHost} onChange={(e) => setSmtpHost(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">SMTP Port</label>
-            <input className="input" type="number" value={smtpPort} onChange={(e) => setSmtpPort(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">AI Provider</label>
-            <select className="input" value={aiProvider} onChange={(e) => setAiProvider(e.target.value)}>
-              <option value="auto">Auto (Gemini/Claude/Smart)</option>
-              <option value="gemini">Gemini Only</option>
-              <option value="claude">Claude Only</option>
-              <option value="template">Built-in Smart Matcher</option>
-            </select>
-          </div>
-        </div>
-
-        <div className="grid-2">
-          <div className="field">
-            <label className="field-label">Email Delivery Method</label>
+            <label className="field-label">Email Delivery Method <span className="pill high">Required for Auto</span></label>
             <select className="input" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
               <option value="auto">Auto (Gmail Bridge / Brevo / Resend → SMTP)</option>
-              <option value="gmail_bridge">Gmail Apps Script (₹0 Forever · Render Free)</option>
-              <option value="brevo">Brevo HTTPS API (Free 300/day · Render Free)</option>
-              <option value="resend">Resend HTTPS API (Free 100/day · Render Free)</option>
+              <option value="gmail_bridge">Gmail Apps Script (₹0 Forever · Easiest)</option>
+              <option value="brevo">Brevo HTTPS API (Free 300/day)</option>
+              <option value="resend">Resend HTTPS API (Free 100/day)</option>
               <option value="smtp">Direct SMTP (Local / Paid Host)</option>
             </select>
           </div>
           <div className="field">
-            <label className="field-label">Sender Email Address (Gmail / Verified)</label>
+            <label className="field-label">Sender Email Address (Your Gmail) <span className="pill high">Required</span></label>
             <input className="input" placeholder="you@gmail.com" value={smtpUser} onChange={(e) => setSmtpUser(e.target.value)} />
           </div>
         </div>
@@ -324,107 +339,122 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 16, marginBottom: 14, fontSize: '0.86rem' }}>
           <label><input type="checkbox" checked={tailorResumePerJob} onChange={(e) => setTailorResumePerJob(e.target.checked)} /> Auto-tailor Resume PDF per job (real skills &amp; projects)</label>
           <label><input type="checkbox" checked={attachCoverLetterPdf} onChange={(e) => setAttachCoverLetterPdf(e.target.checked)} /> Attach tailored Cover Letter PDF (with Resume)</label>
-          <label><input type="checkbox" checked={verifyMx} onChange={(e) => setVerifyMx(e.target.checked)} /> Verify DNS MX before sending</label>
-          <label><input type="checkbox" checked={dedupeDomain} onChange={(e) => setDedupeDomain(e.target.checked)} /> Dedupe company domains</label>
+          {showAdvanced && (
+            <>
+              <label><input type="checkbox" checked={verifyMx} onChange={(e) => setVerifyMx(e.target.checked)} /> Verify DNS MX before sending</label>
+              <label><input type="checkbox" checked={dedupeDomain} onChange={(e) => setDedupeDomain(e.target.checked)} /> Dedupe company domains</label>
+            </>
+          )}
         </div>
 
-        <div style={{ display: 'flex', gap: 8 }}>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
           <button type="button" className="btn primary" disabled={!!busy} onClick={() => savePreferences(false)}>
             <Save size={14} /> Save Settings
           </button>
           <button type="button" className="btn" disabled={!!busy} onClick={() => savePreferences(true)}>
-            Save & Re-score Queue
+            Save &amp; Re-score Queue
           </button>
         </div>
       </div>
 
       <form className="card" onSubmit={saveSecrets}>
         <h3 style={{ margin: '0 0 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <KeyRound size={18} /> Encrypted Personal Keys
+          <KeyRound size={18} /> {showAdvanced ? 'Encrypted Personal Keys' : '2. Email Connection Key'}
         </h3>
         <p style={{ margin: '0 0 14px', fontSize: '0.83rem', color: 'var(--muted)' }}>
           Encrypted with Fernet on the server and isolated to your account. Leave any field blank to keep its existing value.
         </p>
 
-        <div className="field">
-          <label className="field-label">
-            Google Apps Script Web App URL (₹0 Free Gmail HTTPS) {keys.gmail_bridge_set && <span className="pill high">Configured</span>}
-          </label>
-          <input className="input" type="password" placeholder="https://script.google.com/macros/s/.../exec" value={gmailBridgeUrl} onChange={(e) => setGmailBridgeUrl(e.target.value)} />
-          <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
-            <strong>100% Free forever (no Brevo/Resend needed):</strong> sends straight from your own Gmail over HTTPS on Render Free. See Guide #1 below.
-          </div>
-        </div>
-
-        <div className="grid-2">
+        {(showAdvanced || emailProvider === 'auto' || emailProvider === 'gmail_bridge') && (
           <div className="field">
             <label className="field-label">
-              Brevo API Key (Optional HTTPS) {keys.brevo_key_set && <span className="pill high">Configured</span>}
+              Google Apps Script Web App URL (₹0 Free Gmail HTTPS) {keys.gmail_bridge_set && <span className="pill high">Configured</span>}
             </label>
-            <input className="input" type="password" placeholder="xkeysib-..." value={brevoKey} onChange={(e) => setBrevoKey(e.target.value)} />
+            <input className="input" type="password" placeholder="https://script.google.com/macros/s/.../exec" value={gmailBridgeUrl} onChange={(e) => setGmailBridgeUrl(e.target.value)} />
             <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
-              Free 300 emails/day over HTTPS port 443 (works on Render Free with your verified Gmail).
+              <strong>100% Free forever:</strong> sends straight from your own Gmail over HTTPS (no SMTP block). See Guide #1 below.
             </div>
           </div>
+        )}
+
+        {(showAdvanced || emailProvider === 'auto' || emailProvider === 'brevo' || emailProvider === 'resend') && (
+          <div className="grid-2">
+            {(showAdvanced || emailProvider === 'auto' || emailProvider === 'brevo') && (
+              <div className="field">
+                <label className="field-label">
+                  Brevo API Key (Optional · 300/day free) {keys.brevo_key_set && <span className="pill high">Configured</span>}
+                </label>
+                <input className="input" type="password" placeholder="xkeysib-..." value={brevoKey} onChange={(e) => setBrevoKey(e.target.value)} />
+              </div>
+            )}
+            {(showAdvanced || emailProvider === 'resend') && (
+              <div className="field">
+                <label className="field-label">
+                  Resend API Key (Optional · 100/day) {keys.resend_key_set && <span className="pill high">Configured</span>}
+                </label>
+                <input className="input" type="password" placeholder="re_..." value={resendKey} onChange={(e) => setResendKey(e.target.value)} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {(showAdvanced || emailProvider === 'smtp') && (
           <div className="field">
             <label className="field-label">
-              Resend API Key (HTTPS · Render Free) {keys.resend_key_set && <span className="pill high">Configured</span>}
+              SMTP / Gmail App Password {keys.smtp_password_set && <span className="pill high">Configured</span>}
             </label>
-            <input className="input" type="password" placeholder="re_..." value={resendKey} onChange={(e) => setResendKey(e.target.value)} />
-            <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
-              Optional alternative HTTPS email API (100/day free).
+            <input className="input" type="password" placeholder="16-char Gmail App Password" value={smtpPassword} onChange={(e) => setSmtpPassword(e.target.value)} />
+            <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 4 }}>
+              Used for IMAP inbox reply tracking &amp; direct SMTP.
             </div>
           </div>
-        </div>
+        )}
 
-        <div className="field">
-          <label className="field-label">
-            SMTP / Gmail App Password {keys.smtp_password_set && <span className="pill high">Configured</span>}
-          </label>
-          <input className="input" type="password" placeholder="16-char Gmail App Password" value={smtpPassword} onChange={(e) => setSmtpPassword(e.target.value)} />
-          <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 4 }}>
-            Used for IMAP reply tracking &amp; direct SMTP (note: Render Free blocks outbound SMTP ports 465/587 — use Brevo/Resend above on Render Free).
-          </div>
-        </div>
+        {showAdvanced && (
+          <>
+            <div className="field">
+              <label className="field-label">
+                Gemini API Key (Optional) {keys.gemini_key_set && <span className="pill high">Configured</span>}
+              </label>
+              <input className="input" type="password" placeholder="AIza..." value={geminiKey} onChange={(e) => setGeminiKey(e.target.value)} />
+            </div>
 
-        <div className="field">
-          <label className="field-label">
-            Gemini API Key {keys.gemini_key_set && <span className="pill high">Configured</span>}
-          </label>
-          <input className="input" type="password" placeholder="AIza..." value={geminiKey} onChange={(e) => setGeminiKey(e.target.value)} />
-          <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 4 }}>
-            Optional (free tier available). Used to write personalized AI cover letters.
-          </div>
-        </div>
+            <div className="field">
+              <label className="field-label">
+                Anthropic Claude API Key (Optional) {keys.anthropic_key_set && <span className="pill high">Configured</span>}
+              </label>
+              <input className="input" type="password" placeholder="sk-ant-..." value={anthropicKey} onChange={(e) => setAnthropicKey(e.target.value)} />
+            </div>
 
-        <div className="field">
-          <label className="field-label">
-            Anthropic Claude API Key {keys.anthropic_key_set && <span className="pill high">Configured</span>}
-          </label>
-          <input className="input" type="password" placeholder="sk-ant-..." value={anthropicKey} onChange={(e) => setAnthropicKey(e.target.value)} />
-        </div>
+            <div className="grid-2">
+              <div className="field">
+                <label className="field-label">Adzuna App ID {keys.adzuna_set && <span className="pill high">Configured</span>}</label>
+                <input className="input" type="password" value={adzunaId} onChange={(e) => setAdzunaId(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">Adzuna App Key</label>
+                <input className="input" type="password" value={adzunaKey} onChange={(e) => setAdzunaKey(e.target.value)} />
+              </div>
+            </div>
 
-        <div className="grid-2">
-          <div className="field">
-            <label className="field-label">Adzuna App ID {keys.adzuna_set && <span className="pill high">Configured</span>}</label>
-            <input className="input" type="password" value={adzunaId} onChange={(e) => setAdzunaId(e.target.value)} />
-          </div>
-          <div className="field">
-            <label className="field-label">Adzuna App Key</label>
-            <input className="input" type="password" value={adzunaKey} onChange={(e) => setAdzunaKey(e.target.value)} />
-          </div>
-        </div>
+            <div className="grid-2">
+              <div className="field">
+                <label className="field-label">JSearch RapidAPI Key {keys.jsearch_key_set && <span className="pill high">Configured</span>}</label>
+                <input className="input" type="password" placeholder="RapidAPI X-RapidAPI-Key" value={jsearchKey} onChange={(e) => setJsearchKey(e.target.value)} />
+              </div>
+              <div className="field">
+                <label className="field-label">Jooble Global API Key {keys.jooble_key_set && <span className="pill high">Configured</span>}</label>
+                <input className="input" type="password" placeholder="Jooble API key" value={joobleKey} onChange={(e) => setJoobleKey(e.target.value)} />
+              </div>
+            </div>
+          </>
+        )}
 
-        <div className="grid-2">
-          <div className="field">
-            <label className="field-label">JSearch RapidAPI Key (LinkedIn/Indeed/Glassdoor) {keys.jsearch_key_set && <span className="pill high">Configured</span>}</label>
-            <input className="input" type="password" placeholder="RapidAPI X-RapidAPI-Key" value={jsearchKey} onChange={(e) => setJsearchKey(e.target.value)} />
+        {!showAdvanced && (
+          <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginBottom: 10 }}>
+            Need Gemini AI, JSearch, Jooble, or IMAP reply tracking? Switch to <strong>Advanced Settings</strong> above anytime.
           </div>
-          <div className="field">
-            <label className="field-label">Jooble Global API Key {keys.jooble_key_set && <span className="pill high">Configured</span>}</label>
-            <input className="input" type="password" placeholder="Jooble API key" value={joobleKey} onChange={(e) => setJoobleKey(e.target.value)} />
-          </div>
-        </div>
+        )}
 
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 8 }}>
           <button type="submit" className="btn primary" disabled={!!busy}>
@@ -489,7 +519,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
 
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>2. Gmail SMTP / IMAP (Local PC / Paid Host &amp; Reply Tracking)</strong>
+            <strong>3. Gmail SMTP / IMAP (Local PC / Paid Host &amp; Reply Tracking)</strong>
             <a className="btn sm" href="https://myaccount.google.com/apppasswords" target="_blank" rel="noreferrer">
               Open Google <ExternalLink size={12} />
             </a>
@@ -505,7 +535,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
 
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>2. Google Gemini API Key (AI Cover Letters)</strong>
+            <strong>4. Google Gemini API Key (AI Cover Letters)</strong>
             <a className="btn sm" href="https://aistudio.google.com/apikey" target="_blank" rel="noreferrer">
               Google AI Studio <ExternalLink size={12} />
             </a>
@@ -520,7 +550,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
 
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>3. Anthropic Claude API Key (Optional)</strong>
+            <strong>5. Anthropic Claude API Key (Optional)</strong>
             <a className="btn sm" href="https://console.anthropic.com/settings/keys" target="_blank" rel="noreferrer">
               Anthropic Console <ExternalLink size={12} />
             </a>
@@ -533,7 +563,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
 
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6 }}>
-            <strong>4. Worldwide Aggregators (Adzuna, JSearch, Jooble)</strong>
+            <strong>6. Worldwide Aggregators (Adzuna, JSearch, Jooble)</strong>
             <a className="btn sm" href="https://rapidapi.com/letscrape-6bRBa3QguO5/api/jsearch" target="_blank" rel="noreferrer">
               JSearch RapidAPI <ExternalLink size={12} />
             </a>

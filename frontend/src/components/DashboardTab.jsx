@@ -13,6 +13,7 @@ export default function DashboardTab({
   onReloadAll,
   onNotify,
   onNavigateTab,
+  onOpenSetupGuide,
   onOpenJob,
   onOpenStatus,
 }) {
@@ -38,8 +39,8 @@ export default function DashboardTab({
       done: hasResume,
       label: 'Upload Resume & Extract Skills',
       detail: hasResume ? `${profile?.all_skills?.length || stats?.skills_count || 0} skills detected` : 'Required for scoring & cover letters',
-      actionLabel: hasResume ? 'Edit Profile' : 'Upload Resume',
-      onClick: () => onNavigateTab('profile'),
+      actionLabel: hasResume ? 'Edit Profile' : 'Upload Resume (Step 1)',
+      onClick: () => (hasResume || !onOpenSetupGuide ? onNavigateTab('profile') : onOpenSetupGuide(1)),
     },
     {
       id: 'github',
@@ -52,10 +53,10 @@ export default function DashboardTab({
     {
       id: 'smtp',
       done: smtpReady,
-      label: 'Connect Gmail / SMTP App Password',
+      label: 'Connect Email for Auto Apply',
       detail: smtpReady ? 'Ready to send & check replies' : 'Needed for 1-click email & Autopilot sending',
-      actionLabel: smtpReady ? 'Settings' : 'Configure SMTP',
-      onClick: () => onNavigateTab('settings'),
+      actionLabel: smtpReady ? 'Settings' : 'Configure Email (Step 3)',
+      onClick: () => (smtpReady || !onOpenSetupGuide ? onNavigateTab('settings') : onOpenSetupGuide(3)),
     },
     {
       id: 'ai',
@@ -413,13 +414,20 @@ export default function DashboardTab({
 
       {/* Setup Checklist */}
       <section className="card">
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10, flexWrap: 'wrap', gap: 8 }}>
           <h3 style={{ margin: 0, fontSize: '1rem' }}>
             Account Readiness Checklist ({completedCount}/{checklist.length})
           </h3>
-          <span className={`pill ${completedCount === checklist.length ? 'high' : 'mid'}`}>
-            {completedCount === checklist.length ? 'All Systems Ready' : `${checklist.length - completedCount} step(s) left`}
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+            {onOpenSetupGuide && (
+              <button type="button" className="btn sm primary" onClick={() => onOpenSetupGuide(1)}>
+                <Sparkles size={13} /> Step-by-Step Setup Guide
+              </button>
+            )}
+            <span className={`pill ${completedCount === checklist.length ? 'high' : 'mid'}`}>
+              {completedCount === checklist.length ? 'All Systems Ready' : `${checklist.length - completedCount} step(s) left`}
+            </span>
+          </div>
         </div>
         <div className="checklist-grid">
           {checklist.map((item) => (
