@@ -7,7 +7,7 @@ from collections import Counter
 from pathlib import Path
 
 from backend.models import UserProfile
-from backend.services.matcher import extract_resume_text, find_skills
+from backend.services.matcher import extract_resume_text, find_skills, strip_latex_comments
 
 _ACTION_VERBS = {
     "accelerated", "accelerate", "architected", "architect", "automated", "automate",
@@ -102,7 +102,7 @@ def _inspect_file_structure(raw_bytes: bytes | None, filename: str, extracted_te
     elif ext == ".tex":
         tex_src = ""
         if raw_bytes:
-            tex_src = bytes(raw_bytes).decode("utf-8", errors="replace")
+            tex_src = strip_latex_comments(bytes(raw_bytes).decode("utf-8", errors="replace"))
         info["pages"] = max(1, round(len(extracted_text.split()) / 480))
         info["latex_multicol"] = bool(re.search(r"\\begin\{multicols\}|\\documentclass\[[^\]]*\btwocolumn\b", tex_src))
         info["latex_no_hyphen"] = bool(re.search(r"\\usepackage\[[^\]]*\bnone\b[^\]]*\]\{hyphenat\}|\\hyphenpenalty\s*=\s*10000", tex_src))

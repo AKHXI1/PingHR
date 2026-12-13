@@ -1,3 +1,4 @@
+import base64
 import hashlib
 import json
 import os
@@ -124,6 +125,37 @@ def strip_html(s: str) -> str:
     return re.sub(r"\s+", " ", html.unescape(s)).strip()
 
 
+def read_latex_bracket_opt(src: str, idx: int) -> tuple[str, int] | None:
+    """Read a balanced `[...]` optional LaTeX argument starting at or after `idx`."""
+    n = len(src)
+    while idx < n and src[idx] in " \t\r\n":
+        idx += 1
+    if idx >= n or src[idx] != "[":
+        return None
+    b_depth = 1
+    g_depth = 0
+    start = idx + 1
+    i = start
+    while i < n and b_depth > 0:
+        ch = src[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch == "{":
+            g_depth += 1
+        elif ch == "}":
+            if g_depth > 0:
+                g_depth -= 1
+        elif ch == "[" and g_depth == 0:
+            b_depth += 1
+        elif ch == "]" and g_depth == 0:
+            b_depth -= 1
+            if b_depth == 0:
+                return src[start:i], i + 1
+        i += 1
+    return None
+
+
 def read_latex_group(src: str, idx: int) -> tuple[str, int] | None:
     """Read a balanced `{...}` group from `src` starting at or after `idx`."""
     n = len(src)
@@ -162,6 +194,186 @@ def read_latex_args(src: str, idx: int, count: int) -> tuple[list[str], int] | N
     return args, cur
 
 
+_STYLE_REDEFINE_SKIP = {
+    "arraystretch", "headrulewidth", "footrulewidth", "baselinestretch",
+    "tabcolsep", "labelitemi", "labelitemii", "labelitemiii", "labelsep",
+    "rmdefault", "sfdefault", "ttdefault", "familydefault",
+}
+
+
+def strip_latex_comments(raw: str) -> str:
+    """Strip unescaped `%` LaTeX comments while keeping `\\%` line breaks and `\\%` literals intact."""
+    return re.sub(r"(\\(?:\\|[^\\\n]))|%[^\n]*", lambda m: m.group(1) or "", raw or "")
+
+
+def unescape_latex_url(raw_url: str) -> str:
+    """Unescape LaTeX escapes inside a URL without altering `~` or `--`."""
+    s = re.sub(r"[\r\n\t]+", "", (raw_url or "").strip())
+    s = (
+        s.replace(r"\&", "&")
+        .replace(r"\_", "_")
+        .replace(r"\#", "#")
+        .replace(r"\%", "%")
+        .replace(r"\$", "$")
+    )
+    s = re.sub(r"\\textasciitilde(?:\{\})?|\\~(?:\{\})?", "~", s)
+    s = s.replace(r"\{", "{").replace(r"\}", "}")
+    return s.strip("{}")
+
+
+def extract_latex_macros(src: str) -> tuple[dict[str, tuple[int, str | None, str]], str]:
+    """Extract `\\newcommand` / `\\renewcommand` / `\\providecommand` definitions and remove them from `src`."""
+    macros: dict[str, tuple[int, str | None, str]] = {}
+    decl_pat = re.compile(r"\\(?:re|provide)?newcommand\*?|\\DeclareRobustCommand\*?")
+    out: list[str] = []
+    pos = 0
+    n = len(src)
+
+    while pos < n:
+        m = decl_pat.search(src, pos)
+        if not m:
+            out.append(src[pos:])
+            break
+        out.append(src[pos:m.start()])
+        cur = m.end()
+        name = ""
+        grp_name = read_latex_group(src, cur)
+        if grp_name:
+            nm = re.match(r"^\s*\\([A-Za-z]+)\s*$", grp_name[0])
+            if nm:
+                name = nm.group(1)
+                cur = grp_name[1]
+        else:
+            nm = re.match(r"\s*\\([A-Za-z]+)", src[cur:])
+            if nm:
+                name = nm.group(1)
+                cur += len(nm.group(0))
+
+        if not name:
+            out.append(src[m.start():m.end()])
+            pos = m.end()
+            continue
+
+        argc = 0
+        default_val: str | None = None
+        opt_cnt = read_latex_bracket_opt(src, cur)
+        if opt_cnt and opt_cnt[0].strip().isdigit():
+            argc = int(opt_cnt[0].strip())
+            cur = opt_cnt[1]
+            if argc >= 1:
+                opt_def = read_latex_bracket_opt(src, cur)
+                if opt_def:
+                    default_val = opt_def[0]
+                    cur = opt_def[1]
+
+        body_grp = read_latex_group(src, cur)
+        if not body_grp:
+            out.append(src[m.start():m.end()])
+            pos = m.end()
+            continue
+
+        if name not in _STYLE_REDEFINE_SKIP and not name.startswith("the"):
+            macros[name] = (argc, default_val, body_grp[0])
+        pos = body_grp[1]
+
+    cleaned = "".join(out)
+    # Strip \newenvironment / \renewenvironment declarations if present in snippets
+    env_pat = re.compile(r"\\(?:re)?newenvironment\*?")
+    env_out: list[str] = []
+    pos = 0
+    while pos < len(cleaned):
+        m = env_pat.search(cleaned, pos)
+        if not m:
+            env_out.append(cleaned[pos:])
+            break
+        env_out.append(cleaned[pos:m.start()])
+        cur = m.end()
+        nm_grp = read_latex_group(cleaned, cur)
+        if not nm_grp:
+            env_out.append(cleaned[m.start():m.end()])
+            pos = m.end()
+            continue
+        cur = nm_grp[1]
+        opt1 = read_latex_bracket_opt(cleaned, cur)
+        if opt1 and opt1[0].strip().isdigit():
+            cur = opt1[1]
+            opt2 = read_latex_bracket_opt(cleaned, cur)
+            if opt2:
+                cur = opt2[1]
+        pair = read_latex_args(cleaned, cur, 2)
+        if not pair:
+            env_out.append(cleaned[m.start():m.end()])
+            pos = m.end()
+            continue
+        pos = pair[1]
+    return macros, "".join(env_out)
+
+
+def expand_latex_macros(
+    src: str,
+    macros: dict[str, tuple[int, str | None, str]],
+    skip_names: set[str] | None = None,
+    max_passes: int = 3,
+) -> str:
+    """Expand custom preamble macros inside `src` while leaving `skip_names` untouched."""
+    skip = skip_names or set()
+    active = {k: v for k, v in macros.items() if k not in skip}
+    if not active or not src:
+        return src
+    names_alt = "|".join(re.escape(k) for k in sorted(active, key=len, reverse=True))
+    pat = re.compile(r"\\(" + names_alt + r")(?![A-Za-z])")
+    cur_src = src
+    for _ in range(max_passes):
+        changed = False
+        out: list[str] = []
+        pos = 0
+        n = len(cur_src)
+        while pos < n:
+            m = pat.search(cur_src, pos)
+            if not m:
+                out.append(cur_src[pos:])
+                break
+            out.append(cur_src[pos:m.start()])
+            name = m.group(1)
+            argc, default_val, body = active[name]
+            idx = m.end()
+            arg_vals: list[str] = []
+            ok = True
+            if default_val is not None and argc >= 1:
+                opt = read_latex_bracket_opt(cur_src, idx)
+                if opt:
+                    arg_vals.append(opt[0])
+                    idx = opt[1]
+                else:
+                    arg_vals.append(default_val)
+                need = argc - 1
+            else:
+                need = argc
+            if need > 0:
+                parsed = read_latex_args(cur_src, idx, need)
+                if parsed:
+                    arg_vals.extend(parsed[0])
+                    idx = parsed[1]
+                else:
+                    ok = False
+            if not ok:
+                out.append(cur_src[m.start():m.end()])
+                pos = m.end()
+                continue
+            arg_map = {str(k + 1): v for k, v in enumerate(arg_vals)}
+            expanded = re.sub(r"#([1-9])", lambda hm: arg_map.get(hm.group(1), hm.group(0)), body)
+            out.append(expanded)
+            pos = idx
+            changed = True
+        cur_src = "".join(out)
+        if not changed:
+            break
+    return cur_src
+
+
+_HFILL_MARK = "\u241f"
+
+
 def _strip_latex_body(src: str) -> str:
     """Convert Overleaf/LaTeX macro markup inside document body into clean readable text."""
     out: list[str] = []
@@ -171,10 +383,16 @@ def _strip_latex_body(src: str) -> str:
         "href": 2,
         "resumeSubheading": 4,
         "resumeProjectHeading": 2,
+        "cventry": 6,
         "resumeItem": 1,
         "resumeSubItem": 1,
         "section": 1,
+        "cvsection": 1,
+        "resheading": 1,
+        "sectiontitle": 1,
         "subsection": 1,
+        "subsubsection": 1,
+        "cvsubsection": 1,
         "textbf": 1,
         "textit": 1,
         "emph": 1,
@@ -183,95 +401,409 @@ def _strip_latex_body(src: str) -> str:
         "textrm": 1,
         "textsf": 1,
         "textsc": 1,
+        "textsl": 1,
+        "textnormal": 1,
+        "textmd": 1,
+        "textup": 1,
         "mbox": 1,
+        "hbox": 1,
+        "centerline": 1,
+        "MakeUppercase": 1,
+        "MakeLowercase": 1,
+        "textsuperscript": 1,
+        "textsubscript": 1,
+        "url": 1,
+        "nolinkurl": 1,
+        "name": 1,
+        "address": 1,
+        "email": 1,
+        "phone": 1,
+    }
+    opt_before_multi = {
+        "section", "subsection", "subsubsection", "cvsection", "cvsubsection", "MakeUppercase", "MakeLowercase",
+        "phone", "email", "social",
     }
     skip_one_arg = {
-        "vspace", "hspace", "input", "usepackage", "documentclass",
-        "begin", "end", "pagestyle", "geometry", "setlength", "addtolength",
+        "vspace", "hspace", "vskip", "hskip", "input", "include", "usepackage", "documentclass",
+        "pagestyle", "thispagestyle", "geometry", "setlength", "addtolength", "color", "pagecolor",
+        "urlstyle", "hypersetup", "setlist", "titlespacing", "bibliographystyle", "bibliography",
+        "phantom", "vphantom", "hphantom", "faIcon", "includegraphics", "setstretch", "cline", "cmidrule",
     }
+    skip_two_args = {
+        "newcommand", "renewcommand", "providecommand", "DeclareRobustCommand",
+        "definecolor", "titleformat", "setcounter", "addtocounter", "fontsize", "rule",
+        "colorlet", "newlength",
+    }
+    assign_cmds = {
+        "pdfgentounicode", "hyphenpenalty", "exhyphenpenalty", "pretolerance", "tolerance",
+        "emergencystretch", "parindent", "parskip", "baselineskip", "tabcolsep", "arraystretch",
+        "footskip", "headheight", "headsep", "topmargin", "oddsidemargin", "evensidemargin",
+        "textwidth", "textheight", "headrulewidth", "footrulewidth",
+    }
+    diacritics = set("'`^\"=.Hcdbrtuv")
+
+    def _skip_inline_opts(pos: int, max_opts: int = 3) -> int:
+        cur = pos
+        for _ in range(max_opts):
+            j = cur
+            while j < n and src[j] in " \t":
+                j += 1
+            if j < n and src[j] == "[":
+                opt = read_latex_bracket_opt(src, j)
+                if opt:
+                    cur = opt[1]
+                    continue
+            break
+        return cur
 
     while i < n:
-        if src[i] == "\\":
-            if i + 1 < n and src[i + 1] in "&%$_#{}~":
-                sym = src[i + 1]
-                out.append(" " if sym == "~" else sym)
+        ch = src[i]
+        if ch == "\\":
+            if i + 1 < n and src[i + 1] in "&%$_#{}":
+                out.append(src[i + 1])
                 i += 2
+                continue
+            if i + 1 < n and src[i + 1] == "~":
+                grp = read_latex_group(src, i + 2)
+                if grp:
+                    out.append(grp[0] or "~")
+                    i = grp[1]
+                elif i + 2 < n and src[i + 2].isalpha():
+                    out.append(src[i + 2])
+                    i += 3
+                else:
+                    out.append("~")
+                    i += 2
+                continue
+            if i + 1 < n and src[i + 1] in (" ", ",", ";", ":", "/"):
+                out.append(" ")
+                i += 2
+                continue
+            if i + 1 < n and src[i + 1] in ("!", "-"):
+                i += 2
+                continue
+            if i + 1 < n and src[i + 1] in diacritics and (i + 2 >= n or not src[i + 2].isalpha()):
+                grp = read_latex_group(src, i + 2)
+                if grp:
+                    out.append(grp[0])
+                    i = grp[1]
+                elif i + 2 < n and src[i + 2].isalpha():
+                    out.append(src[i + 2])
+                    i += 3
+                else:
+                    i += 2
                 continue
             if i + 1 < n and src[i + 1] == "\\":
                 j = i + 2
+                if j < n and src[j] == "*":
+                    j += 1
+                while j < n and src[j] in " \t":
+                    j += 1
                 if j < n and src[j] == "[":
-                    end_br = src.find("]", j)
-                    if end_br != -1 and end_br - j < 20:
-                        j = end_br + 1
+                    opt = read_latex_bracket_opt(src, j)
+                    if opt and "\n" not in opt[0]:
+                        j = opt[1]
                 out.append("\n")
                 i = j
                 continue
+
             m = re.match(r"\\([A-Za-z]+)\*?", src[i:])
             if m:
                 cmd = m.group(1)
                 after = i + len(m.group(0))
-                opt_after = after
-                if opt_after < n and src[opt_after] == "[":
-                    end_opt = src.find("]", opt_after)
-                    if end_opt != -1 and end_opt - opt_after < 60:
-                        opt_after = end_opt + 1
+
+                if cmd in ("begin", "end"):
+                    grp = read_latex_group(src, after)
+                    if grp:
+                        env_raw = grp[0].strip()
+                        env = env_raw.rstrip("*")
+                        cur = grp[1]
+                        if cmd == "begin":
+                            if env == "rSection":
+                                t_grp = read_latex_group(src, cur)
+                                if t_grp:
+                                    t_txt = _strip_latex_body(t_grp[0]).strip()
+                                    if t_txt:
+                                        out.append(f"\n\n{t_txt.upper()}\n")
+                                    i = t_grp[1]
+                                    continue
+                            elif env == "rSubsection":
+                                args_grp = read_latex_args(src, cur, 4)
+                                if args_grp:
+                                    org, dates, role, loc = [_strip_latex_body(a).strip() for a in args_grp[0]]
+                                    left = " — ".join(p for p in (role, org) if p)
+                                    meta = " | ".join(p for p in (dates, loc) if p)
+                                    line = " | ".join(p for p in (left, meta) if p)
+                                    out.append(f"\n{line}\n")
+                                    i = args_grp[1]
+                                    continue
+                            elif env in ("tabular", "tabularx", "tabulary", "longtable", "array"):
+                                if env_raw in ("tabular*", "tabularx", "tabulary"):
+                                    w_grp = read_latex_group(src, cur)
+                                    if w_grp:
+                                        cur = w_grp[1]
+                                cur = _skip_inline_opts(cur, 1)
+                                col_grp = read_latex_group(src, cur)
+                                if col_grp:
+                                    cur = col_grp[1]
+                            elif env == "minipage":
+                                cur = _skip_inline_opts(cur, 3)
+                                w_grp = read_latex_group(src, cur)
+                                if w_grp:
+                                    cur = w_grp[1]
+                            elif env == "multicols":
+                                c_grp = read_latex_group(src, cur)
+                                if c_grp:
+                                    cur = c_grp[1]
+                                cur = _skip_inline_opts(cur, 1)
+                            else:
+                                opt = read_latex_bracket_opt(src, cur)
+                                if opt:
+                                    cur = opt[1]
+                        out.append("\n")
+                        i = cur
+                        continue
+
+                if cmd in ("textcolor", "colorbox", "fcolorbox"):
+                    cur = _skip_inline_opts(after, 1)
+                    skip_n = 2 if cmd == "fcolorbox" else 1
+                    skipped = read_latex_args(src, cur, skip_n)
+                    if skipped:
+                        txt_grp = read_latex_group(src, skipped[1])
+                        if txt_grp:
+                            out.append(_strip_latex_body(txt_grp[0]))
+                            i = txt_grp[1]
+                            continue
+
+                if cmd == "parbox":
+                    cur = _skip_inline_opts(after, 3)
+                    w_grp = read_latex_group(src, cur)
+                    if w_grp:
+                        txt_grp = read_latex_group(src, w_grp[1])
+                        if txt_grp:
+                            out.append(_strip_latex_body(txt_grp[0]))
+                            i = txt_grp[1]
+                            continue
+
+                if cmd in ("makebox", "framebox"):
+                    cur = _skip_inline_opts(after, 2)
+                    txt_grp = read_latex_group(src, cur)
+                    if txt_grp:
+                        out.append(_strip_latex_body(txt_grp[0]))
+                        i = txt_grp[1]
+                        continue
+
+                if cmd in ("raisebox", "scalebox"):
+                    first = read_latex_group(src, after)
+                    if first:
+                        cur = _skip_inline_opts(first[1], 2)
+                        txt_grp = read_latex_group(src, cur)
+                        if txt_grp:
+                            out.append(_strip_latex_body(txt_grp[0]))
+                            i = txt_grp[1]
+                            continue
+
+                if cmd == "resizebox":
+                    wh = read_latex_args(src, after, 2)
+                    if wh:
+                        txt_grp = read_latex_group(src, wh[1])
+                        if txt_grp:
+                            out.append(_strip_latex_body(txt_grp[0]))
+                            i = txt_grp[1]
+                            continue
 
                 if cmd in multi_macros:
-                    parsed = read_latex_args(src, opt_after, multi_macros[cmd])
+                    arg_start = _skip_inline_opts(after, 1) if cmd in opt_before_multi else after
+                    parsed = read_latex_args(src, arg_start, multi_macros[cmd])
                     if parsed:
                         raw_args, next_idx = parsed
-                        args = [_strip_latex_body(a).strip() for a in raw_args]
                         if cmd == "href":
-                            url, lbl = args[0], args[1]
+                            url = unescape_latex_url(raw_args[0])
+                            lbl = _strip_latex_body(raw_args[1]).strip()
                             if url.lower().startswith("mailto:"):
                                 mail = url[7:].strip()
                                 out.append(lbl if "@" in lbl else mail)
-                            elif ("linkedin.com" in url.lower() or "github.com" in url.lower()) and "." not in lbl:
+                            elif ("linkedin.com" in url.lower() or "github.com" in url.lower() or "gitlab.com" in url.lower()) and "." not in lbl:
                                 out.append(url)
                             else:
                                 out.append(lbl or url)
+                        elif cmd in ("url", "nolinkurl"):
+                            out.append(unescape_latex_url(raw_args[0]))
                         elif cmd == "resumeSubheading":
-                            title, dates, org, loc = args
+                            title, dates, org, loc = [_strip_latex_body(a).strip() for a in raw_args]
                             left = " — ".join(p for p in (title, org) if p)
                             meta = " | ".join(p for p in (dates, loc) if p)
                             line = " | ".join(p for p in (left, meta) if p)
                             out.append(f"\n{line}\n")
                         elif cmd == "resumeProjectHeading":
-                            title_tech, dates = args
+                            title_tech, dates = [_strip_latex_body(a).strip() for a in raw_args]
                             line = " | ".join(p for p in (title_tech, dates) if p)
                             out.append(f"\n{line}\n")
+                        elif cmd == "cventry":
+                            dates, title, org, loc, gpa, desc = [_strip_latex_body(a).strip() for a in raw_args]
+                            left = " — ".join(p for p in (title, org) if p)
+                            meta = " | ".join(p for p in (dates, loc) if p)
+                            line = " | ".join(p for p in (left, meta) if p)
+                            extra = " — ".join(p for p in (gpa, desc) if p)
+                            out.append(f"\n{line}\n" + (f"{extra}\n" if extra else ""))
                         elif cmd in ("resumeItem", "resumeSubItem"):
-                            if args[0]:
-                                out.append(f"\n• {args[0]}\n")
-                        elif cmd == "section":
-                            if args[0]:
-                                out.append(f"\n\n{args[0].upper()}\n")
-                        elif cmd == "subsection":
-                            if args[0]:
-                                out.append(f"\n{args[0]}\n")
+                            txt_arg = _strip_latex_body(raw_args[0]).strip()
+                            if txt_arg:
+                                out.append(f"\n• {txt_arg}\n")
+                        elif cmd in ("section", "cvsection", "resheading", "sectiontitle"):
+                            txt_arg = _strip_latex_body(raw_args[0]).strip()
+                            if txt_arg:
+                                out.append(f"\n\n{txt_arg.upper()}\n")
+                        elif cmd in ("subsection", "subsubsection", "cvsubsection"):
+                            txt_arg = _strip_latex_body(raw_args[0]).strip()
+                            if txt_arg:
+                                out.append(f"\n{txt_arg}\n")
+                        elif cmd == "name":
+                            first_n = _strip_latex_body(raw_args[0]).strip()
+                            last_grp = read_latex_group(src, next_idx)
+                            if last_grp:
+                                last_n = _strip_latex_body(last_grp[0]).strip()
+                                out.append(" ".join(x for x in (first_n, last_n) if x))
+                                next_idx = last_grp[1]
+                            else:
+                                out.append(first_n)
                         else:
-                            out.append(args[0])
+                            out.append(_strip_latex_body(raw_args[0]).strip())
                         i = next_idx
                         continue
 
+                if cmd in skip_two_args:
+                    cur = _skip_inline_opts(after, 2)
+                    pair = read_latex_args(src, cur, 2)
+                    if pair:
+                        cur = _skip_inline_opts(pair[1], 1)
+                        i = cur
+                        continue
+
                 if cmd in skip_one_arg:
-                    grp = read_latex_group(src, opt_after)
+                    cur = _skip_inline_opts(after, 1)
+                    grp = read_latex_group(src, cur)
                     if grp:
+                        if cmd == "vspace":
+                            out.append("\n")
+                        elif cmd == "hspace":
+                            out.append(" ")
                         i = grp[1]
                         continue
-                if cmd == "item":
-                    out.append("\n• ")
-                    i = opt_after
+
+                if cmd in assign_cmds:
+                    m_ass = re.match(r"\s*=?\s*[-+]?[\d.]+(?:pt|in|cm|mm|em|ex)?", src[after:])
+                    i = after + (len(m_ass.group(0)) if m_ass else 0)
                     continue
-                if cmd in ("textbar", "vert"):
+
+                if cmd == "item":
+                    cur = _skip_inline_opts(after, 1)
+                    out.append("\n• ")
+                    i = cur
+                    continue
+                if cmd == "hfill":
+                    out.append(_HFILL_MARK)
+                    i = after
+                    continue
+                if cmd in ("newline", "par", "linebreak", "medskip", "bigskip", "smallskip", "endline", "hline", "toprule", "midrule", "bottomrule"):
+                    out.append("\n")
+                    i = after
+                    continue
+                if cmd in ("quad", "qquad", "enspace"):
+                    out.append(" ")
+                    i = after
+                    continue
+                if cmd in ("textbar", "vert", "mid"):
                     out.append(" | ")
                     i = after
                     continue
+                if cmd in ("textbullet", "bullet", "textperiodcentered"):
+                    out.append(" • ")
+                    i = after
+                    continue
+                if cmd == "textendash":
+                    out.append("–")
+                    i = after
+                    continue
+                if cmd == "textemdash":
+                    out.append("—")
+                    i = after
+                    continue
+                if cmd == "textasciitilde":
+                    out.append("~")
+                    i = after
+                    continue
+                if cmd == "textbackslash":
+                    out.append("\\")
+                    i = after
+                    continue
+                if cmd == "textgreater":
+                    out.append(">")
+                    i = after
+                    continue
+                if cmd == "textless":
+                    out.append("<")
+                    i = after
+                    continue
+                if cmd == "times":
+                    out.append("x")
+                    i = after
+                    continue
+                if cmd in ("LaTeX", "TeX"):
+                    out.append(cmd)
+                    i = after
+                    continue
+                if cmd.startswith("fa") and cmd != "faIcon":
+                    i = _skip_inline_opts(after, 1)
+                    continue
                 i = after
                 continue
-        ch = src[i]
+
+        if ch == "$":
+            is_disp = i + 1 < n and src[i + 1] == "$"
+            delim_len = 2 if is_disp else 1
+            end_m = src.find("$$" if is_disp else "$", i + delim_len)
+            if end_m != -1 and (end_m - i) <= 65:
+                inner = src[i + delim_len : end_m]
+                if "\n" not in inner and (is_disp or any(c in inner for c in "\\^_=<>{}|")):
+                    inner_s = inner.strip()
+                    if re.fullmatch(r"(?:\||\\vert|\\mid)", inner_s):
+                        out.append(" | ")
+                    elif re.fullmatch(r"(?:\\bullet|\\cdot|\\circ|\\diamond|\\ast|\\star)", inner_s):
+                        out.append(" • ")
+                    elif re.fullmatch(r"(?:\\rightarrow|\\to)", inner_s):
+                        out.append(" -> ")
+                    elif re.fullmatch(r"\\leftarrow", inner_s):
+                        out.append(" <- ")
+                    elif re.fullmatch(r"-\\?!-", inner_s):
+                        out.append("–")
+                    else:
+                        out.append(_strip_latex_body(inner))
+                    i = end_m + delim_len
+                    continue
+
+        if ch == "&":
+            out.append(_HFILL_MARK)
+            i += 1
+            continue
         if ch in "{}":
             i += 1
+            continue
+        if ch == "~":
+            out.append(" ")
+            i += 1
+            continue
+        if src.startswith("---", i):
+            out.append("—")
+            i += 3
+            continue
+        if src.startswith("--", i):
+            out.append("–")
+            i += 2
+            continue
+        if src.startswith("``", i) or src.startswith("''", i):
+            out.append('"')
+            i += 2
             continue
         out.append(ch)
         i += 1
@@ -280,21 +812,39 @@ def _strip_latex_body(src: str) -> str:
 
 def latex_to_plain_text(tex: str) -> str:
     """Strip Overleaf/LaTeX markup into clean plain text for ATS extraction and matching."""
-    raw = (tex or "").replace("\r\n", "\n")
-    no_comments = re.sub(r"(?<!\\)%[^\n]*", "", raw)
+    no_comments = strip_latex_comments((tex or "").replace("\r\n", "\n"))
     m_doc = re.search(r"\\begin\{document\}(.*?)(?:\\end\{document\}|\Z)", no_comments, re.S)
+    preamble = no_comments[:m_doc.start()] if m_doc else ""
     body = m_doc.group(1) if m_doc else no_comments
+
+    macros: dict[str, tuple[int, str | None, str]] = {}
+    if preamble:
+        macros, _ = extract_latex_macros(preamble)
+    body_macros, body = extract_latex_macros(body)
+    macros.update(body_macros)
+
     if not m_doc:
         body = "\n".join(
             ln for ln in body.splitlines()
             if not re.match(
-                r"^\s*\\(?:documentclass|usepackage|newcommand|renewcommand|pagestyle|setlength|addtolength|geometry|titleformat|pdfgentounicode)\b",
+                r"^\s*\\(?:documentclass|usepackage|pagestyle|thispagestyle|setlength|addtolength|geometry|titleformat|titlespacing|hypersetup|setlist|definecolor|pdfgentounicode|hyphenpenalty|exhyphenpenalty|urlstyle|raggedbottom|raggedright|fancyhf|fancyfoot|fancyhead)\b",
                 ln,
             )
         )
-    body = body.replace("$|$", " | ").replace("~", " ").replace("---", "–").replace("--", "–")
+
+    protected = {
+        k for k, expected in (("resumeSubheading", 4), ("resumeProjectHeading", 2), ("resumeItem", 1), ("resumeSubItem", 1))
+        if k not in macros or macros[k][0] == expected
+    }
+    body = expand_latex_macros(body, macros, skip_names=protected)
     plain = _strip_latex_body(body)
-    cleaned_lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in plain.splitlines()]
+
+    cleaned_lines: list[str] = []
+    for raw_ln in plain.splitlines():
+        ln = re.sub(rf"^[ \t]*{_HFILL_MARK}+[ \t]*|[ \t]*{_HFILL_MARK}+[ \t]*$", "", raw_ln)
+        ln = re.sub(rf"(?:\s*\|\s*)*\s*{_HFILL_MARK}+\s*(?:\s*\|\s*)*", " | ", ln)
+        ln = re.sub(r"[ \t]+", " ", ln).strip()
+        cleaned_lines.append(ln)
     text = "\n".join(cleaned_lines)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
@@ -365,6 +915,262 @@ def _loads_dict(raw: str) -> dict:
         return {}
 
 
+def normalize_github_username(raw: str) -> str:
+    """Extract clean GitHub username from a handle, `@user`, or `github.com/user` URL."""
+    s = (raw or "").strip().lstrip("@")
+    m = re.match(r"^(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?:[/?#].*)?$", s, re.I)
+    if m:
+        return m.group(1)
+    return s.strip("/")
+
+
+def extract_github_username_from_profile(profile) -> str:
+    """Resolve GitHub username from `github_user`, `links_json`, or `resume_text`."""
+    direct = normalize_github_username(getattr(profile, "github_user", "") or "")
+    if direct:
+        return direct
+    for lk in _loads_list(getattr(profile, "links_json", "[]")):
+        m = re.search(r"github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?:/|$)", str(lk), re.I)
+        if m:
+            return m.group(1)
+    txt = getattr(profile, "resume_text", "") or ""
+    m_txt = re.search(r"github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))(?:/|\b)", txt, re.I)
+    return m_txt.group(1) if m_txt else ""
+
+
+_README_SKIP_HEADINGS = re.compile(
+    r"^(?:install(?:ation)?|setup|getting\s+started|prerequisites?|requirements?|usage|how\s+to\s+run|running\s+locally|deployment|deploy|environment\s+variables?|env|license|contribut(?:ing|ors?)|acknowledg(?:e?ments?)|author|authors|contact|screenshots?|demo|folder\s+structure|project\s+structure|directory\s+structure|table\s+of\s+contents|changelog|roadmap|credits|references|faq)\b",
+    re.I,
+)
+_README_CONCEPT_HEADINGS = re.compile(
+    r"^(?:overview|about(?:\s+the\s+project)?|introduction|summary|description|what\s+it\s+does|problem(?:\s+statement)?|solution|background|motivation|purpose)\b",
+    re.I,
+)
+_README_FEATURE_HEADINGS = re.compile(
+    r"^(?:features?|key\s+features?|highlights?|capabilities|functionality|what\s+is\s+included|tech\s+stack|technologies(?:\s+used)?|built\s+with|architecture|how\s+it\s+works)\b",
+    re.I,
+)
+
+
+def _fetch_github_readme(
+    gh_user: str,
+    repo_name: str,
+    default_branch: str = "HEAD",
+    api_headers: dict | None = None,
+) -> str:
+    """Fetch repo README markdown using authenticated GitHub API or zero-quota raw.githubusercontent.com."""
+    if api_headers and api_headers.get("Authorization"):
+        try:
+            data = http_json(
+                f"https://api.github.com/repos/{urllib.parse.quote(gh_user)}/{urllib.parse.quote(repo_name)}/readme",
+                headers=api_headers,
+                timeout=6,
+            )
+            if isinstance(data, dict) and data.get("content"):
+                return base64.b64decode(data["content"]).decode("utf-8", errors="replace")[:24000]
+        except Exception:
+            pass
+
+    branches = [default_branch] if default_branch and default_branch != "HEAD" else []
+    branches.append("HEAD")
+    tried: set[tuple[str, str]] = set()
+    for br in branches:
+        for fname in ("README.md", "readme.md", "README.rst", "README.txt"):
+            key = (br, fname)
+            if key in tried:
+                continue
+            tried.add(key)
+            raw_url = (
+                f"https://raw.githubusercontent.com/{urllib.parse.quote(gh_user)}/"
+                f"{urllib.parse.quote(repo_name)}/{urllib.parse.quote(br)}/{fname}"
+            )
+            try:
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "PingHR/2.0"})
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    if r.status == 200:
+                        txt = r.read(24000).decode("utf-8", errors="replace")
+                        if txt.strip():
+                            return txt
+            except urllib.error.HTTPError as he:
+                if he.code == 404:
+                    continue
+                return ""
+            except Exception:
+                continue
+    return ""
+
+
+def _clean_readme_markdown(md_text: str) -> str:
+    txt = (md_text or "").replace("\r\n", "\n")
+    txt = re.sub(r"<!--.*?-->", " ", txt, flags=re.S)
+    txt = re.sub(r"```.*?```", "\n", txt, flags=re.S)
+    txt = re.sub(r"~~~.*?~~~", "\n", txt, flags=re.S)
+    txt = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", txt)
+    txt = re.sub(r"\[\s*!\[[^\]]*\]\([^)]*\)\s*\]\([^)]*\)", " ", txt)
+    txt = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", txt)
+    txt = re.sub(r"<br\s*/?>", "\n", txt, flags=re.I)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = re.sub(r"(?m)^\s*>\s?", "", txt)
+    txt = re.sub(r"https?://\S+", "", txt)
+    txt = re.sub(r"[*_`~]+", "", txt)
+    return txt
+
+
+def _trim_sentence(text: str, max_len: int = 180) -> str:
+    s = re.sub(r"\s+", " ", (text or "").strip(" •\-–—*|>:\t"))
+    if not s:
+        return ""
+    if len(s) > max_len:
+        s = s[: max_len - 1].rsplit(" ", 1)[0].rstrip(",;:-")
+    if s:
+        s = s[0].upper() + s[1:] if len(s) > 1 else s.upper()
+        if not s.endswith((".", "!", "?")):
+            s += "."
+    return s
+
+
+def summarize_github_readme(
+    repo_name: str,
+    readme_md: str,
+    repo_desc: str = "",
+    skills: list[str] | None = None,
+    languages: list[str] | None = None,
+) -> dict:
+    """Distill a repo's README + metadata into a clean concept and 1–2 resume summary lines."""
+    clean_md = _clean_readme_markdown(readme_md)
+    readme_found = bool((readme_md or "").strip())
+    merged_skills = set(skills or [])
+    if clean_md:
+        merged_skills.update(find_skills(clean_md[:6000]))
+    for lg in (languages or []):
+        merged_skills.update(_LANG_SKILL_MAP.get(lg, []))
+
+    sections: list[tuple[str, list[str]]] = []
+    cur_heading = "intro"
+    cur_lines: list[str] = []
+    for raw_ln in clean_md.splitlines():
+        ln = re.sub(r"[ \t]+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        m_h = re.match(r"^#{1,6}\s+(.+)$", ln)
+        if m_h:
+            if cur_lines:
+                sections.append((cur_heading, cur_lines))
+            cur_heading = re.sub(r"[^A-Za-z0-9 &/\-]+", "", m_h.group(1)).strip()
+            cur_lines = []
+            continue
+        if re.match(r"^[=\-|│├└─\s]{3,}$", ln):
+            continue
+        if re.match(r"^(?:pip|npm|npx|yarn|pnpm|git|docker|python|uvicorn|cd|mkdir|cp|curl|brew)\s+", ln, re.I):
+            continue
+        if ln.startswith(("./", "../", "/", "$ ", "> ")) and len(ln.split()) <= 6:
+            continue
+        cur_lines.append(ln)
+    if cur_lines:
+        sections.append((cur_heading, cur_lines))
+
+    overview_candidates: list[str] = []
+    feature_candidates: list[str] = []
+    repo_slug_words = re.sub(r"[-_]+", " ", (repo_name or "")).strip().lower()
+
+    for sec_idx, (heading, lines) in enumerate(sections):
+        if _README_SKIP_HEADINGS.search(heading):
+            continue
+        is_feat = bool(_README_FEATURE_HEADINGS.search(heading))
+        is_concept = (heading == "intro" or sec_idx == 0 or bool(_README_CONCEPT_HEADINGS.search(heading))) and not is_feat
+        joined_para: list[str] = []
+        bullets_in_sec: list[str] = []
+        for ln in lines:
+            if re.match(r"^[•\-*+]\s+", ln) or re.match(r"^\d+\.\s+", ln):
+                item = re.sub(r"^(?:[•\-*+]|\d+\.)\s+", "", ln).strip()
+                if len(item.split()) >= 4 and len(item) >= 22:
+                    bullets_in_sec.append(item)
+            else:
+                if len(ln.split()) >= 4 and ln.lower().strip(".:") != repo_slug_words:
+                    joined_para.append(ln)
+        if joined_para:
+            para_txt = " ".join(joined_para[:3])
+            for sent in re.split(r"(?<=[.!?])\s+", para_txt):
+                sent = sent.strip()
+                if len(sent.split()) >= 5 and len(sent) >= 28:
+                    if is_feat:
+                        feature_candidates.append(sent)
+                    elif is_concept:
+                        overview_candidates.append(sent)
+        if bullets_in_sec:
+            if is_feat or not is_concept:
+                feature_candidates.extend(bullets_in_sec[:4])
+            else:
+                overview_candidates.extend(bullets_in_sec[:2])
+
+    clean_desc = re.sub(r"\s+", " ", (repo_desc or "").strip())
+    concept = ""
+    if clean_desc and len(clean_desc.split()) >= 3:
+        concept = _trim_sentence(clean_desc, 120).rstrip(".")
+    elif overview_candidates:
+        concept = _trim_sentence(overview_candidates[0], 120).rstrip(".")
+
+    bullets: list[str] = []
+    if overview_candidates:
+        bullets.append(_trim_sentence(overview_candidates[0], 185))
+    elif clean_desc:
+        bullets.append(_trim_sentence(clean_desc, 185))
+
+    if len(overview_candidates) >= 2 and not feature_candidates:
+        cand2 = _trim_sentence(overview_candidates[1], 185)
+        if cand2 and cand2.lower() != (bullets[0].lower() if bullets else ""):
+            bullets.append(cand2)
+    elif feature_candidates:
+        clean_feats: list[str] = []
+        for f in feature_candidates:
+            fc = re.sub(r"\s+", " ", f).strip(" .•\-–—")
+            if fc and (not bullets or fc.lower() not in bullets[0].lower()):
+                clean_feats.append(fc)
+            if len(clean_feats) >= 2:
+                break
+        if clean_feats:
+            if len(clean_feats) == 1 and len(clean_feats[0].split()) >= 6:
+                feat_line = _trim_sentence(clean_feats[0], 185)
+            else:
+                norm_feats = [
+                    (f[0].lower() + f[1:] if len(f) > 1 and f[0].isupper() and f[1].islower() else f)
+                    for f in clean_feats
+                ]
+                feat_line = _trim_sentence("Key capabilities include " + "; ".join(norm_feats), 185)
+            if feat_line and (not bullets or feat_line.lower() != bullets[0].lower()):
+                bullets.append(feat_line)
+
+    if not bullets and (merged_skills or languages):
+        stack_preview = ", ".join(sorted(merged_skills)[:4] or (languages or [])[:3])
+        title_clean = re.sub(r"[-_]+", " ", repo_name or "Project").strip().title()
+        bullets.append(f"Developed {title_clean} using {stack_preview}.")
+        if not concept:
+            concept = f"{title_clean} built with {stack_preview}"
+
+    return {
+        "concept": concept,
+        "summary_lines": bullets[:2],
+        "skills": sorted(merged_skills),
+        "readme_found": readme_found,
+        "readme_excerpt": re.sub(r"\s+", " ", clean_md).strip()[:1200] if clean_md else "",
+    }
+
+
+def _rank_github_projects(projects: list[dict]) -> list[dict]:
+    return sorted(
+        projects,
+        key=lambda p: (
+            1 if (p.get("stars") or 0) > 0 else 0,
+            1 if (p.get("readme_found") or (p.get("description") or "").strip()) else 0,
+            1 if (p.get("description") or "").strip() else 0,
+            int(p.get("stars") or 0),
+            len(p.get("skills") or []),
+            len(p.get("languages") or []),
+        ),
+        reverse=True,
+    )
+
+
 def _parse_github_repos_html(gh_user: str, html_text: str) -> dict:
     import lxml.html as lh
 
@@ -373,6 +1179,10 @@ def _parse_github_repos_html(gh_user: str, html_text: str) -> dict:
     skill_set = set()
     li_nodes = doc.xpath("//div[@id='user-repositories-list']//li") or doc.xpath("//li[.//a[contains(@itemprop,'codeRepository')]]")
     for li in li_nodes:
+        li_cls = (li.get("class") or "").lower().split()
+        li_txt = (li.text_content() or "").lower()
+        if "fork" in li_cls or "forked from" in li_txt:
+            continue
         links = [a for a in li.xpath(".//a") if "codeRepository" in (a.get("itemprop") or "")]
         if not links:
             continue
@@ -392,30 +1202,35 @@ def _parse_github_repos_html(gh_user: str, html_text: str) -> dict:
         repo_skills = set(find_skills(text_blob))
         if lang:
             repo_skills.update(_LANG_SKILL_MAP.get(lang, []))
-        if not repo_skills and not desc and not lang:
-            continue
+        lang_list = [lang] if lang else []
+        summ = summarize_github_readme(name, "", repo_desc=desc, skills=list(repo_skills), languages=lang_list)
         projects.append({
             "name": name,
             "url": f"https://github.com{href}" if href.startswith("/") else href,
             "description": desc,
-            "skills": sorted(repo_skills),
-            "languages": [lang] if lang else [],
+            "concept": summ["concept"],
+            "summary_lines": summ["summary_lines"],
+            "readme_found": False,
+            "readme_excerpt": "",
+            "skills": summ["skills"],
+            "languages": lang_list,
             "stars": stars,
         })
-        skill_set.update(repo_skills)
-        if len(projects) >= 20:
+        skill_set.update(summ["skills"])
+        if len(projects) >= 40:
             break
 
     return {
         "username": gh_user,
+        "source_only": True,
         "synced_at": datetime.now().isoformat(timespec="seconds"),
         "skills": sorted(skill_set),
-        "projects": projects,
+        "projects": _rank_github_projects(projects),
     }
 
 
 def _sync_github_html(gh_user: str) -> dict:
-    url = f"https://github.com/{urllib.parse.quote(gh_user)}?tab=repositories"
+    url = f"https://github.com/{urllib.parse.quote(gh_user)}?tab=repositories&type=source"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; PingHR/2.0)"})
     try:
         with urllib.request.urlopen(req, timeout=15) as r:
@@ -424,11 +1239,44 @@ def _sync_github_html(gh_user: str) -> dict:
         if he.code == 404:
             raise ValueError(f"GitHub user '{gh_user}' not found.")
         raise
-    return _parse_github_repos_html(gh_user, raw_html)
+    parsed = _parse_github_repos_html(gh_user, raw_html)
+    projects = parsed.get("projects") or []
+    skill_set = set(parsed.get("skills") or [])
+
+    def _enrich_html_repo(p):
+        md = _fetch_github_readme(gh_user, p["name"])
+        if md:
+            summ = summarize_github_readme(
+                p["name"],
+                md,
+                repo_desc=p.get("description", ""),
+                skills=p.get("skills") or [],
+                languages=p.get("languages") or [],
+            )
+            p["concept"] = summ["concept"]
+            p["summary_lines"] = summ["summary_lines"]
+            p["skills"] = summ["skills"]
+            p["readme_found"] = True
+            p["readme_excerpt"] = summ["readme_excerpt"]
+        return p
+
+    if projects:
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            projects = list(pool.map(_enrich_html_repo, projects[:40]))
+        for p in projects:
+            skill_set.update(p.get("skills") or [])
+
+    return {
+        "username": gh_user,
+        "source_only": True,
+        "synced_at": datetime.now().isoformat(timespec="seconds"),
+        "skills": sorted(skill_set),
+        "projects": _rank_github_projects(projects),
+    }
 
 
 def sync_github_profile(github_user: str) -> dict:
-    gh_user = (github_user or "").strip().lstrip("@")
+    gh_user = normalize_github_username(github_user)
     if not gh_user:
         return {"username": "", "synced_at": "", "skills": [], "projects": []}
 
@@ -436,7 +1284,7 @@ def sync_github_profile(github_user: str) -> dict:
     api_headers = {"Authorization": f"Bearer {gh_token}"} if gh_token else {}
     try:
         repos = http_json(
-            f"https://api.github.com/users/{urllib.parse.quote(gh_user)}/repos?per_page=100&sort=updated",
+            f"https://api.github.com/users/{urllib.parse.quote(gh_user)}/repos?type=owner&per_page=100&sort=updated",
             headers=api_headers,
             timeout=15,
         )
@@ -448,9 +1296,10 @@ def sync_github_profile(github_user: str) -> dict:
     except Exception:
         return _sync_github_html(gh_user)
 
-    non_forks = [r for r in repos if not r.get("fork")]
-    forks = [r for r in repos if r.get("fork") and r.get("stargazers_count", 0) >= 0]
-    selected = non_forks if len(non_forks) >= 5 else (non_forks + forks[:5])
+    if not isinstance(repos, list):
+        return _sync_github_html(gh_user)
+
+    selected = [r for r in repos if not r.get("fork")]
 
     projects = []
     skill_set = set()
@@ -492,35 +1341,43 @@ def sync_github_profile(github_user: str) -> dict:
             repo_skills.add("python")
         if "manifest.json" in files and "content.js" in files:
             repo_skills.update(["chrome extension", "javascript"])
-        if not repo_skills and not desc and not primary_lang:
+        default_branch = (r.get("default_branch") or "HEAD").strip()
+        readme_md = _fetch_github_readme(gh_user, name, default_branch=default_branch, api_headers=api_headers)
+        lang_list = list(langs.keys())
+        summ = summarize_github_readme(
+            name,
+            readme_md,
+            repo_desc=desc,
+            skills=list(repo_skills),
+            languages=lang_list,
+        )
+        if not summ["skills"] and not desc and not primary_lang and not summ["readme_found"] and int(r.get("size") or 0) == 0:
             return None
         return {
             "name": name,
             "url": r.get("html_url", f"https://github.com/{gh_user}/{name}"),
             "description": desc,
-            "skills": sorted(repo_skills),
-            "languages": list(langs.keys()),
+            "concept": summ["concept"],
+            "summary_lines": summ["summary_lines"],
+            "readme_found": summ["readme_found"],
+            "readme_excerpt": summ["readme_excerpt"],
+            "skills": summ["skills"],
+            "languages": lang_list,
             "stars": r.get("stargazers_count", 0),
         }
 
-    if gh_token:
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for item in pool.map(_inspect_repo, selected[:20]):
-                if item:
-                    projects.append(item)
-                    skill_set.update(item["skills"])
-    else:
-        for r in selected[:20]:
-            item = _inspect_repo(r)
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for item in pool.map(_inspect_repo, selected[:40]):
             if item:
                 projects.append(item)
                 skill_set.update(item["skills"])
 
     return {
         "username": gh_user,
+        "source_only": True,
         "synced_at": datetime.now().isoformat(timespec="seconds"),
         "skills": sorted(skill_set),
-        "projects": projects,
+        "projects": _rank_github_projects(projects),
     }
 
 

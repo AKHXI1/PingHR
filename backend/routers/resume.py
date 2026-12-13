@@ -12,13 +12,22 @@ from backend.database import db_write_lock, get_db, safe_commit
 from backend.models import JobListing, User, UserJob, UserProfile, UserSecrets
 from backend.security import decrypt_secret, get_current_user
 from backend.services.ats_checker import analyze_resume_ats
-from backend.services.matcher import find_skills, get_profile_skills
+from backend.services.matcher import (
+    extract_github_username_from_profile,
+    find_skills,
+    get_profile_skills,
+    normalize_github_username,
+    sync_github_profile,
+)
 from backend.services.resume_builder import (
+    ai_generate_single_github_project,
+    ai_polish_github_project_summaries,
     ai_tailor_resume,
     draft_to_docx_bytes,
     draft_to_latex,
     draft_to_pdf_bytes,
     draft_to_plain_text,
+    github_projects_to_draft_entries,
     normalize_draft,
     parse_latex_to_draft,
     parse_resume_to_draft,
@@ -82,6 +91,11 @@ def _compute_ats(draft: dict, custom_skills: list[str], jd_text: str = "", raw_b
     plain = draft_to_plain_text(draft).strip()
     if not plain:
         return None
+    if raw_bytes is None and ext == "pdf":
+        try:
+            raw_bytes = draft_to_pdf_bytes(draft)
+        except Exception:
+            raw_bytes = None
     try:
         return analyze_resume_ats(
             resume_text=plain,
@@ -92,6 +106,22 @@ def _compute_ats(draft: dict, custom_skills: list[str], jd_text: str = "", raw_b
         )
     except ValueError:
         return None
+
+
+def _reimport_profile_draft(prof: UserProfile) -> dict:
+    """Re-parse a user's active uploaded `.tex` or standard resume into a draft."""
+    if (prof.resume_filename or "").lower().endswith(".tex"):
+        raw_bytes = b""
+        if prof.resume_path and Path(prof.resume_path).exists():
+            try:
+                raw_bytes = Path(prof.resume_path).read_bytes()
+            except Exception:
+                raw_bytes = b""
+        if not raw_bytes and getattr(prof, "resume_blob", None):
+            raw_bytes = unpack_resume_blob(prof.resume_blob)
+        if raw_bytes:
+            return parse_latex_to_draft(raw_bytes.decode("utf-8", errors="replace"), profile=prof)
+    return parse_resume_to_draft(prof)
 
 
 @router.get("/draft")
@@ -109,7 +139,7 @@ def get_resume_draft(current_user: User = Depends(get_current_user), db: Session
             draft = None
 
     if draft is None:
-        draft = parse_resume_to_draft(prof)
+        draft = _reimport_profile_draft(prof)
 
     ats = _compute_ats(draft, custom_skills)
     return {
@@ -125,20 +155,7 @@ def get_resume_draft(current_user: User = Depends(get_current_user), db: Session
 def reimport_resume_draft(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     prof = _get_or_init_profile(db, current_user)
     custom_skills = json.loads(prof.custom_skills_json or "[]")
-    draft = None
-    if (prof.resume_filename or "").lower().endswith(".tex"):
-        raw_bytes = b""
-        if prof.resume_path and Path(prof.resume_path).exists():
-            try:
-                raw_bytes = Path(prof.resume_path).read_bytes()
-            except Exception:
-                raw_bytes = b""
-        if not raw_bytes and getattr(prof, "resume_blob", None):
-            raw_bytes = unpack_resume_blob(prof.resume_blob)
-        if raw_bytes:
-            draft = parse_latex_to_draft(raw_bytes.decode("utf-8", errors="replace"), profile=prof)
-    if draft is None:
-        draft = parse_resume_to_draft(prof)
+    draft = _reimport_profile_draft(prof)
     ats = _compute_ats(draft, custom_skills)
     return {"ok": True, "draft": draft, "ats": ats}
 
@@ -340,4 +357,117 @@ def tailor_resume(payload: AiTailorIn, current_user: User = Depends(get_current_
         "suggestions": suggestions,
         "ats": ats,
         "matched_job_title": f"{job_title} @ {company}".strip(" @") if job_title else "",
+    }
+
+
+class ResumeGithubProjectsIn(BaseModel):
+    github_user: str = ""
+    refresh: bool = True
+    use_ai: bool = False
+
+
+@router.post("/github-projects")
+def fetch_github_projects_for_resume(
+    payload: ResumeGithubProjectsIn | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Fetch & format a user's GitHub repositories ready to add into Resume Editor Projects."""
+    prof = _get_or_init_profile(db, current_user)
+    req_user = normalize_github_username(payload.github_user if payload else "")
+    gh_user = req_user or extract_github_username_from_profile(prof)
+    if not gh_user:
+        raise HTTPException(status_code=400, detail="Enter your GitHub username or add your GitHub link first.")
+
+    try:
+        cached = json.loads(prof.github_cache_json or "{}")
+    except Exception:
+        cached = {}
+
+    cached_projects = cached.get("projects") if isinstance(cached, dict) else []
+    should_refresh = (
+        (payload.refresh if payload else True)
+        or not isinstance(cached, dict)
+        or not cached_projects
+        or normalize_github_username(cached.get("username", "")).lower() != gh_user.lower()
+    )
+    if should_refresh:
+        try:
+            gh = sync_github_profile(gh_user)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Could not fetch GitHub repos for @{gh_user}: {e}")
+        prof.github_user = gh_user
+        prof.github_cache_json = json.dumps(gh)
+        with db_write_lock:
+            safe_commit(db)
+    else:
+        gh = cached
+
+    formatted = github_projects_to_draft_entries(gh, limit=40)
+    used_engine = "readme_summary"
+    if payload and payload.use_ai and formatted:
+        sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+        formatted, used_engine = ai_polish_github_project_summaries(prof, _secrets_dict(sec), formatted)
+
+    return {
+        "ok": True,
+        "username": gh.get("username") or gh_user,
+        "engine": used_engine,
+        "projects": formatted,
+        "all_skills": get_profile_skills(prof),
+    }
+
+
+class ResumeGithubProjectAiIn(BaseModel):
+    name: str = ""
+    repo_name: str = ""
+    link: str = ""
+    tech: str = ""
+    concept: str = ""
+    readme_excerpt: str = ""
+    bullets: list[str] = []
+
+
+@router.post("/github-project-ai")
+def generate_single_github_project_with_ai(
+    payload: ResumeGithubProjectAiIn,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Generate AI-written project title, tech stack, and resume bullets for a selected GitHub repository."""
+    prof = _get_or_init_profile(db, current_user)
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+
+    item_data = payload.model_dump()
+    # Enrich with cached README/languages metadata if caller omitted them
+    try:
+        cached = json.loads(prof.github_cache_json or "{}")
+    except Exception:
+        cached = {}
+    cached_list = cached.get("projects") if isinstance(cached, dict) else []
+    target_link = (payload.link or "").strip().lower().rstrip("/")
+    target_name = re.sub(r"[^a-z0-9]+", "", (payload.repo_name or payload.name or "").lower())
+    for repo in (cached_list or []):
+        if not isinstance(repo, dict):
+            continue
+        r_link = (repo.get("url") or "").strip().lower().rstrip("/")
+        r_name = re.sub(r"[^a-z0-9]+", "", (repo.get("name") or "").lower())
+        if (target_link and r_link and target_link == r_link) or (target_name and r_name and target_name == r_name):
+            if not item_data.get("repo_name"):
+                item_data["repo_name"] = repo.get("name") or ""
+            if not item_data.get("concept"):
+                item_data["concept"] = repo.get("concept") or repo.get("description") or ""
+            if not item_data.get("readme_excerpt"):
+                item_data["readme_excerpt"] = repo.get("readme_excerpt") or ""
+            item_data["languages"] = repo.get("languages") or []
+            item_data["skills"] = repo.get("skills") or []
+            if not item_data.get("bullets") and repo.get("summary_lines"):
+                item_data["bullets"] = repo.get("summary_lines") or []
+            break
+
+    result = ai_generate_single_github_project(prof, _secrets_dict(sec), item_data)
+    return {
+        "ok": True,
+        "project": result,
+        "engine": result.get("engine", "readme_summary"),
     }

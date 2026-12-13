@@ -28,7 +28,9 @@ export default function App() {
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [jobIntent, setJobIntent] = useState({ jobId: null, statusFilter: null })
   const [feedbackCatIntent, setFeedbackCatIntent] = useState(null)
-  const [atsScore, setAtsScore] = useState(null)
+  const [atsFileScore, setAtsFileScore] = useState(null)
+  const [editorScore, setEditorScore] = useState(null)
+  const seededScoresRef = useRef(false)
   const [light, setLight] = useState(() => localStorage.getItem('jobpilot_theme') === 'light')
   const [banner, setBanner] = useState(null)
   const [guideOpen, setGuideOpen] = useState(false)
@@ -60,7 +62,22 @@ export default function App() {
   }
 
   async function loadAll() {
-    await Promise.all([loadProfile(), loadJobs()])
+    const [p] = await Promise.all([loadProfile(), loadJobs()])
+    if (!seededScoresRef.current && (p?.resume_text || '').trim()) {
+      seededScoresRef.current = true
+      const fd = new FormData()
+      fd.append('include_ai', 'false')
+      apiFetch('/api/ats/analyze', { method: 'POST', body: fd })
+        .then((res) => {
+          if (res?.report?.overall_score !== undefined) setAtsFileScore(res.report.overall_score)
+        })
+        .catch(() => {})
+      apiFetch('/api/resume/draft')
+        .then((res) => {
+          if (res?.ats?.overall_score !== undefined) setEditorScore(res.ats.overall_score)
+        })
+        .catch(() => {})
+    }
   }
 
   const lastRefreshRef = useRef(0)
@@ -91,9 +108,10 @@ export default function App() {
   const appliedTotal = Number(jobsData?.stats?.applied_total ?? 0)
   const bouncedTotal = Number(jobsData?.stats?.bounced ?? 0)
   const prevAppliedRef = useRef(0)
+  const watchUnsupportedRef = useRef(false)
 
   async function checkInboxIncrementalQuiet() {
-    if (!imapReady || document.visibilityState !== 'visible') return
+    if (!imapReady || watchUnsupportedRef.current || document.visibilityState !== 'visible') return
     try {
       const res = await apiFetch('/api/outreach/watch-replies', { method: 'POST' })
       if (res && !res.skipped && !res.throttled && (res.new_replies > 0 || res.bounces > 0 || res.matched > 0)) {
@@ -106,7 +124,10 @@ export default function App() {
           notify(summary, res.bounces > 0 && !res.new_replies ? 'warn' : 'ok')
         }
       }
-    } catch {
+    } catch (e) {
+      if (e?.status === 404 || e?.status === 405) {
+        watchUnsupportedRef.current = true
+      }
       // ignore transient background reply watch errors
     }
   }
@@ -158,6 +179,9 @@ export default function App() {
   async function handleLogout() {
     setMobileMenuOpen(false)
     await apiFetch('/api/auth/logout', { method: 'POST' })
+    seededScoresRef.current = false
+    setAtsFileScore(null)
+    setEditorScore(null)
     setUser(null)
     setProfile(null)
     setJobsData({ jobs: [], stats: {}, regions: [], roles: [] })
@@ -206,8 +230,8 @@ export default function App() {
     { id: 'manual_apply', label: 'Manual Apply Jobs', icon: ExternalLink, badge: manualApplyCount },
     { id: 'pipeline', label: 'Pipeline', icon: Kanban, badge: stats.applied_total ?? 0 },
     { id: 'autopilot', label: 'Autopilot & Radar', icon: Activity, badge: isPremium ? (stats.autopilot_running ? 'ON' : 'OFF') : 'PRO' },
-    { id: 'ats', label: 'Resume ATS Check', icon: FileCheck2, badge: atsScore !== null ? `${atsScore}%` : 'Check' },
-    { id: 'resume_editor', label: 'Resume Editor', icon: FilePenLine, badge: atsScore !== null ? `${atsScore}%` : 'Edit' },
+    { id: 'ats', label: 'Resume ATS Check', icon: FileCheck2, badge: atsFileScore !== null ? `${atsFileScore}%` : 'Check' },
+    { id: 'resume_editor', label: 'Resume Editor', icon: FilePenLine, badge: editorScore !== null ? `${editorScore}%` : 'Edit' },
     { id: 'feedback', label: 'Feedback', icon: MessageSquareHeart },
     { id: 'profile', label: 'Profile & Resume', icon: UserCheck, badge: skillsCount },
     { id: 'settings', label: 'Settings & Keys', icon: Settings },
@@ -490,7 +514,7 @@ export default function App() {
             onRequestPremium={requestPremium}
             onReloadAll={loadAll}
             onNotify={notify}
-            onScoreChange={setAtsScore}
+            onScoreChange={setAtsFileScore}
           />
         )}
         {tab === 'resume_editor' && (
@@ -499,7 +523,11 @@ export default function App() {
             jobs={jobsData.jobs}
             onReloadAll={loadAll}
             onNotify={notify}
-            onScoreChange={setAtsScore}
+            onScoreChange={setEditorScore}
+            onPublishedScore={(s) => {
+              setEditorScore(s)
+              if (s !== null && s !== undefined) setAtsFileScore(s)
+            }}
           />
         )}
         {tab === 'feedback' && (

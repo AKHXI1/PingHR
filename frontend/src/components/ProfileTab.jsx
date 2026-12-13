@@ -356,7 +356,7 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
           <div className="github-sync-row">
             <input
               className="input github-sync-input"
-              placeholder="GitHub username"
+              placeholder="GitHub username or URL"
               value={githubUser}
               onChange={(e) => setGithubUser(e.target.value)}
             />

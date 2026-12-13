@@ -8,22 +8,33 @@ from typing import Any
 
 from backend.models import UserProfile
 from backend.services.ats_checker import _extract_jd_keywords, analyze_resume_ats
-from backend.services.matcher import find_skills, get_profile_skills, latex_to_plain_text, read_latex_args
+from backend.services.matcher import (
+    expand_latex_macros,
+    extract_latex_macros,
+    find_skills,
+    get_profile_skills,
+    latex_to_plain_text,
+    read_latex_args,
+    read_latex_bracket_opt,
+    read_latex_group,
+    strip_latex_comments,
+    unescape_latex_url,
+)
 
 VALID_TEMPLATES = ("modern", "classic", "minimal", "latex")
 DEFAULT_ACCENT = "#1e3a8a"
 
 _SECTION_HEADERS = {
     "summary": re.compile(
-        r"^(?:professional\s+summary|executive\s+summary|summary|profile|about\s+me|objective|career\s+objective)$",
+        r"^(?:professional\s+summary|executive\s+summary|career\s+summary|summary|profile|about\s+me|objective|career\s+objective)$",
         re.I,
     ),
     "skills": re.compile(
-        r"^(?:technical\s+skills|core\s+skills|skills|technologies|tech\s+stack|skills\s*&\s*tools|competencies|key\s+skills)$",
+        r"^(?:technical\s+skills|core\s+skills|skills|technologies|tech\s+stack|skills\s*&\s*tools|skills\s*&\s*expertise|competencies|core\s+competencies|key\s+skills|programming\s+languages)$",
         re.I,
     ),
     "experience": re.compile(
-        r"^(?:work\s+experience|professional\s+experience|experience|employment\s+history|employment|internships?|career\s+history)$",
+        r"^(?:work\s+experience|professional\s+experience|relevant\s+experience|industry\s+experience|experience|employment\s+history|employment|work\s+history|internships?|career\s+history)$",
         re.I,
     ),
     "projects": re.compile(
@@ -31,21 +42,21 @@ _SECTION_HEADERS = {
         re.I,
     ),
     "leadership": re.compile(
-        r"^(?:leadership(?:\s*&\s*community(?:\s+involvement)?)?|community\s+involvement|extracurricular(?:\s+activities)?|volunteering(?:\s+experience)?|activities(?:\s*&\s*leadership)?)$",
+        r"^(?:leadership(?:\s*&\s*community(?:\s+involvement)?)?|community\s+involvement|extracurricular(?:\s+activities)?|co-?curricular(?:\s+activities)?|positions?\s+of\s+responsibility|volunteering(?:\s+experience)?|activities(?:\s*&\s*leadership)?)$",
         re.I,
     ),
     "education": re.compile(
-        r"^(?:education|academic\s+background|academics|qualifications?|education\s*&\s*training)$",
+        r"^(?:education|academic\s+background|academic\s+qualifications?|academics|qualifications?|education\s*&\s*training)$",
         re.I,
     ),
     "certifications": re.compile(
-        r"^(?:certifications?|licenses?\s*&\s*certifications?|awards?\s*&\s*certifications?|achievements?|honors?|courses?)$",
+        r"^(?:certifications?|licenses?\s*&\s*certifications?|awards?\s*&\s*certifications?|honors?\s*&\s*awards?|awards?\s*&\s*honors?|achievements?|awards?|honors?|courses?|publications?)$",
         re.I,
     ),
 }
 
 _DATE_RANGE_RE = re.compile(
-    r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{4}|\d{1,2}/\d{4}|\b(?:19|20)\d{2})\s*(?:[-–—to]+)\s*((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?\s+\d{4}|\d{1,2}/\d{4}|\b(?:19|20)\d{2}|Present|Current|Now)",
+    r"((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4}|\d{1,2}/\d{4}|\b(?:19|20)\d{2})\s*(?:[-–—]+|\bto\b)\s*((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4}|\d{1,2}/\d{4}|\b(?:19|20)\d{2}|Present|Current|Now|Ongoing)",
     re.I,
 )
 
@@ -71,11 +82,26 @@ def _clean_str(val: Any, max_len: int = 2000) -> str:
     return str(val).strip()[:max_len]
 
 
+_MONTH_CAP_RE = re.compile(
+    r"\b(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec|present|current|ongoing)\b",
+    re.I,
+)
+
+
+def _capitalize_months(val: str) -> str:
+    if not val:
+        return ""
+    return _MONTH_CAP_RE.sub(lambda m: m.group(1).capitalize(), val)
+
+
 def _clean_hex_color(color: Any) -> str:
     s = _clean_str(color, 16)
     if re.fullmatch(r"#[0-9a-fA-F]{6}", s):
         return s.lower()
     return DEFAULT_ACCENT
+
+
+_LEADERSHIP_TECH_RE = re.compile(r"^(?:leadership\s*&\s*community|.*\s*·\s*leadership)$", re.I)
 
 
 def normalize_draft(raw: dict | None) -> dict:
@@ -134,12 +160,16 @@ def normalize_draft(raw: dict | None) -> dict:
             "role": _clean_str(item.get("role"), 160),
             "company": _clean_str(item.get("company"), 160),
             "location": _clean_str(item.get("location"), 120),
-            "start": _clean_str(item.get("start"), 50),
-            "end": _clean_str(item.get("end"), 50),
+            "start": _capitalize_months(_clean_str(item.get("start"), 50)),
+            "end": _capitalize_months(_clean_str(item.get("end"), 50)),
             "bullets": bullets[:15],
         })
 
     projects_out = []
+    seen_exp_keys = {
+        (e.get("role", "").lower(), e.get("company", "").lower())
+        for e in experience_out
+    }
     for item in (data.get("projects") or []):
         if not isinstance(item, dict):
             continue
@@ -148,9 +178,28 @@ def normalize_draft(raw: dict | None) -> dict:
             bullets = [_BULLET_PREFIX_RE.sub("", b.strip()) for b in raw_bullets.splitlines() if b.strip()]
         else:
             bullets = [_BULLET_PREFIX_RE.sub("", _clean_str(b, 600)) for b in raw_bullets if _clean_str(b, 600)]
+        proj_name = _clean_str(item.get("name"), 160)
+        proj_tech = _clean_str(item.get("tech"), 220)
+        if _LEADERSHIP_TECH_RE.match(proj_tech):
+            comp_name = re.sub(r"\s*·\s*Leadership$", "", proj_tech, flags=re.I).strip()
+            if not comp_name or comp_name.lower() == "leadership & community":
+                comp_name = "College Leadership"
+            role_name = proj_name or "Leadership Role"
+            exp_key = (role_name.lower(), comp_name.lower())
+            if exp_key not in seen_exp_keys:
+                seen_exp_keys.add(exp_key)
+                experience_out.append({
+                    "role": role_name,
+                    "company": comp_name,
+                    "location": "",
+                    "start": "",
+                    "end": "",
+                    "bullets": bullets[:15],
+                })
+            continue
         projects_out.append({
-            "name": _clean_str(item.get("name"), 160),
-            "tech": _clean_str(item.get("tech"), 220),
+            "name": proj_name,
+            "tech": proj_tech,
             "link": _clean_str(item.get("link"), 300),
             "bullets": bullets[:12],
         })
@@ -163,7 +212,7 @@ def normalize_draft(raw: dict | None) -> dict:
             "degree": _clean_str(item.get("degree"), 200),
             "school": _clean_str(item.get("school"), 200),
             "location": _clean_str(item.get("location"), 120),
-            "dates": _clean_str(item.get("dates"), 60),
+            "dates": _capitalize_months(_clean_str(item.get("dates"), 60)),
             "details": _clean_str(item.get("details"), 400),
         })
 
@@ -189,6 +238,106 @@ def normalize_draft(raw: dict | None) -> dict:
         "education": education_out[:8],
         "certifications": certs_out[:15],
     }
+
+
+_REPO_ACRONYMS = {"ai", "api", "apis", "ml", "ui", "ux", "erp", "sql", "cli", "pdf", "ats", "pos", "llm", "nlp", "ocr", "crm", "iot"}
+
+
+def _format_repo_title(raw_name: str) -> str:
+    name = (raw_name or "").strip()
+    if not name:
+        return ""
+    if " " not in name and ("-" in name or "_" in name):
+        parts = [p for p in re.split(r"[-_]+", name) if p]
+        out = []
+        for p in parts:
+            if p.lower() in _REPO_ACRONYMS:
+                out.append(p.upper() if p.lower() != "apis" else "APIs")
+            elif p.isupper() or any(c.isupper() for c in p[1:]):
+                out.append(p)
+            else:
+                out.append(p.capitalize())
+        return " ".join(out)
+    return name
+
+
+_TECH_DISPLAY_MAP = {
+    "python": "Python", "javascript": "JavaScript", "typescript": "TypeScript",
+    "html": "HTML", "css": "CSS", "scss": "SCSS", "sql": "SQL",
+    "node.js": "Node.js", "react": "React", "next.js": "Next.js",
+    "fastapi": "FastAPI", "django": "Django", "flask": "Flask",
+    "express": "Express", "postgresql": "PostgreSQL", "mongodb": "MongoDB",
+    "tensorflow": "TensorFlow", "pytorch": "PyTorch", "docker": "Docker",
+    "kubernetes": "Kubernetes", "machine learning": "Machine Learning",
+    "computer vision": "Computer Vision", "chrome extension": "Chrome Extension",
+    "handlebars": "Handlebars", "tailwind": "Tailwind CSS", "git": "Git",
+}
+
+
+def github_projects_to_draft_entries(gh_data: dict | None, limit: int = 40) -> list[dict]:
+    """Convert cached/synced GitHub repositories into clean ResumeDraft project items."""
+    if not isinstance(gh_data, dict):
+        return []
+    entries: list[dict] = []
+    for repo in (gh_data.get("projects") or [])[:limit]:
+        if not isinstance(repo, dict) or repo.get("fork"):
+            continue
+        raw_name = (repo.get("name") or "").strip()
+        if not raw_name:
+            continue
+        display_name = _format_repo_title(raw_name)
+        seen_tech: set[str] = set()
+        tech_list: list[str] = []
+        primary_lang = [repo.get("language")] if repo.get("language") else []
+        for tok in list(repo.get("languages") or []) + primary_lang + list(repo.get("skills") or []):
+            t_raw = str(tok or "").strip()
+            if not t_raw:
+                continue
+            disp = _TECH_DISPLAY_MAP.get(t_raw.lower(), t_raw if any(c.isupper() for c in t_raw) else t_raw.title())
+            key = disp.lower()
+            if key not in seen_tech:
+                seen_tech.add(key)
+                tech_list.append(disp)
+        tech_str = ", ".join(tech_list[:6])
+
+        raw_summary_lines = [
+            re.sub(r"\s+", " ", str(ln or "").strip())
+            for ln in (repo.get("summary_lines") or [])
+            if str(ln or "").strip()
+        ]
+        desc = re.sub(r"\s+", " ", (repo.get("description") or "").strip())
+        bullets: list[str] = []
+        for ln in raw_summary_lines[:2]:
+            b = ln[0].upper() + ln[1:] if len(ln) > 1 else ln.upper()
+            if not b.endswith((".", "!", "?")):
+                b += "."
+            if b not in bullets:
+                bullets.append(b)
+        if not bullets and desc:
+            b = desc[0].upper() + desc[1:] if len(desc) > 1 else desc.upper()
+            if not b.endswith((".", "!", "?")):
+                b += "."
+            bullets.append(b)
+        if not bullets and tech_str:
+            bullets.append(f"Built {display_name} using {tech_str}.")
+
+        concept = re.sub(r"\s+", " ", (repo.get("concept") or desc or "").strip())
+        if not concept and bullets:
+            concept = bullets[0]
+
+        entries.append({
+            "name": display_name,
+            "repo_name": raw_name,
+            "concept": concept[:180],
+            "tech": tech_str,
+            "link": (repo.get("url") or "").strip(),
+            "bullets": bullets[:2],
+            "stars": int(repo.get("stars") or 0),
+            "language": (repo.get("language") or "").strip(),
+            "readme_found": bool(repo.get("readme_found")),
+            "readme_excerpt": (repo.get("readme_excerpt") or "").strip()[:600],
+        })
+    return entries
 
 
 def _match_section_heading(line: str) -> str | None:
@@ -366,7 +515,11 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
                 _, _, st, en = _split_role_company(ln)
                 if st or en:
                     cur_exp["start"], cur_exp["end"] = st, en
-                cur_exp["company"] = _DATE_RANGE_RE.sub("", ln).strip(" |,-–—")
+                comp_raw = _DATE_RANGE_RE.sub("", ln).strip(" |,-–—")
+                comp_parts = [p.strip() for p in re.split(r"\s*[|—]\s*", comp_raw, maxsplit=1) if p.strip()]
+                cur_exp["company"] = comp_parts[0] if comp_parts else comp_raw
+                if len(comp_parts) > 1 and not cur_exp["location"]:
+                    cur_exp["location"] = comp_parts[1]
             else:
                 cur_exp["bullets"].append(ln)
 
@@ -412,7 +565,7 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             })
     experience = real_experience
 
-    # Keep Leadership / Community Involvement entries as projects/extracurriculars rather than leaking into Education
+    # College Leadership / Community Involvement entries belong under Experience, never under Projects
     if sections["leadership"]:
         cur_lead: dict | None = None
         for ln in _unwrap_bullet_lines(sections["leadership"]):
@@ -420,15 +573,32 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
             if is_bullet:
                 btxt = _BULLET_PREFIX_RE.sub("", ln).strip()
                 if cur_lead is None:
-                    cur_lead = {"name": "Leadership Activity", "tech": "Leadership & Community", "link": "", "bullets": []}
-                    projects.append(cur_lead)
+                    cur_lead = {
+                        "role": "Leadership Role",
+                        "company": "College Leadership",
+                        "location": "",
+                        "start": "",
+                        "end": "",
+                        "bullets": [],
+                    }
+                    experience.append(cur_lead)
                 if btxt:
                     cur_lead["bullets"].append(btxt)
             elif cur_lead is None or (len(cur_lead["bullets"]) > 0 and len(ln) < 95 and not ln.endswith(".")):
-                cur_lead = {"name": ln, "tech": "Leadership & Community", "link": "", "bullets": []}
-                projects.append(cur_lead)
-            elif cur_lead["tech"] == "Leadership & Community" and len(ln) < 90 and not ln.endswith("."):
-                cur_lead["tech"] = f"{ln} · Leadership"
+                parts = [p.strip() for p in re.split(r"\s*[|–—]\s*", ln, maxsplit=1) if p.strip()]
+                role_v = parts[0] if parts else ln
+                comp_v = parts[1] if len(parts) > 1 else "College Leadership"
+                cur_lead = {
+                    "role": role_v,
+                    "company": comp_v,
+                    "location": "",
+                    "start": "",
+                    "end": "",
+                    "bullets": [],
+                }
+                experience.append(cur_lead)
+            elif cur_lead["company"] == "College Leadership" and len(ln) < 90 and not ln.endswith("."):
+                cur_lead["company"] = ln
             else:
                 cur_lead["bullets"].append(ln)
 
@@ -436,14 +606,13 @@ def parse_resume_to_draft(profile: UserProfile) -> dict:
     if not projects:
         try:
             gh = json.loads(getattr(profile, "github_cache_json", "{}") or "{}")
-            for repo in (gh.get("projects") or [])[:3]:
-                if repo.get("name"):
-                    projects.append({
-                        "name": repo.get("name", ""),
-                        "tech": ", ".join((repo.get("skills") or [])[:5]),
-                        "link": repo.get("url", ""),
-                        "bullets": [repo.get("description")] if repo.get("description") else [],
-                    })
+            for pr in github_projects_to_draft_entries(gh, limit=3):
+                projects.append({
+                    "name": pr["name"],
+                    "tech": pr["tech"],
+                    "link": pr["link"],
+                    "bullets": pr["bullets"],
+                })
         except Exception:
             pass
 
@@ -699,6 +868,59 @@ def draft_to_latex(draft: dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+_ROLE_HINT_RE = re.compile(
+    r"\b(?:developer|engineer|intern|trainee|architect|analyst|designer|scientist|manager|lead|specialist|consultant|administrator|programmer|coordinator|associate|fellow|assistant|researcher|head|director|officer|founder|freelancer|technician|devops|sre|qa)\b",
+    re.I,
+)
+_COMPANY_HINT_RE = re.compile(
+    r"\b(?:inc\.?|ltd\.?|llc|llp|pvt\.?|corp\.?|corporation|technologies|technology|solutions|systems|services|studio|studios|labs|group|enterprises|holdings|university|college|institute|school|freelance|agency|partners|ventures|consulting)\b",
+    re.I,
+)
+_DEGREE_HINT_RE = re.compile(
+    r"\b(?:b\.?tech|m\.?tech|b\.?e\.?|m\.?e\.?|b\.?s\.?|m\.?s\.?|b\.?sc\.?|m\.?sc\.?|b\.?c\.?a|m\.?c\.?a|b\.?b\.?a|m\.?b\.?a|bachelor|master|ph\.?d|doctorate|diploma|associate|degree|higher\s+secondary|secondary\s+school|class\s*x+|high\s+school|sslc|hsc|puc)\b",
+    re.I,
+)
+_SCHOOL_HINT_RE = re.compile(
+    r"\b(?:university|college|institute|school|academy|polytechnic|iit|nit|iiit|bits)\b",
+    re.I,
+)
+_SINGLE_DATE_RE = re.compile(
+    r"^(?:(?:expected\s+)?(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)[a-z]*\.?,?\s+\d{4}|(?:19|20)\d{2}|Present|Current|Ongoing)$",
+    re.I,
+)
+_PHONE_RE = re.compile(
+    r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\d{4,5}[\s.-]?\d{5,6})"
+)
+_LINK_RE = re.compile(
+    r"(?:https?://[^\s,;|)>\]}]+|(?:www\.)?(?:github\.com|linkedin\.com/in|gitlab\.com)/[^\s,;|)>\]}]+)",
+    re.I,
+)
+
+
+def _canon_url_key(url: str) -> str:
+    s = (url or "").strip().lower()
+    s = re.sub(r"^https?://", "", s)
+    s = re.sub(r"^www\.", "", s)
+    return s.rstrip("/")
+
+
+def _normalize_link_url(raw_url: str) -> str:
+    s = unescape_latex_url(raw_url).rstrip(".,;)")
+    if s and not re.match(r"^(?:https?://|mailto:)", s, re.I):
+        s = f"https://{s}"
+    return s
+
+
+def _add_unique_link(links: list[str], seen_keys: set[str], raw_url: str) -> None:
+    norm = _normalize_link_url(raw_url)
+    if not norm or norm.lower().startswith("mailto:"):
+        return
+    key = _canon_url_key(norm)
+    if key and key not in seen_keys:
+        seen_keys.add(key)
+        links.append(norm)
+
+
 def _extract_macro_calls(src: str, macro_name: str, argc: int) -> list[tuple[int, int, list[str]]]:
     """Find every `\\macro_name{arg1}...{argc}` occurrence returning `(start, end, raw_args)`."""
     hits: list[tuple[int, int, list[str]]] = []
@@ -722,10 +944,21 @@ def _extract_bullets_between(chunk: str) -> list[str]:
     items = _extract_macro_calls(chunk, "resumeItem", 1) + _extract_macro_calls(chunk, "resumeSubItem", 1)
     if items:
         items.sort(key=lambda x: x[0])
-        return [latex_to_plain_text(args[0]) for _, _, args in items if latex_to_plain_text(args[0])]
+        out: list[str] = []
+        for _, _, args in items:
+            txt = re.sub(r"\s+", " ", latex_to_plain_text(args[0])).strip()
+            if txt:
+                out.append(txt)
+        return out
+
     bullets: list[str] = []
     for part in re.split(r"\\item\b", chunk)[1:]:
-        cleaned = latex_to_plain_text(part.split("\\resumeItemListEnd", 1)[0].split("\\end{itemize}", 1)[0])
+        opt = read_latex_bracket_opt(part, 0)
+        if opt:
+            part = part[opt[1]:]
+        part = re.split(r"\\resumeItemListEnd|\\end\{(?:itemize|enumerate)\}", part, maxsplit=1)[0]
+        cleaned = re.sub(r"\s+", " ", latex_to_plain_text(part)).strip()
+        cleaned = _BULLET_PREFIX_RE.sub("", cleaned).strip()
         if cleaned:
             bullets.append(cleaned)
     return bullets
@@ -733,91 +966,610 @@ def _extract_bullets_between(chunk: str) -> list[str]:
 
 def _split_latex_dates(s: str) -> tuple[str, str]:
     clean = latex_to_plain_text(s).replace("--", "–")
-    parts = [p.strip() for p in re.split(r"\s*(?:–|—|-|to)\s*", clean, maxsplit=1) if p.strip()]
+    parts = [p.strip() for p in re.split(r"\s*(?:–|—|-|\bto\b)\s*", clean, maxsplit=1) if p.strip()]
     if len(parts) == 2:
         return parts[0], parts[1]
     return clean, ""
 
 
-def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) -> dict:
-    """Reverse-engineer Overleaf LaTeX `.tex` source into a structured `ResumeDraft` with `template='latex'`."""
-    raw = (tex_source or "").replace("\r\n", "\n")
-    no_comments = re.sub(r"(?<!\\)%[^\n]*", "", raw)
-    m_doc = re.search(r"\\begin\{document\}(.*?)(?:\\end\{document\}|\Z)", no_comments, re.S)
-    body = m_doc.group(1) if m_doc else no_comments
-
-    sec_pat = re.compile(r"\\section\*?\s*")
-    sec_markers: list[tuple[int, int, str]] = []
+def _find_latex_sections(body: str) -> list[tuple[int, int, str]]:
+    """Locate `\\section`, `\\cvsection`, `\\resheading`, and `\\begin{rSection}` boundaries."""
+    markers: list[tuple[int, int, str]] = []
+    sec_pat = re.compile(r"\\(?:section|cvsection|resheading|sectiontitle)\*?\s*")
     pos = 0
     while True:
         m = sec_pat.search(body, pos)
         if not m:
             break
-        args = read_latex_args(body, m.end(), 1)
+        cur = m.end()
+        opt = read_latex_bracket_opt(body, cur)
+        if opt and "\n" not in opt[0]:
+            cur = opt[1]
+        args = read_latex_args(body, cur, 1)
         if args:
             title = latex_to_plain_text(args[0][0])
-            sec_markers.append((m.start(), args[1], title))
+            markers.append((m.start(), args[1], title))
             pos = args[1]
         else:
             pos = m.end()
 
-    header_tex = body[: sec_markers[0][0]] if sec_markers else body
-    raw_sections: dict[str, str] = {}
-    for idx, (_, content_start, title) in enumerate(sec_markers):
-        content_end = sec_markers[idx + 1][0] if idx + 1 < len(sec_markers) else len(body)
-        canon = _match_section_heading(title) or title.lower().strip()
-        raw_sections[canon] = body[content_start:content_end]
+    rsec_pat = re.compile(r"\\begin\s*\{rSection\}")
+    pos = 0
+    while True:
+        m = rsec_pat.search(body, pos)
+        if not m:
+            break
+        args = read_latex_args(body, m.end(), 1)
+        if args:
+            title = latex_to_plain_text(args[0][0])
+            markers.append((m.start(), args[1], title))
+            pos = args[1]
+        else:
+            pos = m.end()
 
+    markers.sort(key=lambda x: x[0])
+    deduped: list[tuple[int, int, str]] = []
+    for item in markers:
+        if not deduped or item[0] >= deduped[-1][1]:
+            deduped.append(item)
+    return deduped
+
+
+def _find_top_level_latex_lists(src: str) -> list[tuple[int, int, int, int, str]]:
+    """Return `(start, inner_start, inner_end, end, opt_str)` for depth-0 `itemize`/`enumerate` blocks."""
+    tok_pat = re.compile(r"\\(begin|end)\s*\{(itemize|enumerate)\}")
+    results: list[tuple[int, int, int, int, str]] = []
+    depth = 0
+    cur_start = -1
+    cur_inner_start = -1
+    cur_opt = ""
+    pos = 0
+    n = len(src)
+
+    while pos < n:
+        m = tok_pat.search(src, pos)
+        if not m:
+            break
+        kind = m.group(1)
+        after = m.end()
+        if kind == "begin":
+            opt_str = ""
+            opt = read_latex_bracket_opt(src, after)
+            if opt:
+                opt_str = opt[0]
+                after = opt[1]
+            if depth == 0:
+                cur_start = m.start()
+                cur_inner_start = after
+                cur_opt = opt_str
+            depth += 1
+            pos = after
+        else:
+            if depth > 0:
+                depth -= 1
+                if depth == 0 and cur_start != -1:
+                    results.append((cur_start, cur_inner_start, m.start(), after, cur_opt))
+                    cur_start = -1
+            pos = after
+    return results
+
+
+def _split_depth0_items(inner: str) -> list[str]:
+    """Split a list body at `\\item` tokens occurring at nesting depth 0."""
+    tok_pat = re.compile(r"\\(begin|end)\s*\{(itemize|enumerate)\}|(\\item\b)")
+    depth = 0
+    splits: list[int] = []
+    ends: list[int] = []
+    pos = 0
+    n = len(inner)
+
+    while pos < n:
+        m = tok_pat.search(inner, pos)
+        if not m:
+            break
+        if m.group(1) == "begin":
+            depth += 1
+            after = m.end()
+            opt = read_latex_bracket_opt(inner, after)
+            pos = opt[1] if opt else after
+        elif m.group(1) == "end":
+            if depth > 0:
+                depth -= 1
+            pos = m.end()
+        else:
+            if depth == 0:
+                after = m.end()
+                opt = read_latex_bracket_opt(inner, after)
+                splits.append(m.start())
+                ends.append(opt[1] if opt else after)
+                pos = opt[1] if opt else after
+            else:
+                pos = m.end()
+
+    if not splits:
+        return []
+    slices: list[str] = []
+    for idx, content_start in enumerate(ends):
+        content_end = splits[idx + 1] if idx + 1 < len(splits) else len(inner)
+        chunk = inner[content_start:content_end]
+        if chunk.strip():
+            slices.append(chunk)
+    return slices
+
+
+def _split_header_subblocks(before: str) -> list[str]:
+    """Split a pre-list chunk into separate entry headers when it holds multiple distinct entries."""
+    txt = (before or "").strip()
+    if not txt:
+        return []
+    tab_starts = [m.start() for m in re.finditer(r"\\begin\s*\{tabular[*xXy]?\}", txt)]
+    if len(tab_starts) >= 2:
+        blocks = [txt[tab_starts[i]:(tab_starts[i + 1] if i + 1 < len(tab_starts) else len(txt))].strip() for i in range(len(tab_starts))]
+        prefix = txt[:tab_starts[0]].strip()
+        if prefix and latex_to_plain_text(prefix):
+            blocks.insert(0, prefix)
+        return [b for b in blocks if latex_to_plain_text(b)]
+
+    paras = [p.strip() for p in re.split(r"\n\s*\n", txt) if p.strip() and latex_to_plain_text(p)]
+    if len(paras) >= 2:
+        entry_like = sum(
+            1 for p in paras
+            if _DATE_RANGE_RE.search(latex_to_plain_text(p)) or "\\textbf" in p or "\\begin{tabular" in p
+        )
+        if entry_like >= 2:
+            return paras
+    return [txt] if latex_to_plain_text(txt) else []
+
+
+def _extract_latex_entries_and_bullets(sec_tex: str) -> list[tuple[str, list[str]]]:
+    """Extract `(header_tex, bullets)` entry pairs from any standard Overleaf section body."""
+    entries: list[tuple[str, list[str]]] = []
+    lists = _find_top_level_latex_lists(sec_tex)
+    if not lists:
+        for blk in _split_header_subblocks(sec_tex):
+            if "\\resumeItem" in blk:
+                first_item = blk.find("\\resumeItem")
+                entries.append((blk[:first_item].strip(), _extract_bullets_between(blk[first_item:])))
+            else:
+                entries.append((blk, []))
+        return entries
+
+    pos = 0
+    for l_start, i_start, i_end, l_end, opt_str in lists:
+        before = sec_tex[pos:l_start]
+        inner = sec_tex[i_start:i_end]
+        nested = _find_top_level_latex_lists(inner)
+        has_empty_label = bool(re.search(r"label\s*=\s*(?:\{\s*\}|\s*(?:,|\]|$))", opt_str or ""))
+        is_outer = has_empty_label or bool(nested)
+
+        if is_outer:
+            for blk in _split_header_subblocks(before):
+                entries.append((blk, []))
+            item_slices = _split_depth0_items(inner)
+            if item_slices:
+                for it_tex in item_slices:
+                    it_nested = _find_top_level_latex_lists(it_tex)
+                    if it_nested:
+                        bullets: list[str] = []
+                        hdr_parts: list[str] = []
+                        it_pos = 0
+                        for nl_s, _, _, nl_e, _ in it_nested:
+                            hdr_parts.append(it_tex[it_pos:nl_s])
+                            bullets.extend(_extract_bullets_between(it_tex[nl_s:nl_e]))
+                            it_pos = nl_e
+                        hdr_parts.append(it_tex[it_pos:])
+                        hdr_tex = "\n".join(p for p in hdr_parts if p.strip())
+                    else:
+                        hdr_tex = it_tex
+                        bullets = _extract_bullets_between(it_tex) if "\\resumeItem" in it_tex else []
+                    if latex_to_plain_text(hdr_tex) or bullets:
+                        entries.append((hdr_tex, bullets))
+            else:
+                entries.extend(_extract_latex_entries_and_bullets(inner))
+        else:
+            bullets = _extract_bullets_between(sec_tex[l_start:l_end])
+            blocks = _split_header_subblocks(before)
+            if blocks:
+                for blk in blocks[:-1]:
+                    entries.append((blk, []))
+                entries.append((blocks[-1], bullets))
+            elif entries and not entries[-1][1]:
+                entries[-1] = (entries[-1][0], bullets)
+            elif bullets:
+                entries.append(("", bullets))
+        pos = l_end
+
+    tail = sec_tex[pos:]
+    for blk in _split_header_subblocks(tail):
+        entries.append((blk, []))
+    return entries
+
+
+def _strip_dates_from_lines(lines: list[str]) -> tuple[list[str], str, str]:
+    """Extract `(cleaned_lines, start, end)` across 1+ header lines."""
+    start, end = "", ""
+    cleaned: list[str] = []
+    for ln in lines:
+        ln_clean = _BULLET_PREFIX_RE.sub("", ln).strip()
+        if not ln_clean:
+            continue
+        m = _DATE_RANGE_RE.search(ln_clean)
+        if m and not (start or end):
+            start, end = m.group(1).strip(), m.group(2).strip()
+            ln_clean = (ln_clean[:m.start()] + " " + ln_clean[m.end():]).strip(" |,-–—")
+        else:
+            segs = [s.strip() for s in re.split(r"\s*\|\s*", ln_clean) if s.strip()]
+            kept_segs: list[str] = []
+            for s in segs:
+                if not start and _SINGLE_DATE_RE.fullmatch(s):
+                    start = s
+                else:
+                    kept_segs.append(s)
+            ln_clean = " | ".join(kept_segs)
+        if ln_clean:
+            cleaned.append(ln_clean)
+    return cleaned, start, end
+
+
+def _parse_latex_exp_header(header_tex: str) -> dict:
+    plain = latex_to_plain_text(header_tex)
+    raw_lines = [ln.strip() for ln in plain.splitlines() if ln.strip()]
+    lines, start, end = _strip_dates_from_lines(raw_lines)
+    line_segs = [
+        [s.strip() for s in re.split(r"\s*[|—]\s*", ln) if s.strip()]
+        for ln in lines
+    ]
+    line_segs = [segs for segs in line_segs if segs]
+
+    role, company, location = "", "", ""
+    if len(line_segs) == 1:
+        segs = line_segs[0]
+        if len(segs) == 1:
+            role, company, _, _ = _split_role_company(segs[0])
+        elif len(segs) == 2:
+            if re.search(r"\s+[–—@]\s+|\s+at\s+", segs[0]) and not re.search(r"\s+[–—@]\s+|\s+at\s+", segs[1]):
+                role, company, _, _ = _split_role_company(segs[0])
+                location = segs[1]
+            elif _COMPANY_HINT_RE.search(segs[0]) and _ROLE_HINT_RE.search(segs[1]) and not _ROLE_HINT_RE.search(segs[0]):
+                company, role = segs[0], segs[1]
+            else:
+                role, company = segs[0], segs[1]
+        else:
+            role, company, location = segs[0], segs[1], ", ".join(segs[2:])
+    elif len(line_segs) >= 2:
+        s0, s1 = line_segs[0], line_segs[1]
+        if len(s0) >= 2 and len(s1) == 1:
+            if _ROLE_HINT_RE.search(s1[0]) and not _ROLE_HINT_RE.search(s0[0]):
+                company, location, role = s0[0], ", ".join(s0[1:]), s1[0]
+            else:
+                role, company, location = s0[0], s0[1], s1[0]
+        elif len(s0) == 1 and len(s1) >= 2:
+            if _COMPANY_HINT_RE.search(s0[0]) and _ROLE_HINT_RE.search(s1[0]) and not _ROLE_HINT_RE.search(s0[0]):
+                company, role, location = s0[0], s1[0], ", ".join(s1[1:])
+            else:
+                role, company, location = s0[0], s1[0], ", ".join(s1[1:])
+        else:
+            if _COMPANY_HINT_RE.search(s0[0]) and _ROLE_HINT_RE.search(s1[0]) and not _ROLE_HINT_RE.search(s0[0]):
+                company, role = s0[0], s1[0]
+            else:
+                role, company = s0[0], s1[0]
+            if len(s1) >= 2:
+                location = ", ".join(s1[1:])
+            elif len(s0) >= 2:
+                location = ", ".join(s0[1:])
+            elif len(line_segs) >= 3:
+                location = ", ".join(line_segs[2])
+
+    return {
+        "role": role,
+        "company": company,
+        "location": location,
+        "start": start,
+        "end": end,
+    }
+
+
+def _parse_latex_proj_header(header_tex: str) -> dict:
+    link = ""
+    cleaned_tex = header_tex
+    for _, _, h_args in _extract_macro_calls(header_tex, "href", 2):
+        url = _normalize_link_url(h_args[0])
+        if url.lower().startswith("http"):
+            if not link:
+                link = url
+            lbl_plain = latex_to_plain_text(h_args[1]).strip().lower()
+            if lbl_plain in ("github", "live", "live demo", "demo", "link", "repo", "source", "code", "website", "portfolio"):
+                cleaned_tex = re.sub(
+                    r"\\href\s*\{" + re.escape(h_args[0]) + r"\}\s*\{" + re.escape(h_args[1]) + r"\}",
+                    "",
+                    cleaned_tex,
+                    count=1,
+                )
+    if not link:
+        for _, _, u_args in _extract_macro_calls(header_tex, "url", 1):
+            url = _normalize_link_url(u_args[0])
+            if url.lower().startswith("http"):
+                link = url
+                break
+
+    plain = latex_to_plain_text(cleaned_tex)
+    if not link:
+        m_u = _LINK_RE.search(plain)
+        if m_u:
+            link = _normalize_link_url(m_u.group(0))
+    if link:
+        no_scheme = re.sub(r"^https?://(?:www\.)?", "", link, flags=re.I).rstrip("/")
+        plain = re.sub(re.escape(link), "", plain, flags=re.I)
+        if no_scheme:
+            plain = re.sub(re.escape(no_scheme), "", plain, flags=re.I)
+
+    lines = [_BULLET_PREFIX_RE.sub("", ln).strip(" |–—-") for ln in plain.splitlines() if ln.strip(" |–—-\t")]
+    extra_bullets: list[str] = []
+    if len(lines) >= 2 and (len(lines[-1]) > 85 or lines[-1].endswith(".")):
+        head_lines = [lines[0]]
+        for ln in lines[1:]:
+            if len(ln) > 85 or ln.endswith("."):
+                extra_bullets.append(ln)
+            else:
+                head_lines.append(ln)
+        lines = head_lines
+
+    segs: list[str] = []
+    for ln in lines:
+        for s in re.split(r"\s*[|–—]\s*", ln):
+            s = s.strip()
+            if s and s.lower() not in ("github", "live demo", "demo", "link", "source"):
+                segs.append(s)
+
+    name = segs[0] if segs else ""
+    tech_parts = [s for s in segs[1:] if not _DATE_RANGE_RE.fullmatch(s) and not _SINGLE_DATE_RE.fullmatch(s)]
+    tech = ", ".join(tech_parts) if len(tech_parts) > 1 else (tech_parts[0] if tech_parts else "")
+    return {"name": name, "tech": tech, "link": link, "extra_bullets": extra_bullets}
+
+
+def _parse_latex_edu_entry(header_tex: str, bullets: list[str]) -> dict:
+    plain = latex_to_plain_text(header_tex)
+    raw_lines = [_BULLET_PREFIX_RE.sub("", ln).strip() for ln in plain.splitlines() if ln.strip()]
+    lines, start, end = _strip_dates_from_lines(raw_lines)
+    dates = " – ".join(x for x in (start, end) if x)
+
+    segs: list[str] = []
+    for ln in lines:
+        for s in re.split(r"\s*[|—]\s*", ln):
+            s = s.strip()
+            if s:
+                segs.append(s)
+
+    degree, school, location, details = "", "", "", ""
+    extra_details: list[str] = []
+    leftover: list[str] = []
+    for s in segs:
+        m_gpa = re.search(r"\b(?:cgpa|gpa|percentage|grade|score)\s*[:\-]?\s*[\d./]+%?", s, re.I)
+        m_paren = re.search(r"\(([^)]*(?:cgpa|gpa|%|grade|honors)[^)]*)\)", s, re.I)
+        if m_paren:
+            extra_details.append(m_paren.group(1).strip())
+            s = s.replace(m_paren.group(0), "").strip(" ,-|")
+        elif m_gpa and len(s) <= 40:
+            extra_details.append(s)
+            continue
+        if not s:
+            continue
+        if _DEGREE_HINT_RE.search(s) and not degree:
+            degree = s
+        elif _SCHOOL_HINT_RE.search(s) and not school:
+            school = s
+        else:
+            leftover.append(s)
+
+    for s in leftover:
+        if not school:
+            school = s
+        elif not degree:
+            degree = s
+        elif not location:
+            location = s
+        else:
+            extra_details.append(s)
+
+    for b in bullets:
+        if b.strip():
+            extra_details.append(b.strip())
+    details = " • ".join(dict.fromkeys(extra_details))
+    return {
+        "degree": degree,
+        "school": school,
+        "location": location,
+        "dates": dates,
+        "details": details,
+    }
+
+
+def _parse_latex_header(header_tex: str, raw_no_comments: str, profile: UserProfile | None) -> dict:
+    """Extract clean header fields (`full_name`, `headline`, `email`, `phone`, `location`, `links`) from `.tex`."""
     header_plain = latex_to_plain_text(header_tex)
-    header_lines = [ln.strip() for ln in header_plain.splitlines() if ln.strip()]
+    header_lines = [ln.strip(" |•\t") for ln in header_plain.splitlines() if ln.strip(" |•\t")]
 
     links: list[str] = []
+    seen_links: set[str] = set()
     email = ""
     for _, _, href_args in _extract_macro_calls(header_tex, "href", 2):
-        url = href_args[0].strip()
+        url = unescape_latex_url(href_args[0])
         if url.lower().startswith("mailto:"):
             if not email:
                 email = url[7:].strip()
-        elif url.lower().startswith("http"):
-            if url not in links:
-                links.append(url.rstrip(".,;)"))
+        elif url.lower().startswith("http") or "." in url:
+            _add_unique_link(links, seen_links, url)
+
+    for _, _, url_args in _extract_macro_calls(header_tex, "url", 1):
+        _add_unique_link(links, seen_links, url_args[0])
 
     if not email:
         em = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", header_plain)
         if em:
             email = em.group(0)
-    for bare in re.findall(r"(?:https?://[^\s,;|)]+|(?:github\.com|linkedin\.com/in)/[^\s,;|)]+)", header_plain, re.I):
-        norm = bare if bare.lower().startswith("http") else f"https://{bare}"
-        norm = norm.rstrip(".,;)")
-        if norm not in links:
-            links.append(norm)
 
-    phone_m = re.search(r"(?:\+\d{1,3}[\s.-]?)?(?:\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\d{5}[\s.-]?\d{5})", header_plain)
+    for bare in _LINK_RE.findall(header_plain):
+        _add_unique_link(links, seen_links, bare)
+
+    phone_m = _PHONE_RE.search(header_plain)
     phone = phone_m.group(0).strip() if phone_m else (profile.phone or "" if profile else "")
+
     full_name = ""
-    if header_lines and "@" not in header_lines[0] and len(header_lines[0].split()) <= 5:
-        full_name = header_lines[0]
-    elif profile:
+    name_hits = _extract_macro_calls(raw_no_comments, "name", 1)
+    if name_hits:
+        n_end = name_hits[0][1]
+        n0 = latex_to_plain_text(name_hits[0][2][0]).strip()
+        n1_grp = read_latex_group(raw_no_comments, n_end)
+        if n1_grp:
+            n1 = latex_to_plain_text(n1_grp[0]).strip()
+            full_name = " ".join(x for x in (n0, n1) if x)
+        else:
+            full_name = n0
+    if not full_name:
+        for ln in header_lines:
+            if (
+                "@" not in ln
+                and "|" not in ln
+                and not _LINK_RE.search(ln)
+                and not re.search(r"\d{4,}", ln)
+                and 1 <= len(ln.split()) <= 5
+                and ln.lower() not in ("resume", "curriculum vitae", "cv")
+            ):
+                full_name = ln
+                break
+    if not full_name and profile:
         full_name = (profile.full_name or "").strip()
 
     headline = ""
-    if len(header_lines) >= 2:
-        cand = header_lines[1]
-        if "@" not in cand and "|" not in cand and not re.search(r"\d{5,}", cand) and len(cand) <= 100:
-            headline = cand
+    location = ""
+    addr_hits = _extract_macro_calls(raw_no_comments, "address", 1)
+    if addr_hits:
+        addr_txt = latex_to_plain_text(addr_hits[0][2][0]).strip()
+        if addr_txt and "@" not in addr_txt and not _LINK_RE.search(addr_txt):
+            location = addr_txt
+
+    for ln in header_lines:
+        if ln == full_name:
+            continue
+        is_contact_line = ("@" in ln) or ("|" in ln) or bool(_PHONE_RE.search(ln)) or bool(_LINK_RE.search(ln))
+        if is_contact_line:
+            segs = [s.strip() for s in re.split(r"\s*[|•]\s*", ln) if s.strip()]
+            for seg in segs:
+                if (
+                    "@" in seg
+                    or _LINK_RE.search(seg)
+                    or _PHONE_RE.search(seg)
+                    or re.search(r"\d{5,}", seg)
+                    or seg.lower() in ("email", "phone", "mobile", "linkedin", "github", "gitlab", "portfolio", "website", "link")
+                ):
+                    continue
+                if not location and 1 <= len(seg.split()) <= 6:
+                    location = seg
+        else:
+            if not headline and _ROLE_HINT_RE.search(ln) and len(ln) <= 100:
+                headline = ln
+            elif not location and ("," in ln or re.search(r"\b(?:india|uae|usa|uk|remote|kochi|bengaluru|dubai|kerala)\b", ln, re.I)) and len(ln) <= 80:
+                location = ln
+            elif not headline and len(ln) <= 90 and not re.search(r"\d{4,}", ln):
+                headline = ln
+
     if not headline and profile:
         headline = (profile.headline or "").strip()
+    if not location and profile:
+        location = (profile.location or "").strip()
+
+    return {
+        "full_name": full_name,
+        "headline": headline,
+        "email": email,
+        "phone": phone,
+        "location": location,
+        "links": links,
+    }
+
+
+def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) -> dict:
+    """Reverse-engineer Overleaf LaTeX `.tex` source into a structured `ResumeDraft` with `template='latex'`."""
+    raw = (tex_source or "").replace("\r\n", "\n")
+    no_comments = strip_latex_comments(raw)
+    m_doc = re.search(r"\\begin\{document\}(.*?)(?:\\end\{document\}|\Z)", no_comments, re.S)
+    preamble = no_comments[:m_doc.start()] if m_doc else ""
+    body = m_doc.group(1) if m_doc else no_comments
+
+    macros: dict[str, tuple[int, str | None, str]] = {}
+    if preamble:
+        macros, _ = extract_latex_macros(preamble)
+    body_macros, body = extract_latex_macros(body)
+    macros.update(body_macros)
+
+    if not m_doc:
+        body = "\n".join(
+            ln for ln in body.splitlines()
+            if not re.match(
+                r"^\s*\\(?:documentclass|usepackage|pagestyle|thispagestyle|setlength|addtolength|geometry|titleformat|titlespacing|hypersetup|setlist|definecolor|pdfgentounicode|hyphenpenalty|exhyphenpenalty|urlstyle|raggedbottom|raggedright|fancyhf|fancyfoot|fancyhead)\b",
+                ln,
+            )
+        )
+
+    protected = {
+        k for k, expected in (("resumeSubheading", 4), ("resumeProjectHeading", 2), ("resumeItem", 1), ("resumeSubItem", 1))
+        if k not in macros or macros[k][0] == expected
+    }
+    body = expand_latex_macros(body, macros, skip_names=protected)
+    # Normalize Jake's list start/end macros if not defined in preamble
+    body = re.sub(r"\\resumeSubHeadingListStart\b", r"\\begin{itemize}[leftmargin=0.15in, label={}]", body)
+    body = re.sub(r"\\resumeSubHeadingListEnd\b", r"\\end{itemize}", body)
+    body = re.sub(r"\\resumeItemListStart\b", r"\\begin{itemize}", body)
+    body = re.sub(r"\\resumeItemListEnd\b", r"\\end{itemize}", body)
+
+    sec_markers = _find_latex_sections(body)
+    header_tex = body[: sec_markers[0][0]] if sec_markers else body
+    raw_sections: dict[str, str] = {}
+    for idx, (_, content_start, title) in enumerate(sec_markers):
+        content_end = sec_markers[idx + 1][0] if idx + 1 < len(sec_markers) else len(body)
+        chunk = re.sub(r"\\end\s*\{rSection\}\s*$", "", body[content_start:content_end].strip())
+        canon = _match_section_heading(title) or title.lower().strip()
+        if canon in raw_sections:
+            raw_sections[canon] = raw_sections[canon] + "\n" + chunk
+        else:
+            raw_sections[canon] = chunk
+
+    if not sec_markers:
+        # Limit header scan to lines before first plain-text section heading
+        plain_lines = latex_to_plain_text(body).splitlines()
+        cut_idx = len(plain_lines)
+        for idx_ln, ln in enumerate(plain_lines):
+            if _match_section_heading(ln):
+                cut_idx = idx_ln
+                break
+        header_info = _parse_latex_header("\n".join(plain_lines[:cut_idx]), no_comments, profile)
+        # Merge hrefs/urls from top of body too
+        for _, _, href_args in _extract_macro_calls(body, "href", 2):
+            u = unescape_latex_url(href_args[0])
+            if u.lower().startswith("mailto:") and not header_info["email"]:
+                header_info["email"] = u[7:].strip()
+        seen_top = {_canon_url_key(x) for x in header_info["links"]}
+        for _, _, href_args in _extract_macro_calls(body[:600], "href", 2):
+            _add_unique_link(header_info["links"], seen_top, href_args[0])
+    else:
+        header_info = _parse_latex_header(header_tex, no_comments, profile)
 
     plain_all = latex_to_plain_text(raw)
-    base_profile = profile or UserProfile(user_id=0, full_name=full_name, contact_email=email, phone=phone, location="")
+    base_profile = profile or UserProfile(
+        user_id=0,
+        full_name=header_info["full_name"],
+        contact_email=header_info["email"],
+        phone=header_info["phone"],
+        location=header_info["location"],
+    )
     temp_profile = UserProfile(
         user_id=getattr(base_profile, "user_id", 0),
-        full_name=full_name or getattr(base_profile, "full_name", ""),
-        headline=headline or getattr(base_profile, "headline", ""),
-        contact_email=email or getattr(base_profile, "contact_email", ""),
-        phone=phone or getattr(base_profile, "phone", ""),
-        location=getattr(base_profile, "location", ""),
-        links_json=json.dumps(links) if links else getattr(base_profile, "links_json", "[]"),
+        full_name=header_info["full_name"] or getattr(base_profile, "full_name", ""),
+        headline=header_info["headline"] or getattr(base_profile, "headline", ""),
+        contact_email=header_info["email"] or getattr(base_profile, "contact_email", ""),
+        phone=header_info["phone"] or getattr(base_profile, "phone", ""),
+        location=header_info["location"] or getattr(base_profile, "location", ""),
+        links_json=json.dumps(header_info["links"]) if header_info["links"] else getattr(base_profile, "links_json", "[]"),
         github_user=getattr(base_profile, "github_user", ""),
         github_cache_json=getattr(base_profile, "github_cache_json", "{}"),
         custom_skills_json=getattr(base_profile, "custom_skills_json", "[]"),
@@ -826,81 +1578,205 @@ def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) ->
     )
     fallback_draft = parse_resume_to_draft(temp_profile)
 
-    summary = latex_to_plain_text(raw_sections.get("summary", "")) or fallback_draft["summary"]
+    summary = ""
+    if "summary" in raw_sections:
+        sum_lines = [
+            _BULLET_PREFIX_RE.sub("", ln).strip()
+            for ln in latex_to_plain_text(raw_sections["summary"]).splitlines()
+            if ln.strip()
+        ]
+        summary = " ".join(sum_lines).strip()
+    if not summary and not sec_markers:
+        summary = fallback_draft["summary"]
 
-    skills_groups = fallback_draft["skills"]
+    skills_groups = fallback_draft["skills"] if not sec_markers else []
     if "skills" in raw_sections:
         parsed_skills: list[dict] = []
+        loose_skills: list[str] = []
         sk_plain = latex_to_plain_text(raw_sections["skills"])
         for ln in [re.sub(r"^[•\-*]\s*", "", x).strip() for x in sk_plain.splitlines() if x.strip()]:
-            if ":" in ln:
+            if ":" in ln and len(ln.split(":", 1)[0].strip()) <= 45:
                 cat, items_str = ln.split(":", 1)
-                items = [i.strip() for i in re.split(r"[,|]", items_str) if i.strip()]
+                items = [i.strip() for i in re.split(r"[,|;]", items_str) if i.strip()]
                 if items:
                     parsed_skills.append({"category": cat.strip()[:60], "items": items})
+            elif parsed_skills:
+                extra = [i.strip() for i in re.split(r"[,|;]", ln) if i.strip()]
+                parsed_skills[-1]["items"].extend(extra)
+            else:
+                loose_skills.extend([i.strip() for i in re.split(r"[,|;]", ln) if i.strip()])
         if parsed_skills:
             skills_groups = parsed_skills
+        elif loose_skills:
+            skills_groups = [{"category": "Technical Skills", "items": list(dict.fromkeys(loose_skills))}]
 
-    experience = fallback_draft["experience"]
+    experience = fallback_draft["experience"] if not sec_markers else []
     if "experience" in raw_sections:
         exp_sec = raw_sections["experience"]
         sub_hits = _extract_macro_calls(exp_sec, "resumeSubheading", 4)
+        parsed_exp: list[dict] = []
         if sub_hits:
-            parsed_exp: list[dict] = []
             for idx, (_, hit_end, args) in enumerate(sub_hits):
                 next_start = sub_hits[idx + 1][0] if idx + 1 < len(sub_hits) else len(exp_sec)
                 a0, a1, a2, a3 = [latex_to_plain_text(x) for x in args]
-                has_d1 = bool(re.search(r"\d{4}|present|current", a1, re.I))
-                has_d3 = bool(re.search(r"\d{4}|present|current", a3, re.I))
+                has_d1 = bool(re.search(r"\d{4}|present|current|ongoing", a1, re.I))
+                has_d3 = bool(re.search(r"\d{4}|present|current|ongoing", a3, re.I))
                 dates_raw, loc = (a1, a3) if (has_d1 or not has_d3) else (a3, a1)
                 st, en = _split_latex_dates(dates_raw)
+                if _COMPANY_HINT_RE.search(a0) and _ROLE_HINT_RE.search(a2) and not _ROLE_HINT_RE.search(a0):
+                    role_val, comp_val = a2, a0
+                else:
+                    role_val, comp_val = a0, a2
+                if not loc:
+                    for sep in (" | ", " — ", " – "):
+                        if sep in comp_val:
+                            c_part, l_part = comp_val.split(sep, 1)
+                            comp_val, loc = c_part.strip(), l_part.strip()
+                            break
                 parsed_exp.append({
-                    "role": a0,
-                    "company": a2,
+                    "role": role_val,
+                    "company": comp_val,
                     "location": loc,
                     "start": st,
                     "end": en,
                     "bullets": _extract_bullets_between(exp_sec[hit_end:next_start]),
                 })
-            if parsed_exp:
-                experience = parsed_exp
+        else:
+            rsub_pat = re.compile(r"\\begin\s*\{rSubsection\}")
+            r_pos = 0
+            r_hits: list[tuple[int, int, list[str]]] = []
+            while True:
+                rm = rsub_pat.search(exp_sec, r_pos)
+                if not rm:
+                    break
+                r_args = read_latex_args(exp_sec, rm.end(), 4)
+                end_m = re.search(r"\\end\s*\{rSubsection\}", exp_sec[rm.end():])
+                if r_args and end_m:
+                    r_hits.append((r_args[1], rm.end() + end_m.start(), r_args[0]))
+                    r_pos = rm.end() + end_m.end()
+                else:
+                    r_pos = rm.end()
+            if r_hits:
+                for body_s, body_e, args in r_hits:
+                    comp_val, dates_raw, role_val, loc = [latex_to_plain_text(x) for x in args]
+                    st, en = _split_latex_dates(dates_raw)
+                    parsed_exp.append({
+                        "role": role_val,
+                        "company": comp_val,
+                        "location": loc,
+                        "start": st,
+                        "end": en,
+                        "bullets": _extract_bullets_between(exp_sec[body_s:body_e]),
+                    })
+            else:
+                cv_hits = _extract_macro_calls(exp_sec, "cventry", 6)
+                if cv_hits:
+                    for _, _, args in cv_hits:
+                        dates_raw, role_val, comp_val, loc, gpa, desc = [latex_to_plain_text(x) for x in args]
+                        st, en = _split_latex_dates(dates_raw)
+                        b_list = [x.strip() for x in (gpa, desc) if x.strip()]
+                        parsed_exp.append({
+                            "role": role_val,
+                            "company": comp_val,
+                            "location": loc,
+                            "start": st,
+                            "end": en,
+                            "bullets": b_list,
+                        })
+                else:
+                    for hdr_tex, bullets in _extract_latex_entries_and_bullets(exp_sec):
+                        info = _parse_latex_exp_header(hdr_tex)
+                        if info["role"] or info["company"] or bullets:
+                            parsed_exp.append({**info, "bullets": bullets})
+        if parsed_exp:
+            experience = parsed_exp
 
-    projects = fallback_draft["projects"]
+    projects = fallback_draft["projects"] if not sec_markers else []
     if "projects" in raw_sections:
         proj_sec = raw_sections["projects"]
         proj_hits = _extract_macro_calls(proj_sec, "resumeProjectHeading", 2)
+        parsed_proj: list[dict] = []
         if proj_hits:
-            parsed_proj: list[dict] = []
             for idx, (_, hit_end, args) in enumerate(proj_hits):
                 next_start = proj_hits[idx + 1][0] if idx + 1 < len(proj_hits) else len(proj_sec)
-                hrefs = _extract_macro_calls(args[0] + " " + args[1], "href", 2)
-                link = next((h[2][0].strip() for h in hrefs if h[2][0].strip().lower().startswith("http")), "")
-                left = latex_to_plain_text(args[0])
-                right = latex_to_plain_text(args[1])
-                parts = [p.strip() for p in re.split(r"\s*[|–—]\s*", left, maxsplit=1) if p.strip()]
-                if not link and right.lower().startswith("http"):
-                    link = right
+                info = _parse_latex_proj_header(args[0] + " | " + args[1])
                 parsed_proj.append({
-                    "name": parts[0] if parts else left,
-                    "tech": parts[1] if len(parts) > 1 else "",
-                    "link": link,
+                    "name": info["name"],
+                    "tech": info["tech"],
+                    "link": info["link"],
                     "bullets": _extract_bullets_between(proj_sec[hit_end:next_start]),
                 })
-            if parsed_proj:
-                projects = parsed_proj
+        else:
+            sub_proj_hits = _extract_macro_calls(proj_sec, "resumeSubheading", 4)
+            if sub_proj_hits:
+                for idx, (_, hit_end, args) in enumerate(sub_proj_hits):
+                    next_start = sub_proj_hits[idx + 1][0] if idx + 1 < len(sub_proj_hits) else len(proj_sec)
+                    hrefs = _extract_macro_calls(" ".join(args), "href", 2)
+                    link = next((_normalize_link_url(h[2][0]) for h in hrefs if _normalize_link_url(h[2][0]).lower().startswith("http")), "")
+                    parsed_proj.append({
+                        "name": latex_to_plain_text(args[0]),
+                        "tech": latex_to_plain_text(args[2]) or latex_to_plain_text(args[1]),
+                        "link": link,
+                        "bullets": _extract_bullets_between(proj_sec[hit_end:next_start]),
+                    })
+            else:
+                for hdr_tex, bullets in _extract_latex_entries_and_bullets(proj_sec):
+                    info = _parse_latex_proj_header(hdr_tex)
+                    all_bullets = bullets or info.get("extra_bullets") or []
+                    if info["name"] or all_bullets:
+                        parsed_proj.append({
+                            "name": info["name"],
+                            "tech": info["tech"],
+                            "link": info["link"],
+                            "bullets": all_bullets,
+                        })
+        if parsed_proj:
+            projects = parsed_proj
 
-    education = fallback_draft["education"]
+    if "leadership" in raw_sections:
+        lead_sec = raw_sections["leadership"]
+        lead_hits = _extract_macro_calls(lead_sec, "resumeSubheading", 4)
+        if lead_hits:
+            for idx, (_, hit_end, args) in enumerate(lead_hits):
+                next_start = lead_hits[idx + 1][0] if idx + 1 < len(lead_hits) else len(lead_sec)
+                a0, a1, a2, a3 = [latex_to_plain_text(x) for x in args]
+                has_d1 = bool(re.search(r"\d{4}|present|current|ongoing|year", a1, re.I))
+                has_d3 = bool(re.search(r"\d{4}|present|current|ongoing|year", a3, re.I))
+                dates_raw, loc = (a1, a3) if (has_d1 or not has_d3) else (a3, a1)
+                st, en = _split_latex_dates(dates_raw)
+                experience.append({
+                    "role": a0 or a2 or "Leadership Role",
+                    "company": a2 if a0 else "College Leadership",
+                    "location": loc,
+                    "start": st,
+                    "end": en,
+                    "bullets": _extract_bullets_between(lead_sec[hit_end:next_start]),
+                })
+        else:
+            for hdr_tex, bullets in _extract_latex_entries_and_bullets(lead_sec):
+                info = _parse_latex_exp_header(hdr_tex)
+                if info["role"] or info["company"] or bullets:
+                    experience.append({
+                        "role": info["role"] or info["company"] or "Leadership Role",
+                        "company": info["company"] if info["role"] else "College Leadership",
+                        "location": info["location"],
+                        "start": info["start"],
+                        "end": info["end"],
+                        "bullets": bullets,
+                    })
+
+    education = fallback_draft["education"] if not sec_markers else []
     if "education" in raw_sections:
         edu_sec = raw_sections["education"]
         edu_hits = _extract_macro_calls(edu_sec, "resumeSubheading", 4)
+        parsed_edu: list[dict] = []
         if edu_hits:
-            parsed_edu: list[dict] = []
-            deg_pat = re.compile(r"\b(?:b\.?tech|b\.?e\.?|b\.?s\.?|m\.?tech|m\.?s\.?|m\.?c\.?a|b\.?c\.?a|bachelor|master|phd|diploma|associate|degree)\b", re.I)
-            for _, _, args in edu_hits:
+            for idx, (_, hit_end, args) in enumerate(edu_hits):
+                next_start = edu_hits[idx + 1][0] if idx + 1 < len(edu_hits) else len(edu_sec)
                 a0, a1, a2, a3 = [latex_to_plain_text(x) for x in args]
                 dates = a1 if re.search(r"\d{4}", a1) else (a3 if re.search(r"\d{4}", a3) else a1)
                 loc = a3 if dates == a1 else a1
-                if deg_pat.search(a0) and not deg_pat.search(a2):
+                if _DEGREE_HINT_RE.search(a0) and not _DEGREE_HINT_RE.search(a2):
                     deg_raw, school = a0, a2
                 else:
                     school, deg_raw = a0, a2
@@ -909,6 +1785,9 @@ def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) ->
                 if m_det:
                     details = m_det.group(1).strip()
                     deg_raw = deg_raw.replace(m_det.group(0), "").strip()
+                edu_bullets = _extract_bullets_between(edu_sec[hit_end:next_start])
+                if edu_bullets:
+                    details = " • ".join([x for x in (details, *edu_bullets) if x])
                 parsed_edu.append({
                     "degree": deg_raw,
                     "school": school,
@@ -916,12 +1795,24 @@ def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) ->
                     "dates": dates,
                     "details": details,
                 })
-            if parsed_edu:
-                education = parsed_edu
+        else:
+            for hdr_tex, bullets in _extract_latex_entries_and_bullets(edu_sec):
+                ed = _parse_latex_edu_entry(hdr_tex, bullets)
+                if ed["degree"] or ed["school"]:
+                    parsed_edu.append(ed)
+        if parsed_edu:
+            education = parsed_edu
 
-    certifications = fallback_draft["certifications"]
+    certifications = fallback_draft["certifications"] if not sec_markers else []
     if "certifications" in raw_sections:
-        cert_bullets = _extract_bullets_between(raw_sections["certifications"])
+        cert_sec = raw_sections["certifications"]
+        cert_bullets = _extract_bullets_between(cert_sec)
+        if not cert_bullets:
+            cert_bullets = [
+                _BULLET_PREFIX_RE.sub("", ln).strip()
+                for ln in latex_to_plain_text(cert_sec).splitlines()
+                if ln.strip()
+            ]
         if cert_bullets:
             certifications = []
             for cb in cert_bullets:
@@ -934,7 +1825,7 @@ def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) ->
                         "date": sub[1] if len(sub) > 1 else "",
                     })
                 else:
-                    parts = [p.strip() for p in re.split(r"\s+[|–—-]\s+", cb) if p.strip()]
+                    parts = [p.strip() for p in re.split(r"\s*[|–—]\s*|\s+-\s+", cb) if p.strip()]
                     certifications.append({
                         "name": parts[0] if parts else cb,
                         "issuer": parts[1] if len(parts) > 1 else "",
@@ -945,12 +1836,12 @@ def parse_latex_to_draft(tex_source: str, profile: UserProfile | None = None) ->
         "template": "latex",
         "accent_color": fallback_draft.get("accent_color", DEFAULT_ACCENT),
         "personal": {
-            "full_name": full_name or fallback_draft["personal"]["full_name"],
-            "headline": headline or fallback_draft["personal"]["headline"],
-            "email": email or fallback_draft["personal"]["email"],
-            "phone": phone or fallback_draft["personal"]["phone"],
-            "location": fallback_draft["personal"]["location"],
-            "links": links or fallback_draft["personal"]["links"],
+            "full_name": header_info["full_name"] or fallback_draft["personal"]["full_name"],
+            "headline": header_info["headline"] or fallback_draft["personal"]["headline"],
+            "email": header_info["email"] or fallback_draft["personal"]["email"],
+            "phone": header_info["phone"] or fallback_draft["personal"]["phone"],
+            "location": header_info["location"] or fallback_draft["personal"]["location"],
+            "links": header_info["links"] or fallback_draft["personal"]["links"],
         },
         "summary": summary,
         "skills": skills_groups,
@@ -1116,6 +2007,74 @@ def _wrap_text(text: str, max_width: float, font_size: float, bold: bool = False
     return lines
 
 
+def _wrap_spans(
+    spans: list[tuple[str, str, tuple[float, float, float]]],
+    max_width: float,
+    font_size: float,
+) -> list[list[tuple[str, str, tuple[float, float, float]]]]:
+    tokens: list[tuple[str, str, tuple[float, float, float]]] = []
+    for text, font, rgb in spans:
+        if not text:
+            continue
+        for part in re.findall(r"\S+|\s+", text):
+            tokens.append((part, font, rgb))
+    if not tokens:
+        return []
+
+    lines: list[list[tuple[str, str, tuple[float, float, float]]]] = []
+    cur: list[tuple[str, str, tuple[float, float, float]]] = []
+    cur_w = 0.0
+
+    def push_seg(
+        line: list[tuple[str, str, tuple[float, float, float]]],
+        seg_txt: str,
+        seg_font: str,
+        seg_rgb: tuple[float, float, float],
+    ):
+        if line and line[-1][1] == seg_font and line[-1][2] == seg_rgb:
+            prev_txt, _, _ = line[-1]
+            line[-1] = (prev_txt + seg_txt, seg_font, seg_rgb)
+        else:
+            line.append((seg_txt, seg_font, seg_rgb))
+
+    for tok, font, rgb in tokens:
+        if tok.isspace():
+            if not cur:
+                continue
+            sp_w = _measure_text(" ", font_size, bold=(font == "F2"))
+            if cur_w + sp_w <= max_width:
+                push_seg(cur, " ", font, rgb)
+                cur_w += sp_w
+            continue
+
+        tw = _measure_text(tok, font_size, bold=(font == "F2"))
+        if cur and cur_w + tw > max_width:
+            if cur[-1][0].endswith(" "):
+                trimmed = cur[-1][0].rstrip(" ")
+                if trimmed:
+                    cur[-1] = (trimmed, cur[-1][1], cur[-1][2])
+                else:
+                    cur.pop()
+            if cur:
+                lines.append(cur)
+            cur = [(tok, font, rgb)]
+            cur_w = tw
+        else:
+            push_seg(cur, tok, font, rgb)
+            cur_w += tw
+
+    if cur:
+        if cur[-1][0].endswith(" "):
+            trimmed = cur[-1][0].rstrip(" ")
+            if trimmed:
+                cur[-1] = (trimmed, cur[-1][1], cur[-1][2])
+            else:
+                cur.pop()
+        if cur:
+            lines.append(cur)
+    return lines
+
+
 def _hex_to_rgb01(hex_color: str) -> tuple[float, float, float]:
     h = _clean_hex_color(hex_color).lstrip("#")
     return int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0
@@ -1209,6 +2168,51 @@ class _SimplePdfBuilder:
             self.draw_text(ln, self.margin_x + indent, self.y, size=size, font="F1", rgb=rgb)
             self.y -= leading * 0.22
 
+    def draw_rich_spans(
+        self,
+        spans: list[tuple[str, str, tuple[float, float, float]]],
+        x: float | None = None,
+        max_w: float | None = None,
+        size: float = 9.7,
+        leading: float = 13.4,
+    ):
+        x0 = self.margin_x if x is None else x
+        mw = self.content_w if max_w is None else max_w
+        for segs in _wrap_spans(spans, mw, size):
+            self.ensure_space(leading)
+            self.y -= leading * 0.78
+            dx = x0
+            for seg_txt, seg_font, seg_rgb in segs:
+                self.draw_text(seg_txt, dx, self.y, size=size, font=seg_font, rgb=seg_rgb)
+                dx += _measure_text(seg_txt, size, bold=(seg_font == "F2"))
+            self.y -= leading * 0.22
+
+    def draw_left_right_spans(
+        self,
+        left_spans: list[tuple[str, str, tuple[float, float, float]]],
+        right: str = "",
+        size: float = 10.2,
+        leading: float = 14.0,
+        right_font: str = "F3",
+        right_rgb: tuple[float, float, float] = (0.35, 0.4, 0.48),
+    ):
+        right_w = _measure_text(right, size - 0.5, bold=(right_font == "F2")) + (14.0 if right else 0.0)
+        left_lines = _wrap_spans(left_spans, max(120.0, self.content_w - right_w), size)
+        if not left_lines and right:
+            left_lines = [[]]
+        for idx, segs in enumerate(left_lines):
+            self.ensure_space(leading)
+            self.y -= leading * 0.78
+            dx = self.margin_x
+            for seg_txt, seg_font, seg_rgb in segs:
+                self.draw_text(seg_txt, dx, self.y, size=size, font=seg_font, rgb=seg_rgb)
+                dx += _measure_text(seg_txt, size, bold=(seg_font == "F2"))
+            if idx == 0 and right:
+                rw = _measure_text(right, size - 0.5, bold=(right_font == "F2"))
+                rx = max(self.margin_x + 120.0, self.PAGE_W - self.margin_x - rw)
+                self.draw_text(right, rx, self.y, size=size - 0.5, font=right_font, rgb=right_rgb)
+            self.y -= leading * 0.22
+
     def draw_left_right(
         self,
         left: str,
@@ -1220,20 +2224,15 @@ class _SimplePdfBuilder:
         left_rgb: tuple[float, float, float] = (0.07, 0.09, 0.14),
         right_rgb: tuple[float, float, float] = (0.35, 0.4, 0.48),
     ):
-        right_w = _measure_text(right, size - 0.5, bold=False) + (14.0 if right else 0.0)
-        left_lines = _wrap_text(left, max(120.0, self.content_w - right_w), size, bold=(left_font == "F2"))
-        if not left_lines and right:
-            left_lines = [""]
-        for idx, ln in enumerate(left_lines):
-            self.ensure_space(leading)
-            self.y -= leading * 0.78
-            if ln:
-                self.draw_text(ln, self.margin_x, self.y, size=size, font=left_font, rgb=left_rgb)
-            if idx == 0 and right:
-                rw = _measure_text(right, size - 0.5, bold=False)
-                rx = max(self.margin_x + 120.0, self.PAGE_W - self.margin_x - rw)
-                self.draw_text(right, rx, self.y, size=size - 0.5, font=right_font, rgb=right_rgb)
-            self.y -= leading * 0.22
+        spans = [(left, left_font, left_rgb)] if left else []
+        self.draw_left_right_spans(
+            spans,
+            right=right,
+            size=size,
+            leading=leading,
+            right_font=right_font,
+            right_rgb=right_rgb,
+        )
 
     def build_bytes(self) -> bytes:
         font_names = (
@@ -1297,8 +2296,8 @@ class _SimplePdfBuilder:
         return bytes(out)
 
 
-def draft_to_pdf_bytes(draft: dict) -> bytes:
-    """Render a crisp, single-column ATS-friendly PDF (including dense 1-page Overleaf LaTeX style)."""
+def _render_pdf_with_pages(draft: dict, tight: bool = False) -> tuple[bytes, int]:
+    """Render a single-column ATS-friendly PDF returning `(pdf_bytes, page_count)`."""
     d = normalize_draft(draft)
     tpl = d["template"]
     is_latex = tpl == "latex"
@@ -1310,11 +2309,13 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
     total_bullets = sum(len([b for b in e["bullets"] if b.strip()]) for e in d["experience"]) + sum(
         len([b for b in pr["bullets"] if b.strip()]) for pr in d["projects"]
     )
-    compact = is_latex and (total_bullets + len(d["skills"]) >= 8)
+    compact = tight or (is_latex and (total_bullets + len(d["skills"]) >= 8))
+    margin_x = (28.0 if is_latex else 34.0) if tight else (34.0 if is_latex else 44.0)
+    margin_y = (22.0 if is_latex else 28.0) if tight else (32.0 if is_latex else 40.0)
     pdf = _SimplePdfBuilder(
         serif=(tpl in ("classic", "latex")),
-        margin_x=34.0 if is_latex else 44.0,
-        margin_y=32.0 if is_latex else 40.0,
+        margin_x=margin_x,
+        margin_y=margin_y,
     )
     p = d["personal"]
     center_hdr = tpl in ("classic", "latex")
@@ -1322,8 +2323,8 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
     if p["full_name"]:
         pdf.draw_wrapped(
             p["full_name"],
-            size=17.5 if is_latex else (20.0 if tpl != "minimal" else 18.0),
-            leading=20.0 if is_latex else 24.0,
+            size=16.5 if tight else (17.5 if is_latex else (20.0 if tpl != "minimal" else 18.0)),
+            leading=18.5 if tight else (20.0 if is_latex else 24.0),
             font="F2",
             bold=True,
             rgb=accent if tpl == "modern" else dark,
@@ -1332,8 +2333,8 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
     if p["headline"]:
         pdf.draw_wrapped(
             p["headline"],
-            size=9.8 if is_latex else 10.8,
-            leading=12.6 if is_latex else 14.5,
+            size=9.2 if tight else (9.8 if is_latex else 10.8),
+            leading=11.5 if tight else (12.6 if is_latex else 14.5),
             font="F3" if tpl in ("classic", "latex") else "F2",
             bold=(tpl not in ("classic", "latex")),
             rgb=muted,
@@ -1343,13 +2344,13 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
     if contact_bits:
         pdf.draw_wrapped(
             "  |  ".join(contact_bits),
-            size=8.6 if is_latex else 8.9,
-            leading=11.4 if is_latex else 12.6,
+            size=8.2 if tight else (8.6 if is_latex else 8.9),
+            leading=10.5 if tight else (11.4 if is_latex else 12.6),
             font="F1",
             rgb=muted,
             center=center_hdr,
         )
-    pdf.space(2.5 if is_latex else 4.0)
+    pdf.space(1.8 if tight else (2.5 if is_latex else 4.0))
     pdf.draw_line(
         pdf.margin_x,
         pdf.y,
@@ -1358,19 +2359,19 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
         width=0.6 if is_latex else (1.1 if tpl == "modern" else 0.7),
         rgb=rule_rgb,
     )
-    pdf.space(4.0 if is_latex else 6.0)
+    pdf.space(2.5 if tight else (4.0 if is_latex else 6.0))
 
-    body_sz = 9.0 if compact else (9.3 if is_latex else 9.5)
-    body_lead = 11.7 if compact else (12.4 if is_latex else 13.1)
+    body_sz = (8.4 if is_latex else 8.8) if tight else (9.0 if compact else (9.3 if is_latex else 9.5))
+    body_lead = (10.4 if is_latex else 11.4) if tight else (11.7 if compact else (12.4 if is_latex else 13.1))
 
     def section_heading(title: str):
-        pdf.ensure_space(28.0 if is_latex else 36.0)
-        pdf.space(3.0 if is_latex else 5.0)
+        pdf.ensure_space(22.0 if tight else (28.0 if is_latex else 36.0))
+        pdf.space(1.8 if tight else (3.0 if is_latex else 5.0))
         label = title.upper()
         pdf.draw_wrapped(
             label,
-            size=9.8 if is_latex else (10.2 if tpl != "minimal" else 9.6),
-            leading=12.0 if is_latex else 13.5,
+            size=9.3 if tight else (9.8 if is_latex else (10.2 if tpl != "minimal" else 9.6)),
+            leading=11.2 if tight else (12.0 if is_latex else 13.5),
             font="F2",
             bold=True,
             rgb=accent if (tpl != "minimal" and not is_latex) else dark,
@@ -1384,41 +2385,70 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
                 width=0.55 if is_latex else 0.6,
                 rgb=(0.15, 0.17, 0.22) if is_latex else (0.82, 0.85, 0.90),
             )
-            pdf.space(2.2 if is_latex else 3.5)
+            pdf.space(1.6 if tight else (2.2 if is_latex else 3.5))
         else:
-            pdf.space(2.0)
+            pdf.space(1.5 if tight else 2.0)
 
     if d["summary"]:
         section_heading("Summary")
-        pdf.draw_wrapped(d["summary"], size=body_sz, leading=body_lead + 0.3, rgb=dark)
+        pdf.draw_wrapped(d["summary"], size=body_sz, leading=body_lead + 0.2, rgb=dark)
 
     skill_groups = [g for g in d["skills"] if g.get("items")]
     if skill_groups:
         section_heading("Technical Skills")
         for g in skill_groups:
-            line = f"{g['category']}: {', '.join(g['items'])}"
-            pdf.draw_wrapped(line, size=body_sz, leading=body_lead, rgb=dark)
+            pdf.draw_rich_spans(
+                [(f"{g['category']}: ", "F2", dark), (", ".join(g["items"]), "F1", dark)],
+                size=body_sz,
+                leading=body_lead,
+            )
 
     exp_blocks = [e for e in d["experience"] if e["role"] or e["company"] or e["bullets"]]
     if exp_blocks:
         section_heading("Experience")
         for idx, e in enumerate(exp_blocks):
             if idx > 0:
-                pdf.space(2.5 if is_latex else 4.0)
-            left = " - ".join([x for x in (e["role"], e["company"]) if x])
+                pdf.space(1.5 if tight else (2.5 if is_latex else 4.0))
             dates = " - ".join([x for x in (e["start"], e["end"]) if x])
-            right = " | ".join([x for x in (e["location"], dates) if x])
-            if left or right:
-                pdf.draw_left_right(
-                    left,
-                    right,
-                    size=9.6 if is_latex else 10.2,
-                    leading=12.6 if is_latex else 14.0,
-                    left_font="F2",
-                    right_font="F3",
-                    left_rgb=dark,
-                    right_rgb=muted,
-                )
+            if is_latex:
+                primary = e["role"] or e["company"]
+                if primary or dates:
+                    pdf.draw_left_right(
+                        primary,
+                        dates,
+                        size=9.1 if tight else 9.6,
+                        leading=11.0 if tight else 12.2,
+                        left_font="F2",
+                        right_font="F1",
+                        left_rgb=dark,
+                        right_rgb=dark,
+                    )
+                sub_company = e["company"] if (e["role"] and e["company"]) else ""
+                if sub_company or e["location"]:
+                    pdf.draw_left_right(
+                        sub_company,
+                        e["location"],
+                        size=body_sz,
+                        leading=body_lead - 0.5,
+                        left_font="F3",
+                        right_font="F3",
+                        left_rgb=muted,
+                        right_rgb=muted,
+                    )
+            else:
+                left = " - ".join([x for x in (e["role"], e["company"]) if x])
+                right = " | ".join([x for x in (e["location"], dates) if x])
+                if left or right:
+                    pdf.draw_left_right(
+                        left,
+                        right,
+                        size=9.1 if tight else 10.2,
+                        leading=11.4 if tight else 14.0,
+                        left_font="F2",
+                        right_font="F3",
+                        left_rgb=dark,
+                        right_rgb=muted,
+                    )
             for b in e["bullets"]:
                 if b.strip():
                     pdf.draw_bullet(b.strip(), size=body_sz, leading=body_lead, rgb=dark)
@@ -1428,16 +2458,16 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
         section_heading("Projects")
         for idx, pr in enumerate(proj_blocks):
             if idx > 0:
-                pdf.space(2.5 if is_latex else 4.0)
-            left = pr["name"] + (f" ({pr['tech']})" if pr["tech"] else "")
-            pdf.draw_left_right(
-                left,
-                pr["link"],
-                size=9.5 if is_latex else 10.0,
-                leading=12.5 if is_latex else 13.8,
-                left_font="F2",
+                pdf.space(1.5 if tight else (2.5 if is_latex else 4.0))
+            proj_spans: list[tuple[str, str, tuple[float, float, float]]] = [(pr["name"], "F2", dark)]
+            if pr["tech"]:
+                proj_spans.extend([(" | ", "F1", muted), (pr["tech"], "F3", muted)])
+            pdf.draw_left_right_spans(
+                proj_spans,
+                right=pr["link"],
+                size=9.0 if tight else (9.5 if is_latex else 10.0),
+                leading=11.1 if tight else (12.3 if is_latex else 13.8),
                 right_font="F3",
-                left_rgb=dark,
                 right_rgb=muted,
             )
             for b in pr["bullets"]:
@@ -1449,19 +2479,45 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
         section_heading("Education")
         for idx, ed in enumerate(edu_blocks):
             if idx > 0:
-                pdf.space(2.0 if is_latex else 3.0)
-            left = " - ".join([x for x in (ed["degree"], ed["school"]) if x])
-            right = " | ".join([x for x in (ed["location"], ed["dates"]) if x])
-            pdf.draw_left_right(
-                left,
-                right,
-                size=9.4 if is_latex else 9.9,
-                leading=12.4 if is_latex else 13.6,
-                left_font="F2",
-                right_font="F3",
-                left_rgb=dark,
-                right_rgb=muted,
-            )
+                pdf.space(1.4 if tight else (2.0 if is_latex else 3.0))
+            if is_latex:
+                primary = ed["school"] or ed["degree"]
+                if primary or ed["location"]:
+                    pdf.draw_left_right(
+                        primary,
+                        ed["location"],
+                        size=8.9 if tight else 9.4,
+                        leading=10.8 if tight else 12.0,
+                        left_font="F2",
+                        right_font="F1",
+                        left_rgb=dark,
+                        right_rgb=dark,
+                    )
+                sub_deg = ed["degree"] if (ed["school"] and ed["degree"]) else ""
+                if sub_deg or ed["dates"]:
+                    pdf.draw_left_right(
+                        sub_deg,
+                        ed["dates"],
+                        size=body_sz,
+                        leading=body_lead - 0.5,
+                        left_font="F3",
+                        right_font="F3",
+                        left_rgb=muted,
+                        right_rgb=muted,
+                    )
+            else:
+                left = " - ".join([x for x in (ed["degree"], ed["school"]) if x])
+                right = " | ".join([x for x in (ed["location"], ed["dates"]) if x])
+                pdf.draw_left_right(
+                    left,
+                    right,
+                    size=8.9 if tight else 9.9,
+                    leading=11.2 if tight else 13.6,
+                    left_font="F2",
+                    right_font="F3",
+                    left_rgb=dark,
+                    right_rgb=muted,
+                )
             if ed["details"]:
                 pdf.draw_wrapped(ed["details"], size=body_sz - 0.2, leading=body_lead - 0.3, rgb=muted)
 
@@ -1472,7 +2528,17 @@ def draft_to_pdf_bytes(draft: dict) -> bytes:
             line = " | ".join([x for x in (c["name"], c["issuer"], c["date"]) if x])
             pdf.draw_bullet(line, size=body_sz, leading=body_lead - 0.2, rgb=dark)
 
-    return pdf.build_bytes()
+    return pdf.build_bytes(), len(pdf.pages)
+
+
+def draft_to_pdf_bytes(draft: dict) -> bytes:
+    """Render a crisp, single-column ATS-friendly PDF (including dense 1-page Overleaf LaTeX style)."""
+    d = normalize_draft(draft)
+    pdf_bytes, pages = _render_pdf_with_pages(d, tight=False)
+    if pages > 1 and d.get("template") == "latex":
+        tight_bytes, _ = _render_pdf_with_pages(d, tight=True)
+        return tight_bytes
+    return pdf_bytes
 
 
 def cover_letter_to_pdf_bytes(
@@ -1810,6 +2876,225 @@ def _smart_local_tailor(
     }
 
 
+def _call_ai_json(
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    prompt: str,
+    max_tokens: int = 1200,
+    temperature: float = 0.35,
+) -> tuple[dict | None, str]:
+    """Call Gemini or Claude (respecting user provider preference) and parse strict JSON."""
+    secs = secrets_dict or {}
+    gemini_key = secs.get("gemini_api_key", "")
+    claude_key = secs.get("anthropic_api_key", "")
+    if not (gemini_key or claude_key):
+        return None, ""
+
+    provider = (getattr(profile, "ai_provider", "auto") or "auto").lower()
+    if gemini_key and provider in ("auto", "gemini"):
+        model = getattr(profile, "gemini_model", "") or "gemini-flash-lite-latest"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(gemini_key)}"
+        body = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": max_tokens, "temperature": temperature},
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=body, method="POST", headers={"content-type": "application/json"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                raw_txt = json.loads(r.read().decode("utf-8"))["candidates"][0]["content"]["parts"][0]["text"].strip()
+                m = re.search(r"\{.*\}", raw_txt, re.S)
+                return json.loads(m.group(0) if m else raw_txt), "gemini"
+        except Exception:
+            pass
+
+    if claude_key and provider in ("auto", "claude"):
+        body = json.dumps({
+            "model": getattr(profile, "claude_model", "") or "claude-sonnet-5-5",
+            "max_tokens": max_tokens,
+            "temperature": temperature,
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                "https://api.anthropic.com/v1/messages",
+                data=body,
+                method="POST",
+                headers={"x-api-key": claude_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=45) as r:
+                raw_txt = json.loads(r.read().decode("utf-8"))["content"][0]["text"].strip()
+                m = re.search(r"\{.*\}", raw_txt, re.S)
+                if m:
+                    return json.loads(m.group(0)), "claude"
+        except Exception:
+            pass
+
+    return None, ""
+
+
+def ai_generate_single_github_project(
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    project_in: dict,
+) -> dict:
+    """Generate a resume-ready Project Name, Tech Stack, and 2 ATS bullets for one GitHub repo using AI (with README fallback)."""
+    raw_name = _clean_str(project_in.get("repo_name") or project_in.get("name"), 140)
+    display_name = _clean_str(project_in.get("name"), 160) or _format_repo_title(raw_name) or "GitHub Project"
+    link = _clean_str(project_in.get("link") or project_in.get("url"), 300)
+    tech = _clean_str(project_in.get("tech"), 220)
+    concept = _clean_str(project_in.get("concept") or project_in.get("description"), 220)
+    excerpt = _clean_str(project_in.get("readme_excerpt"), 1800)
+    langs = ", ".join(str(x) for x in (project_in.get("languages") or []) if x)
+    skills = ", ".join(str(x) for x in (project_in.get("skills") or []) if x)
+
+    base_bullets: list[str] = []
+    for b in (project_in.get("bullets") or []):
+        cb = _BULLET_PREFIX_RE.sub("", _clean_str(b, 320))
+        if cb:
+            if not cb.endswith((".", "!", "?")):
+                cb += "."
+            base_bullets.append(cb)
+        if len(base_bullets) >= 2:
+            break
+    if not base_bullets and concept:
+        c_line = concept[0].upper() + concept[1:] if len(concept) > 1 else concept.upper()
+        if not c_line.endswith((".", "!", "?")):
+            c_line += "."
+        base_bullets.append(c_line)
+    if not base_bullets and (tech or langs):
+        base_bullets.append(f"Built {display_name} utilizing {tech or langs}.")
+
+    secs = secrets_dict or {}
+    if not (secs.get("gemini_api_key") or secs.get("anthropic_api_key")):
+        fallback_name = f"{display_name} — {concept[:55].rstrip(' .,:;')}" if concept and len(concept) <= 65 and concept.lower() not in display_name.lower() else display_name
+        return {
+            "name": fallback_name[:160],
+            "tech": tech or langs or skills,
+            "link": link,
+            "bullets": base_bullets[:2],
+            "engine": "readme_summary",
+        }
+
+    repo_payload = {
+        "repo_slug": raw_name,
+        "display_name": display_name,
+        "url": link,
+        "detected_tech": tech,
+        "languages": langs,
+        "skills": skills,
+        "concept_or_description": concept,
+        "readme_excerpt": excerpt,
+        "existing_summary": base_bullets,
+    }
+    prompt = (
+        "You are an expert software engineering resume writer.\n"
+        "Given the GitHub repository metadata and README excerpt below, write a crisp, ATS-ready resume project entry:\n"
+        "- name: clean, impressive project title based on the repo (e.g. 'Sign Sync — AI Sign Language Translator', max 75 chars; keep repo name recognizable).\n"
+        "- tech: comma-separated list of the real technologies/frameworks/languages used (max 6 items).\n"
+        "- bullets: array of 2 strong ATS-ready resume bullet points starting with past-tense action verbs "
+        "(e.g. Architected, Engineered, Built, Developed, Automated, Integrated), explaining what the project does and its technical architecture.\n"
+        "STRICT RULES: Ground every claim strictly in the repo metadata and README excerpt. Never invent metrics or fake technologies.\n"
+        "Return STRICT JSON ONLY: {\"name\": str, \"tech\": str, \"bullets\": [str, str]}.\n\n"
+        f"REPO DATA:\n{json.dumps(repo_payload)[:4000]}"
+    )
+    ai_out, used_engine = _call_ai_json(profile, secs, prompt, max_tokens=700, temperature=0.25)
+    if not isinstance(ai_out, dict):
+        return {
+            "name": display_name,
+            "tech": tech or langs or skills,
+            "link": link,
+            "bullets": base_bullets[:2],
+            "engine": "readme_summary",
+        }
+
+    out_name = _clean_str(ai_out.get("name"), 160) or display_name
+    raw_tech = ai_out.get("tech")
+    if isinstance(raw_tech, list):
+        out_tech = ", ".join(_clean_str(t, 40) for t in raw_tech if _clean_str(t, 40))[:220]
+    else:
+        out_tech = _clean_str(raw_tech, 220) or tech
+    out_bullets: list[str] = []
+    for raw_b in (ai_out.get("bullets") or [])[:2]:
+        b = _BULLET_PREFIX_RE.sub("", _clean_str(raw_b, 320))
+        if b:
+            b = b[0].upper() + b[1:] if len(b) > 1 else b.upper()
+            if not b.endswith((".", "!", "?")):
+                b += "."
+            out_bullets.append(b)
+    if not out_bullets:
+        out_bullets = base_bullets[:2]
+
+    return {
+        "name": out_name,
+        "tech": out_tech,
+        "link": link,
+        "bullets": out_bullets,
+        "engine": used_engine or "readme_summary",
+    }
+
+
+def ai_polish_github_project_summaries(
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    projects: list[dict],
+) -> tuple[list[dict], str]:
+    """Optional AI refinement of GitHub README summaries into 1-line concept + 1-2 crisp resume bullets."""
+    if not projects:
+        return [], "readme_summary"
+    secs = secrets_dict or {}
+    if not (secs.get("gemini_api_key") or secs.get("anthropic_api_key")):
+        return projects, "readme_summary"
+
+    compact_in = [
+        {
+            "index": idx,
+            "name": p.get("name", ""),
+            "tech": p.get("tech", ""),
+            "concept": p.get("concept", ""),
+            "readme_excerpt": (p.get("readme_excerpt") or "")[:450],
+            "bullets": (p.get("bullets") or [])[:2],
+        }
+        for idx, p in enumerate(projects[:15])
+    ]
+    prompt = (
+        "You are a technical resume writer summarizing GitHub repositories for a candidate.\n"
+        "For each repository in the input JSON, write:\n"
+        "- concept: crisp 1-sentence core idea of the project (max 14 words)\n"
+        "- summary_lines: 1 or 2 concise ATS-ready resume bullet lines describing what was built and how it works, "
+        "starting with strong past-tense action verbs (e.g. Built, Engineered, Developed, Automated).\n"
+        "RULES: Ground every fact strictly in name, tech, concept, readme_excerpt, or bullets. Never invent metrics, users, or claims.\n"
+        "Return STRICT JSON: {\"projects\": [{\"index\": int, \"concept\": str, \"summary_lines\": [str, ...]}]}.\n\n"
+        f"REPOSITORIES:\n{json.dumps(compact_in)[:6000]}"
+    )
+    ai_out, used_engine = _call_ai_json(profile, secs, prompt, max_tokens=1400, temperature=0.25)
+    if not isinstance(ai_out, dict):
+        return projects, "readme_summary"
+
+    updated = [dict(p) for p in projects]
+    for item in (ai_out.get("projects") or []):
+        if not isinstance(item, dict):
+            continue
+        try:
+            idx = int(item.get("index", -1))
+        except Exception:
+            continue
+        if not (0 <= idx < len(updated)):
+            continue
+        concept = _clean_str(item.get("concept"), 180)
+        lines = [_clean_str(ln, 220) for ln in (item.get("summary_lines") or []) if _clean_str(ln, 220)][:2]
+        if concept:
+            updated[idx]["concept"] = concept
+        if lines:
+            clean_lines = []
+            for ln in lines:
+                ln = ln[0].upper() + ln[1:] if len(ln) > 1 else ln.upper()
+                if not ln.endswith((".", "!", "?")):
+                    ln += "."
+                clean_lines.append(ln)
+            updated[idx]["bullets"] = clean_lines
+    return updated, (used_engine or "readme_summary")
+
+
 def ai_tailor_resume(
     profile: UserProfile,
     secrets_dict: dict,
@@ -1829,9 +3114,8 @@ def ai_tailor_resume(
         custom_skills=custom_skills,
     )
 
-    gemini_key = secrets_dict.get("gemini_api_key", "")
-    claude_key = secrets_dict.get("anthropic_api_key", "")
-    if not (gemini_key or claude_key):
+    secs = secrets_dict or {}
+    if not (secs.get("gemini_api_key") or secs.get("anthropic_api_key")):
         return _smart_local_tailor(profile, d, ats_report, job_description, job_title, company)
 
     # Compact indexed snapshot so AI returns exact indices we can apply with 1 click
@@ -1869,49 +3153,7 @@ def ai_tailor_resume(
         + (f"TARGET JOB DESCRIPTION:\n{job_description[:2500]}" if job_description.strip() else "")
     )
 
-    provider = (profile.ai_provider or "auto").lower()
-    ai_out = None
-    used_engine = ""
-
-    if gemini_key and provider in ("auto", "gemini"):
-        model = profile.gemini_model or "gemini-flash-lite-latest"
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(gemini_key)}"
-        body = json.dumps({
-            "contents": [{"parts": [{"text": prompt}]}],
-            "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 1200, "temperature": 0.35},
-        }).encode("utf-8")
-        try:
-            req = urllib.request.Request(url, data=body, method="POST", headers={"content-type": "application/json"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                raw_txt = json.loads(r.read().decode("utf-8"))["candidates"][0]["content"]["parts"][0]["text"].strip()
-                m = re.search(r"\{.*\}", raw_txt, re.S)
-                ai_out = json.loads(m.group(0) if m else raw_txt)
-                used_engine = "gemini"
-        except Exception:
-            ai_out = None
-
-    if ai_out is None and claude_key and provider in ("auto", "claude"):
-        body = json.dumps({
-            "model": profile.claude_model or "claude-sonnet-5-5",
-            "max_tokens": 1200,
-            "temperature": 0.35,
-            "messages": [{"role": "user", "content": prompt}],
-        }).encode("utf-8")
-        try:
-            req = urllib.request.Request(
-                "https://api.anthropic.com/v1/messages",
-                data=body,
-                method="POST",
-                headers={"x-api-key": claude_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
-            )
-            with urllib.request.urlopen(req, timeout=45) as r:
-                raw_txt = json.loads(r.read().decode("utf-8"))["content"][0]["text"].strip()
-                m = re.search(r"\{.*\}", raw_txt, re.S)
-                if m:
-                    ai_out = json.loads(m.group(0))
-                    used_engine = "claude"
-        except Exception:
-            ai_out = None
+    ai_out, used_engine = _call_ai_json(profile, secs, prompt, max_tokens=1200, temperature=0.35)
 
     if not isinstance(ai_out, dict):
         return _smart_local_tailor(profile, d, ats_report, job_description, job_title, company)
@@ -1988,6 +3230,16 @@ def resolve_base_resume_draft(profile: UserProfile) -> tuple[dict, bool]:
     return d, False
 
 
+def _count_jd_hits(text: str, jd_kw_low: set[str]) -> int:
+    low = (text or "").lower()
+    if not low or not jd_kw_low:
+        return 0
+    return sum(
+        1 for kw in jd_kw_low
+        if kw and re.search(r"(?<![\w+#.])" + re.escape(kw) + r"(?![\w+#])", low)
+    )
+
+
 def tailor_draft_for_job(
     profile: UserProfile,
     draft: dict,
@@ -2049,20 +3301,35 @@ def tailor_draft_for_job(
         if reordered_any:
             changes.append(f"skills prioritized ({', '.join(matched_real[:4])})")
 
-    # 2. Sort projects so highest JD keyword overlap is #1
+    # 2. Sort projects and experience bullets so highest JD keyword overlap leads
     if len(d["projects"]) > 1 and jd_kw_low:
         orig_first = d["projects"][0].get("name", "")
         scored_projects = []
         for idx, pr in enumerate(d["projects"]):
-            blob = f"{pr.get('name', '')} {pr.get('tech', '')} {' '.join(pr.get('bullets') or [])}".lower()
-            overlap = sum(1 for kw in jd_kw_low if kw and re.search(r"(?<![\w+#.])" + re.escape(kw) + r"(?![\w+#])", blob))
-            scored_projects.append((-overlap, idx, pr))
+            blob = f"{pr.get('name', '')} {pr.get('tech', '')} {' '.join(pr.get('bullets') or [])}"
+            scored_projects.append((-_count_jd_hits(blob, jd_kw_low), idx, pr))
         scored_projects.sort(key=lambda x: (x[0], x[1]))
         if scored_projects[0][0] < 0:
             d["projects"] = [x[2] for x in scored_projects]
             new_first = d["projects"][0].get("name", "")
             if new_first and new_first != orig_first:
                 changes.append(f"featured '{new_first}' first")
+
+    if jd_kw_low:
+        reordered_exp = False
+        for exp in d["experience"]:
+            bullets = list(exp.get("bullets") or [])
+            if len(bullets) < 2:
+                continue
+            scored_bullets = [(-_count_jd_hits(b, jd_kw_low), idx, b) for idx, b in enumerate(bullets)]
+            scored_bullets.sort(key=lambda x: (x[0], x[1]))
+            if scored_bullets[0][0] < 0:
+                sorted_b = [x[2] for x in scored_bullets]
+                if sorted_b != bullets:
+                    exp["bullets"] = sorted_b
+                    reordered_exp = True
+        if reordered_exp:
+            changes.append("experience bullets prioritized")
 
     # 3. Align headline cleanly to target role & real top matched skills
     clean_role = re.sub(r"\s*[\[(].*?[\])]\s*$", "", job_title or "").strip()[:54]
@@ -2125,7 +3392,29 @@ def build_tailored_resume_for_job(
         job_description=job_description,
         matched_skills=matched_skills,
     )
-    pdf_bytes = draft_to_pdf_bytes(tailored_draft)
+    pdf_bytes, pages = _render_pdf_with_pages(tailored_draft, tight=False)
+    compacted = False
+    if pages > 1:
+        tight_bytes, tight_pages = _render_pdf_with_pages(tailored_draft, tight=True)
+        if tight_pages == 1:
+            pdf_bytes = tight_bytes
+            compacted = True
+        else:
+            fitted = json.loads(json.dumps(tailored_draft))
+            while tight_pages > 1 and len(fitted.get("projects") or []) > 2:
+                fitted["projects"].pop()
+                tight_bytes, tight_pages = _render_pdf_with_pages(fitted, tight=True)
+            while tight_pages > 1 and len(fitted.get("certifications") or []) > 2:
+                fitted["certifications"].pop()
+                tight_bytes, tight_pages = _render_pdf_with_pages(fitted, tight=True)
+            if tight_pages < pages:
+                tailored_draft = fitted
+                pdf_bytes = tight_bytes
+                compacted = True
+    if compacted:
+        changes.append("1-page compact fit")
+        label_target = company or re.sub(r"\s*[\[(].*?[\])]\s*$", "", job_title or "").strip()[:54]
+        note = f"Tailored Resume PDF ({label_target}): {'; '.join(changes[:3])}"
 
     name_slug = re.sub(r"[^A-Za-z0-9]+", "_", (p.get("full_name") or "Candidate").strip()).strip("_")[:24] or "Candidate"
     comp_slug = re.sub(r"[^A-Za-z0-9]+", "_", (company or "").strip()).strip("_")[:24]

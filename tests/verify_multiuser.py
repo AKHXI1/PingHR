@@ -1074,6 +1074,7 @@ def main():
         assert len(parsed_tex_draft["projects"]) >= 1 and parsed_tex_draft["projects"][0]["name"] == "PingHR Engine"
         latex_text = extract_resume_text(sample_tex.encode("utf-8"), "resume.tex")
         assert "Alice Python" in latex_text and "Acme Cloud" in latex_text
+        assert "[leftmargin" not in latex_text and "label=" not in latex_text, latex_text
         rep_latex = _analyze_ats(latex_text, "resume.tex", raw_bytes=sample_tex.encode("utf-8"), job_description="Looking for Python FastAPI Docker engineer")
         assert rep_latex["ats_friendly"] is True and not rep_latex["gate_blockers"]
         assert "alice@example.com" in rep_latex["extracted_summary"]["emails"]
@@ -1188,11 +1189,35 @@ def main():
             matched_skills=["react", "typescript"],
         )
         assert t_draft["projects"][0]["name"] == "React Dashboard UI", f"Expected React project ranked first: {t_draft['projects']}"
+        assert "Docker" in t_draft["experience"][0]["bullets"][0] or "React" in t_draft["experience"][0]["bullets"][0], t_draft["experience"][0]["bullets"]
         assert t_draft["skills"][0]["items"][0].lower() in ("react", "typescript", "docker")
         # Never invent unverified skills (Rust / SAP)
         flat_sk = " ".join(s.lower() for g in t_draft["skills"] for s in g["items"])
         assert "rust" not in flat_sk and "sap" not in flat_sk and "Acme Cloud" == t_draft["experience"][0]["company"]
         assert "Tailored Resume PDF" in t_note and len(t_changes) >= 2
+
+        # Dense multi-project resume should auto-compact cleanly to 1 page in build_tailored_resume_for_job
+        dense_draft = json.loads(json.dumps(multi_draft))
+        dense_draft["template"] = "latex"
+        for k in range(1, 7):
+            dense_draft["projects"].append({
+                "name": f"Legacy Tool {k}",
+                "tech": "Python, SQL",
+                "link": "",
+                "bullets": [f"Built internal reporting script #{k} processing 1,000+ monthly records with automated alerts."] * 2,
+            })
+        prof_dense = SimpleNamespace(**{**prof_tailor.__dict__, "resume_draft_json": json.dumps(dense_draft)})
+        dense_built = build_tailored_resume_for_job(
+            prof_dense,
+            job_title="Frontend React Developer",
+            company="VisualLabs",
+            job_description="We need React, TypeScript, Docker frontend skills.",
+            matched_skills=["react", "typescript"],
+            require_ats_gate=True,
+        )
+        from pypdf import PdfReader as _PdfReader
+        import io as _io
+        assert dense_built["used_tailored"] is True and len(_PdfReader(_io.BytesIO(dense_built["pdf_bytes"])).pages) == 1, dense_built
 
         t_built = build_tailored_resume_for_job(
             prof_tailor,
@@ -1290,13 +1315,306 @@ def main():
             "– Scaled campus chapter to state rank #1.\n"
         )
         p_wrap = parse_resume_to_draft(SimpleNamespace(resume_text=wrapped_pdf_text, full_name="Akhil Test", contact_email="akhil@example.com"))
-        assert len(p_wrap["experience"]) == 2, f"Expected 2 real company experiences, got {p_wrap['experience']}"
+        assert len(p_wrap["experience"]) == 3, f"Expected 2 work + 1 college leadership experience, got {p_wrap['experience']}"
         assert p_wrap["experience"][0]["company"] == "EMPIRE AE Infopark Phase 2, Kochi"
         assert "comprehensive jewellery" in p_wrap["experience"][0]["bullets"][0]
         assert "Arab Financial Services" in p_wrap["experience"][0]["bullets"][1]
+        assert p_wrap["experience"][2]["role"] == "Campus Lead" and p_wrap["experience"][2]["company"] == "Mulearn", p_wrap["experience"][2]
         proj_names = [pr["name"] for pr in p_wrap["projects"]]
         assert "Sign Sync" in proj_names and "Journey Sync" in proj_names, proj_names
+        assert all("Mulearn" not in pr.get("name", "") and "Mulearn" not in pr.get("tech", "") for pr in p_wrap["projects"]), p_wrap["projects"]
         assert all("Mulearn" not in ed.get("details", "") for ed in p_wrap["education"])
+
+        # 7r-latex. Real-world Overleaf LaTeX templates (no \resumeSubheading, itemize[leftmargin=...], tabular*, custom \newcommand, rSection, duplicate URLs)
+        real_overleaf_tex = r"""
+\documentclass[letterpaper,10pt]{article}
+\usepackage{enumitem}
+\usepackage[hidelinks]{hyperref}
+\newcommand{\workEntry}[4]{\textbf{#1} \hfill #2 \\ \textit{#3}\hfill\textit{#4}}
+\begin{document}
+\begin{center}
+  \textbf{\Huge AKHIL SABU} \\ \vspace{2pt}
+  \small python developer \\ \vspace{2pt}
+  \small \href{mailto:akhilsabu2052003@gmail.com}{akhilsabu2052003@gmail.com} $|$ +91 8138902541 $|$ Kochi $|$ \href{https://akhilsabu-a.dev/~me--v2}{akhilsabu-a.dev} $|$ \href{https://www.linkedin.com/in/akhil-sabu}{linkedin.com/in/akhil-sabu} $|$ \href{https://github.com/AKHIL001/proj}{github.com/AKHIL001/proj}
+\end{center}
+
+\section*{Summary}
+Software Engineer experienced in Odoo ERP, FastAPI, and PostgreSQL.
+
+\section{\textcolor{NavyBlue}{Technical Skills}}
+\begin{itemize}[leftmargin=0.15in, label={}]
+  \small{\item{
+    \textbf{Programming Languages}{: Python, JavaScript, XML,
+      HTML5, CSS3, SQL} \\
+    \textbf{Frameworks \& ERP}{: Odoo, Django, FastAPI}
+  }}
+\end{itemize}
+
+\section{Experience}
+\begin{itemize}[leftmargin=0.15in, label={}]
+  \item
+    \textbf{Odoo Developer} \hfill July 2026 -- Present \\ % keep comment stripped
+    \textit{EMPIRE AE}\hfill\textit{Infopark Phase 2, Kakkanad, Kochi}
+    \begin{itemize}[leftmargin=0.2in]
+      \item Develop, customize, and deploy enterprise Odoo ERP modules achieving 100\% accuracy.
+      \item Engineer POS hardware integrations with Pine Labs terminals.
+    \end{itemize}
+  \item
+    \begin{tabular*}{0.97\textwidth}[t]{l@{\extracolsep{\fill}}r}
+      \textbf{Python Full Stack Developer Intern} & Jan 2025 -- Jun 2025 \\
+      \textit{Altus Technologies India} & \textit{Kochi, India} \\
+    \end{tabular*}
+    \begin{itemize}[leftmargin=0.2in]
+      \item Built RESTful APIs with Django and PostgreSQL.
+    \end{itemize}
+  \item
+    \workEntry{Freelance Graphic Designer}{March 2026 -- Present}{Kavas Freelance}{Remote}
+\end{itemize}
+
+\section{Projects}
+\begin{itemize}[leftmargin=0.15in, label={}]
+  \item
+    \textbf{Sign Sync} $|$ \emph{Python, FastAPI, MediaPipe} \hfill \href{https://github.com/AKHIL001/sign-sync}{GitHub}
+    \begin{itemize}[leftmargin=0.2in]
+      \item Engineered real-time sign language translator with 94\% accuracy.
+    \end{itemize}
+\end{itemize}
+
+\section{Education}
+\begin{itemize}[leftmargin=0.15in, label={}]
+  \item
+    \textbf{St. Joseph College} \hfill Palai, Kerala \\
+    \textit{B.Tech in Computer Science} \hfill 2021 -- 2025
+    \begin{itemize}[leftmargin=0.2in]
+      \item CGPA: 8.6/10
+    \end{itemize}
+\end{itemize}
+\end{document}
+"""
+        real_plain = extract_resume_text(real_overleaf_tex.encode("utf-8"), "main.tex")
+        assert "[leftmargin" not in real_plain and "label=" not in real_plain and "NavyBlue" not in real_plain, real_plain
+        assert "0.97" not in real_plain and "extracolsep" not in real_plain and "keep comment" not in real_plain, real_plain
+        assert "EMPIRE AEInfopark" not in real_plain and "EMPIRE AE | Infopark Phase 2, Kakkanad, Kochi" in real_plain, real_plain
+
+        real_draft = parse_latex_to_draft(real_overleaf_tex)
+        assert real_draft["personal"]["full_name"] == "AKHIL SABU", real_draft["personal"]
+        assert real_draft["personal"]["headline"] == "python developer", real_draft["personal"]
+        assert real_draft["personal"]["location"] == "Kochi", real_draft["personal"]
+        assert real_draft["personal"]["email"] == "akhilsabu2052003@gmail.com", real_draft["personal"]
+        assert "https://akhilsabu-a.dev/~me--v2" in real_draft["personal"]["links"], real_draft["personal"]["links"]
+        li_links = [lk for lk in real_draft["personal"]["links"] if "linkedin.com" in lk.lower()]
+        assert len(li_links) == 1, f"Expected deduplicated LinkedIn URL, got {real_draft['personal']['links']}"
+
+        assert len(real_draft["skills"]) == 2 and "SQL" in real_draft["skills"][0]["items"], real_draft["skills"]
+        assert len(real_draft["experience"]) == 3, f"Expected 3 experiences (no leftmargin junk), got {real_draft['experience']}"
+        e0, e1, e2 = real_draft["experience"]
+        assert e0["role"] == "Odoo Developer" and e0["company"] == "EMPIRE AE" and e0["location"] == "Infopark Phase 2, Kakkanad, Kochi", e0
+        assert e0["start"] == "July 2026" and e0["end"] == "Present" and len(e0["bullets"]) == 2, e0
+        assert "100% accuracy" in e0["bullets"][0], e0
+        assert e1["role"] == "Python Full Stack Developer Intern" and e1["company"] == "Altus Technologies India" and e1["location"] == "Kochi, India", e1
+        assert e2["role"] == "Freelance Graphic Designer" and e2["company"] == "Kavas Freelance" and e2["start"] == "March 2026", e2
+        assert len(real_draft["projects"]) == 1 and real_draft["projects"][0]["name"] == "Sign Sync" and real_draft["projects"][0]["link"] == "https://github.com/AKHIL001/sign-sync", real_draft["projects"]
+        assert "GitHub" not in real_draft["projects"][0]["tech"], real_draft["projects"]
+        assert len(real_draft["education"]) == 1 and "B.Tech" in real_draft["education"][0]["degree"] and "8.6/10" in real_draft["education"][0]["details"], real_draft["education"]
+
+        # Also check rSection/rSubsection & \resumeSubheading role/company & direct (no outer itemize) format
+        rsec_tex = r"""
+\begin{document}
+\name{Jane Doe}
+\address{Bengaluru, India}
+\href{mailto:jane@example.com}{jane@example.com} $|$ +91 9876543210 $|$ \href{https://github.com/janedoe}{GitHub}
+\begin{rSection}{Experience}
+  \begin{rSubsection}{Acme Labs}{Jan 2024 -- Present}{Backend Engineer}{Remote}
+    \item Built FastAPI services cutting latency by 40\%.
+  \end{rSubsection}
+\end{rSection}
+\begin{rSection}{Education}
+  \begin{rSubsection}{MIT}{2019 -- 2023}{B.S. in Computer Science}{Cambridge, MA}
+  \end{rSubsection}
+\end{rSection}
+\end{document}
+"""
+        rsec_draft = parse_latex_to_draft(rsec_tex)
+        assert rsec_draft["personal"]["full_name"] == "Jane Doe" and rsec_draft["personal"]["location"] == "Bengaluru, India", rsec_draft["personal"]
+        assert len(rsec_draft["experience"]) == 1 and rsec_draft["experience"][0]["role"] == "Backend Engineer" and rsec_draft["experience"][0]["company"] == "Acme Labs", rsec_draft["experience"]
+        assert len(rsec_draft["education"]) == 1 and rsec_draft["education"][0]["school"] == "MIT", rsec_draft["education"]
+
+        fa_moderncv_tex = r"""
+\begin{document}
+\name{Akhil}{Sabu}
+\phone[mobile]{+91 8138902541}
+\faEnvelope[regular] \href{mailto:akhil@example.com}{akhil@example.com} $|$ \faLinkedin \href{https://linkedin.com/in/akhilsabu}{LinkedIn}
+\section{Experience}
+\cventry{2025 -- Present}{Software Engineer}{Acme Tech}{Kochi}{}{Built distributed FastAPI microservices.}
+\section{Projects}
+\textbf{Pulse AI} $|$ \emph{Python, React} \hfill \href{https://github.com/akhil/pulse}{GitHub} \\
+Built real-time telemetry analyzer processing 10k events per second.
+\end{document}
+"""
+        fa_draft = parse_latex_to_draft(fa_moderncv_tex)
+        assert fa_draft["personal"]["full_name"] == "Akhil Sabu", fa_draft["personal"]
+        assert "[regular]" not in " ".join([fa_draft["personal"]["headline"], fa_draft["personal"]["email"], fa_draft["personal"]["location"]]), fa_draft["personal"]
+        assert fa_draft["experience"][0]["role"] == "Software Engineer" and fa_draft["experience"][0]["company"] == "Acme Tech", fa_draft["experience"]
+        assert fa_draft["projects"][0]["name"] == "Pulse AI" and "telemetry analyzer" in (fa_draft["projects"][0]["bullets"] or [""])[0], fa_draft["projects"]
+
+        # 7s. GitHub username/URL normalization, project ranking, and POST /api/resume/github-projects
+        from backend.services.matcher import extract_github_username_from_profile, normalize_github_username
+        from backend.services.resume_builder import github_projects_to_draft_entries
+        assert normalize_github_username("https://github.com/AKHXI1/") == "AKHXI1"
+        assert normalize_github_username("@AKHXI1") == "AKHXI1"
+        assert extract_github_username_from_profile(SimpleNamespace(github_user="", links_json='["https://github.com/AKHXI1"]', resume_text="")) == "AKHXI1"
+
+        ranked_gh = _parse_github_repos_html("akhxi1", """
+        <div id="user-repositories-list"><ul>
+          <li class="col-12 d-flex fork"><a itemprop="name codeRepository" href="/akhxi1/someone-else-fork">someone-else-fork</a><span>Forked from other/repo</span><span itemprop="programmingLanguage">Python</span></li>
+          <li><a itemprop="name codeRepository" href="/akhxi1/toy-basics">toy-basics</a><span itemprop="programmingLanguage">Python</span></li>
+          <li><a itemprop="name codeRepository" href="/akhxi1/sign-language-ai">sign-language-ai</a><p itemprop="description">Major Project AI translator</p><span itemprop="programmingLanguage">Python</span><a class="topic-tag">tensorflow</a><a href="/akhxi1/sign-language-ai/stargazers">5</a></li>
+        </ul></div>
+        """)
+        assert len(ranked_gh["projects"]) == 2 and all("someone-else-fork" != p["name"] for p in ranked_gh["projects"]), ranked_gh["projects"]
+        assert ranked_gh["projects"][0]["name"] == "sign-language-ai", ranked_gh["projects"]
+        draft_gh_entries = github_projects_to_draft_entries(ranked_gh)
+        assert draft_gh_entries[0]["name"] == "Sign Language AI" and "TensorFlow" in draft_gh_entries[0]["tech"], draft_gh_entries[0]
+        assert draft_gh_entries[0]["bullets"][0] == "Major Project AI translator.", draft_gh_entries[0]
+
+        with _Sess() as sdb4:
+            prof_gh = sdb4.query(_UP).filter(_UP.user_id == alice_uid).first()
+            prof_gh.github_user = "akhxi1"
+            prof_gh.github_cache_json = json.dumps(ranked_gh)
+            sdb4.commit()
+        st_ghp, ghp_res = alice.req("POST", "/api/resume/github-projects", {"github_user": "https://github.com/akhxi1", "refresh": False})
+        assert st_ghp == 200 and ghp_res["ok"] is True and ghp_res["username"] == "akhxi1", (st_ghp, ghp_res)
+        assert len(ghp_res["projects"]) == 2 and ghp_res["projects"][0]["name"] == "Sign Language AI", ghp_res["projects"]
+        assert ghp_res["projects"][0]["concept"] and ghp_res["engine"] == "readme_summary", ghp_res["projects"][0]
+
+        # 7t. README summarization, lowercase month capitalization, 1-page Overleaf LaTeX PDF & consistent editor ATS score
+        from backend.services.matcher import summarize_github_readme
+        from backend.services.resume_builder import draft_to_pdf_bytes, normalize_draft
+
+        readme_sample = """# PingHR Autopilot
+![CI](https://img.shields.io/badge/build-passing-green)
+
+> Automated AI job search, resume tailoring, and direct HR email outreach platform.
+
+## Features
+- Automatically scores job listings against candidate resumes and GitHub repos.
+- Generates tailored single-page ATS-friendly PDF resumes per job description.
+```bash
+uvicorn backend.main:app
+```
+"""
+        rs = summarize_github_readme("pinghr-autopilot", readme_sample, skills=["Python", "FastAPI"])
+        assert rs["readme_found"] is True and "Automated AI job search" in rs["concept"], rs
+        assert 1 <= len(rs["summary_lines"]) <= 2, rs
+        assert not any("img.shields.io" in ln or "uvicorn" in ln for ln in rs["summary_lines"]), rs
+
+        gh_with_readme = {
+            "username": "akhxi1",
+            "projects": [{
+                "name": "pinghr-autopilot",
+                "url": "https://github.com/akhxi1/pinghr-autopilot",
+                "description": "",
+                "language": "Python",
+                "languages": ["Python", "React"],
+                "skills": ["FastAPI"],
+                "stars": 12,
+                "concept": rs["concept"],
+                "summary_lines": rs["summary_lines"],
+                "readme_found": True,
+                "readme_excerpt": rs["readme_excerpt"],
+            }],
+        }
+        readme_entries = github_projects_to_draft_entries(gh_with_readme)
+        assert len(readme_entries) == 1 and readme_entries[0]["readme_found"] is True, readme_entries[0]
+        assert readme_entries[0]["bullets"] == [x if x.endswith((".", "!", "?")) else x + "." for x in rs["summary_lines"]], readme_entries[0]
+
+        # Lowercase month normalization + Overleaf EMPIRE AE | location split + 1-page LaTeX PDF
+        date_norm = normalize_draft({
+            "template": "latex",
+            "personal": {"full_name": "Akhil Sabu", "email": "akhil@example.com", "phone": "+91 9000000000", "location": "Kochi", "links": ["https://github.com/AKHXI1"]},
+            "summary": "Software developer skilled in Python, Odoo ERP, FastAPI, Django, and PostgreSQL.",
+            "skills": [
+                {"category": "Programming Languages", "items": ["Python", "JavaScript", "SQL", "HTML5", "CSS3"]},
+                {"category": "Frameworks & ERP", "items": ["Odoo", "Django", "FastAPI", "React", "Mongoose"]},
+            ],
+            "experience": [
+                {"role": "Odoo Developer", "company": "EMPIRE AE", "location": "Kochi", "start": "july 2026", "end": "present", "bullets": ["Developed enterprise Odoo ERP modules and integrated POS hardware APIs."]},
+                {"role": "Python Full Stack Intern", "company": "Altus Technologies", "location": "Remote", "start": "october 2025", "end": "april 2026", "bullets": ["Built Django REST APIs and optimized PostgreSQL queries for internal dashboards."]},
+                {"role": "Freelance Developer", "company": "Kavas", "location": "Remote", "start": "march 2026", "end": "present", "bullets": ["Delivered custom automation tools and branding assets for 4 clients."]},
+            ],
+            "projects": readme_entries,
+            "education": [{"degree": "B.Tech in Computer Science", "school": "KTU", "location": "Kerala", "dates": "november 2021 - may 2025", "details": ""}],
+        })
+        assert date_norm["experience"][0]["start"] == "July 2026" and date_norm["experience"][0]["end"] == "Present", date_norm["experience"][0]
+        assert date_norm["experience"][1]["end"] == "April 2026", date_norm["experience"][1]
+        assert date_norm["education"][0]["dates"] == "November 2021 - May 2025", date_norm["education"][0]
+
+        split_loc_tex = r"""
+\begin{document}
+\section{Experience}
+\resumeSubheading{Odoo Developer}{july 2026 -- present}{EMPIRE AE | Infopark Phase 2, Kakkanad, Kochi}{}
+\resumeItem{Built ERP workflows.}
+\end{document}
+"""
+        parsed_split = parse_latex_to_draft(split_loc_tex)
+        assert parsed_split["experience"][0]["company"] == "EMPIRE AE", parsed_split["experience"]
+        assert parsed_split["experience"][0]["location"] == "Infopark Phase 2, Kakkanad, Kochi", parsed_split["experience"]
+        assert parsed_split["experience"][0]["bullets"] == ["Built ERP workflows."], parsed_split["experience"]
+
+        latex_pdf = draft_to_pdf_bytes(date_norm)
+        assert latex_pdf.startswith(b"%PDF-1.4") and b"/Count 1 >>" in latex_pdf and b"/Times-Bold" in latex_pdf and b"/Times-Italic" in latex_pdf, "Expected compact 1-page Overleaf LaTeX PDF with bold & italic fonts"
+
+        # Consistent ATS score between PUT /api/resume/draft, GET /api/resume/draft, and POST /api/resume/ats-preview
+        st_put, put_res = alice.req("PUT", "/api/resume/draft", {"draft": date_norm})
+        assert st_put == 200 and put_res.get("ats"), (st_put, put_res)
+        st_get, get_res = alice.req("GET", "/api/resume/draft")
+        assert st_get == 200 and get_res.get("ats"), (st_get, get_res)
+        st_prev, prev_res = alice.req("POST", "/api/resume/ats-preview", {"draft": date_norm})
+        assert st_prev == 200 and prev_res.get("ats"), (st_prev, prev_res)
+        assert put_res["ats"]["overall_score"] == get_res["ats"]["overall_score"] == prev_res["ats"]["overall_score"], (
+            put_res["ats"]["overall_score"],
+            get_res["ats"]["overall_score"],
+            prev_res["ats"]["overall_score"],
+        )
+
+        # Migration guard + Overleaf Leadership section goes to Experience, never Projects
+        lead_tex = r"""
+\begin{document}
+\section{Experience}
+\resumeSubheading{Odoo Developer}{July 2026 -- Present}{EMPIRE AE}{Kochi}
+\resumeItem{Built ERP workflows.}
+\section{Projects}
+\resumeProjectHeading{\textbf{Sign Sync} $|$ \emph{Python, FastAPI}}{2025}
+\resumeItem{Built real-time sign translation.}
+\section{Leadership}
+\resumeSubheading{Campus Lead \& Department Coordinator}{}{Mulearn}{}
+\resumeItem{Led St. Joseph's College of Engineering to #1.}
+\end{document}
+"""
+        lead_draft = parse_latex_to_draft(lead_tex)
+        assert len(lead_draft["projects"]) == 1 and lead_draft["projects"][0]["name"] == "Sign Sync", lead_draft["projects"]
+        assert len(lead_draft["experience"]) == 2 and lead_draft["experience"][1]["company"] == "Mulearn", lead_draft["experience"]
+
+        migrated = normalize_draft({
+            "experience": [{"role": "Odoo Developer", "company": "EMPIRE AE", "start": "July 2026", "end": "Present", "bullets": []}],
+            "projects": [
+                {"name": "Sign Sync", "tech": "Python, FastAPI", "bullets": ["Built translation engine."]},
+                {"name": "Campus Lead & Department Coordinator", "tech": "Mulearn · Leadership", "bullets": ["Led college chapter."]},
+                {"name": "Intern & Educator", "tech": "Young Innovators Program (YIP) · Leadership", "bullets": ["Conducted innovation sessions."]},
+            ],
+        })
+        assert len(migrated["projects"]) == 1 and migrated["projects"][0]["name"] == "Sign Sync", migrated["projects"]
+        assert len(migrated["experience"]) == 3 and migrated["experience"][1]["company"] == "Mulearn" and migrated["experience"][2]["company"] == "Young Innovators Program (YIP)", migrated["experience"]
+
+        st_ghp_ai, ghp_ai_res = alice.req("POST", "/api/resume/github-project-ai", {
+            "name": "Sign Language AI",
+            "repo_name": "sign-language-ai",
+            "link": "https://github.com/akhxi1/sign-language-ai",
+            "tech": "Python, TensorFlow",
+            "concept": "Major Project AI translator",
+        })
+        assert st_ghp_ai == 200 and ghp_ai_res["ok"] is True, (st_ghp_ai, ghp_ai_res)
+        assert ghp_ai_res["project"]["link"] == "https://github.com/akhxi1/sign-language-ai" and len(ghp_ai_res["project"]["bullets"]) >= 1, ghp_ai_res
 
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")

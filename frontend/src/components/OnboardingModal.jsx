@@ -47,6 +47,7 @@ export default function OnboardingModal({
   const [busy, setBusy] = useState('')
   const [err, setErr] = useState('')
   const [stepMsg, setStepMsg] = useState('')
+  const [ghProjects, setGhProjects] = useState(() => profile?.github?.projects || [])
 
   useEffect(() => {
     setStep(initialStep || 1)
@@ -101,13 +102,48 @@ export default function OnboardingModal({
     })
   }
 
+  async function handleFetchGithubInSetup() {
+    if (!githubUser.trim()) {
+      setErr('Enter your GitHub username or profile URL first.')
+      return
+    }
+    setBusy('gh_sync')
+    setErr('')
+    setStepMsg('')
+    try {
+      const res = await apiFetch('/api/profile/github-sync', {
+        method: 'POST',
+        body: { github_user: githubUser.trim() },
+      })
+      if (res.github?.username) setGithubUser(res.github.username)
+      if (res.all_skills) setSkills(res.all_skills)
+      const repos = res.github?.projects || []
+      setGhProjects(repos)
+      setStepMsg(`Fetched ${repos.length} project(s) from GitHub (@${res.github?.username || githubUser.trim()})!`)
+      onNotify(`Synced @${res.github?.username || githubUser.trim()}: ${repos.length} repos found.`, 'ok')
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function handleNextFromStep1() {
     setBusy('save1')
     setErr('')
     try {
       await saveProfileFields(false)
       if (githubUser.trim()) {
-        apiFetch('/api/profile/github-sync', { method: 'POST' }).catch(() => {})
+        try {
+          const res = await apiFetch('/api/profile/github-sync', {
+            method: 'POST',
+            body: { github_user: githubUser.trim() },
+          })
+          if (res?.github?.projects) setGhProjects(res.github.projects)
+          if (res?.all_skills) setSkills(res.all_skills)
+        } catch {
+          // keep step transition non-blocking if GitHub is temporarily unreachable
+        }
       }
       setStep(2)
     } catch (e) {
@@ -309,12 +345,24 @@ export default function OnboardingModal({
               </div>
               <div className="field" style={{ marginBottom: 0 }}>
                 <label className="field-label"><Github size={13} style={{ verticalAlign: 'middle', marginRight: 4 }} />GitHub Username (optional)</label>
-                <input
-                  className="input"
-                  placeholder="e.g. octocat (auto-imports projects)"
-                  value={githubUser}
-                  onChange={(e) => setGithubUser(e.target.value)}
-                />
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input"
+                    placeholder="e.g. AKHXI1 or github.com/AKHXI1"
+                    value={githubUser}
+                    onChange={(e) => setGithubUser(e.target.value)}
+                  />
+                  <button type="button" className="btn sm" disabled={!!busy || !githubUser.trim()} onClick={handleFetchGithubInSetup} style={{ whiteSpace: 'nowrap' }}>
+                    {busy === 'gh_sync' ? 'Fetching...' : 'Fetch Repos'}
+                  </button>
+                </div>
+                {ghProjects.length > 0 && (
+                  <div className="chip-grid" style={{ marginTop: 6 }}>
+                    {ghProjects.slice(0, 5).map((gp) => (
+                      <span key={gp.name} className="pill high" title={gp.description || gp.name}>{gp.name}</span>
+                    ))}
+                  </div>
+                )}
               </div>
             </div>
 

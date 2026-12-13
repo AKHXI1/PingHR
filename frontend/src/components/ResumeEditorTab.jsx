@@ -12,10 +12,12 @@ import {
   FilePenLine,
   FileText,
   FileUp,
+  Github,
   Plus,
   RefreshCw,
   RotateCcw,
   Save,
+  Search,
   Sparkles,
   Trash2,
   Wand2,
@@ -67,6 +69,7 @@ export default function ResumeEditorTab({
   onReloadAll,
   onNotify,
   onScoreChange,
+  onPublishedScore,
 }) {
   const [draft, setDraft] = useState(null)
   const [section, setSection] = useState('personal')
@@ -84,6 +87,17 @@ export default function ResumeEditorTab({
   const [syncProfile, setSyncProfile] = useState(true)
   const [latexCode, setLatexCode] = useState('')
   const [latexDirty, setLatexDirty] = useState(false)
+  const [formSyncedToLatex, setFormSyncedToLatex] = useState(true)
+  const [ghUserInput, setGhUserInput] = useState('')
+  const [ghFetchedProjects, setGhFetchedProjects] = useState([])
+  const [ghSyncedUser, setGhSyncedUser] = useState('')
+  const [ghSelectedKeys, setGhSelectedKeys] = useState({})
+  const [ghSearch, setGhSearch] = useState('')
+  const [ghEngine, setGhEngine] = useState('')
+  const [openUrlMenuIdx, setOpenUrlMenuIdx] = useState(null)
+  const [urlDropdownTyped, setUrlDropdownTyped] = useState(false)
+  const [aiRepoLoadingIdx, setAiRepoLoadingIdx] = useState(null)
+  const ghAutoLoadedRef = useRef(false)
 
   const debounceRef = useRef(null)
 
@@ -93,6 +107,42 @@ export default function ResumeEditorTab({
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (ghUserInput) return
+    const fromProf = (profile?.github_user || '').trim()
+    if (fromProf) {
+      setGhUserInput(fromProf)
+      return
+    }
+    const links = draft?.personal?.links || []
+    for (const lk of links) {
+      const m = String(lk || '').match(/github\.com\/([A-Za-z0-9-]+)(?:\/|$)/i)
+      if (m) {
+        setGhUserInput(m[1])
+        break
+      }
+    }
+  }, [profile?.github_user, draft?.personal?.links])
+
+  useEffect(() => {
+    if (profile?.github?.projects?.length && ghFetchedProjects.length === 0) {
+      setGhSyncedUser(profile.github.username || profile.github_user || '')
+    }
+  }, [profile?.github?.projects?.length])
+
+  useEffect(() => {
+    if (section !== 'projects' || ghFetchedProjects.length > 0 || ghAutoLoadedRef.current) return
+    const candidateUser = (ghUserInput || profile?.github?.username || profile?.github_user || '').trim()
+    const cachedList = profile?.github?.projects || []
+    if (!candidateUser && !cachedList.length) return
+    ghAutoLoadedRef.current = true
+    const hasFreshCache = Boolean(
+      profile?.github?.source_only &&
+      cachedList.some((p) => Object.prototype.hasOwnProperty.call(p || {}, 'readme_found'))
+    )
+    handleFetchGithubProjects({ refresh: !hasFreshCache, useAi: false, quiet: true })
+  }, [section, ghUserInput, profile?.github_user, profile?.github?.projects?.length])
 
   async function loadDraft() {
     setBusy('load')
@@ -121,6 +171,7 @@ export default function ResumeEditorTab({
       return next
     })
     setDirty(true)
+    setFormSyncedToLatex(false)
   }
 
   function scheduleAtsRefresh(nextDraft) {
@@ -145,6 +196,7 @@ export default function ResumeEditorTab({
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
       }
     } catch (e) {
       if (!quiet) onNotify(e.message, 'err')
@@ -169,6 +221,7 @@ export default function ResumeEditorTab({
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
       }
       setDirty(false)
       onNotify('Resume draft saved.', 'ok')
@@ -198,6 +251,7 @@ export default function ResumeEditorTab({
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
       }
       const rescored = res.rescore?.updated ?? res.rescore?.rescored
       onNotify(
@@ -253,6 +307,7 @@ export default function ResumeEditorTab({
       setDraft(res.draft)
       setAts(res.ats || null)
       setDirty(true)
+      setFormSyncedToLatex(false)
       if (res.ats?.overall_score !== undefined) onScoreChange?.(res.ats.overall_score)
       onNotify('Re-imported sections from your current uploaded resume & profile. Review and click Save Draft or Save & Activate PDF.', 'ok')
     } catch (e) {
@@ -280,6 +335,7 @@ export default function ResumeEditorTab({
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
       }
       const engineLbl =
         res.suggestions?.engine === 'gemini'
@@ -305,6 +361,7 @@ export default function ResumeEditorTab({
       })
       setLatexCode(res.latex || '')
       setLatexDirty(false)
+      setFormSyncedToLatex(true)
       if (!quiet) onNotify('Generated Overleaf LaTeX (.tex) from your resume draft.', 'ok')
     } catch (e) {
       if (!quiet) onNotify(e.message, 'err')
@@ -332,9 +389,11 @@ export default function ResumeEditorTab({
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
       }
       setDirty(true)
       setLatexDirty(false)
+      setFormSyncedToLatex(true)
       const gateMsg = res.ats?.ats_friendly === false ? 'Fix ATS format blockers highlighted in ATS badge' : 'ATS-Friendly Gate Passed'
       onNotify(`Parsed Overleaf .tex into Resume Editor (${gateMsg} · ATS ${res.ats?.overall_score ?? '--'}%).`, 'ok')
     } catch (e) {
@@ -383,6 +442,223 @@ export default function ResumeEditorTab({
       return { ...cur, skills }
     })
     onNotify(`Added "${clean}" to Skills.`, 'ok')
+  }
+
+  function normProjKey(s) {
+    return String(s || '').toLowerCase().replace(/[^a-z0-9]+/g, '')
+  }
+
+  function ghRepoKey(gp) {
+    return String(gp?.link || gp?.repo_name || gp?.name || '').trim().toLowerCase().replace(/\/+$/, '')
+  }
+
+  function isGithubProjectInDraft(ghProj, curDraft = draft) {
+    const linkKey = String(ghProj?.link || '').trim().toLowerCase().replace(/\/+$/, '')
+    const nameKey = normProjKey(ghProj?.name)
+    const rawKey = normProjKey(ghProj?.repo_name)
+    return (curDraft?.projects || []).some((p) => {
+      const pLink = String(p?.link || '').trim().toLowerCase().replace(/\/+$/, '')
+      const pName = normProjKey(p?.name)
+      return (linkKey && pLink && linkKey === pLink) || (nameKey && pName && nameKey === pName) || (rawKey && pName && rawKey === pName)
+    })
+  }
+
+  async function handleFetchGithubProjects({ refresh = true, useAi = false, quiet = false } = {}) {
+    setBusy(useAi ? 'gh_ai' : 'gh_projects')
+    try {
+      const res = await apiFetch('/api/resume/github-projects', {
+        method: 'POST',
+        body: { github_user: ghUserInput.trim(), refresh, use_ai: useAi },
+      })
+      const items = res.projects || []
+      setGhFetchedProjects(items)
+      setGhEngine(res.engine || 'readme_summary')
+      setGhSyncedUser(res.username || ghUserInput.trim())
+      if (res.username) setGhUserInput(res.username)
+      setGhSelectedKeys({})
+      if (!quiet) {
+        if (items.length === 0) {
+          onNotify(`No eligible public repos found for @${res.username || ghUserInput}.`, 'warn')
+        } else if (useAi) {
+          onNotify(`Summarized ${items.length} GitHub project(s) (${res.engine}) — check projects to add.`, 'ok')
+        } else {
+          onNotify(`Fetched ${items.length} project(s) & READMEs from @${res.username} — review concepts and check projects to add.`, 'ok')
+        }
+      }
+      if (refresh) {
+        await onReloadAll?.()
+      }
+    } catch (e) {
+      if (!quiet) onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  function updateFetchedProject(idx, patch) {
+    setGhFetchedProjects((prev) => prev.map((item, i) => (i === idx ? { ...item, ...patch } : item)))
+  }
+
+  function toggleGhSelect(gp) {
+    const key = ghRepoKey(gp)
+    if (!key) return
+    setGhSelectedKeys((prev) => ({ ...prev, [key]: !prev[key] }))
+  }
+
+  function buildGithubProjectPayload(item) {
+    const cleanBullets = (Array.isArray(item?.bullets) ? item.bullets : [])
+      .map((b) => String(b || '').trim())
+      .filter(Boolean)
+      .slice(0, 2)
+    return {
+      name: item?.name || '',
+      tech: item?.tech || '',
+      link: item?.link || '',
+      bullets: cleanBullets.length ? cleanBullets : [item?.concept || ''].filter(Boolean),
+    }
+  }
+
+  function findMatchingGithubRepo(pr) {
+    if (!pr || ghFetchedProjects.length === 0) return null
+    const pLink = String(pr.link || '').trim().toLowerCase().replace(/\/+$/, '')
+    const pName = normProjKey(pr.name)
+    if (pLink) {
+      const byLink = ghFetchedProjects.find((gp) => String(gp.link || '').trim().toLowerCase().replace(/\/+$/, '') === pLink)
+      if (byLink) return byLink
+    }
+    if (!pName) return null
+    const exact = ghFetchedProjects.find((gp) => normProjKey(gp.name) === pName || normProjKey(gp.repo_name) === pName)
+    if (exact) return exact
+    if (pName.length >= 4) {
+      return ghFetchedProjects.find((gp) => {
+        const g1 = normProjKey(gp.name)
+        const g2 = normProjKey(gp.repo_name)
+        return (g1 && (g1.includes(pName) || pName.includes(g1))) || (g2 && (g2.includes(pName) || pName.includes(g2)))
+      }) || null
+    }
+    return null
+  }
+
+  async function applyRepoToProjectCard(idx, gp, { mode = 'full', useAi = false } = {}) {
+    if (!gp) return
+    const payload = buildGithubProjectPayload(gp)
+    updateDraft((cur) => {
+      const list = [...(cur.projects || [])]
+      const prev = list[idx] || {}
+      if (mode === 'url_only') {
+        list[idx] = {
+          ...prev,
+          link: payload.link || prev.link || '',
+          tech: prev.tech || payload.tech || '',
+        }
+      } else {
+        list[idx] = {
+          name: payload.name || prev.name || '',
+          tech: payload.tech || prev.tech || '',
+          link: payload.link || prev.link || '',
+          bullets: payload.bullets.length ? payload.bullets : (prev.bullets || ['']),
+        }
+      }
+      return { ...cur, projects: list }
+    })
+
+    if (!useAi) {
+      onNotify(
+        mode === 'url_only'
+          ? `Linked ${gp.name} GitHub URL to "${draft?.projects?.[idx]?.name || gp.name}".`
+          : `Filled "${gp.name}" details & description from GitHub.`,
+        'ok',
+      )
+      return
+    }
+
+    setAiRepoLoadingIdx(idx)
+    try {
+      const res = await apiFetch('/api/resume/github-project-ai', {
+        method: 'POST',
+        body: {
+          name: gp.name || '',
+          repo_name: gp.repo_name || '',
+          link: gp.link || '',
+          tech: gp.tech || '',
+          concept: gp.concept || '',
+          readme_excerpt: gp.readme_excerpt || '',
+          bullets: Array.isArray(gp.bullets) ? gp.bullets : [],
+        },
+      })
+      const aiProj = res?.project
+      if (aiProj) {
+        updateDraft((cur) => {
+          const list = [...(cur.projects || [])]
+          if (!list[idx]) return cur
+          list[idx] = {
+            name: aiProj.name || list[idx].name || '',
+            tech: aiProj.tech || list[idx].tech || '',
+            link: aiProj.link || list[idx].link || '',
+            bullets: Array.isArray(aiProj.bullets) && aiProj.bullets.length ? aiProj.bullets : (list[idx].bullets || ['']),
+          }
+          return { ...cur, projects: list }
+        })
+        onNotify(
+          `Generated "${aiProj.name}" stack & bullets (${res.engine || 'ai'}). You can edit any field below.`,
+          'ok',
+        )
+      }
+    } catch (e) {
+      onNotify(`Filled GitHub README summary (AI polish unavailable: ${e.message}).`, 'mid')
+    } finally {
+      setAiRepoLoadingIdx((cur) => (cur === idx ? null : cur))
+    }
+  }
+
+  function importGithubProjects(items, { replaceExisting = false, replaceAll = false } = {}) {
+    if (!items || items.length === 0) return
+    let addedCount = 0
+    let updatedCount = 0
+    updateDraft((cur) => {
+      if (replaceAll) {
+        addedCount = items.length
+        return { ...cur, projects: items.map(buildGithubProjectPayload) }
+      }
+      const nextProjects = [...(cur.projects || [])]
+      for (const item of items) {
+        const payload = buildGithubProjectPayload(item)
+        const linkKey = String(item?.link || '').trim().toLowerCase().replace(/\/+$/, '')
+        const nameKey = normProjKey(item?.name)
+        const rawKey = normProjKey(item?.repo_name)
+        const existingIdx = nextProjects.findIndex((p) => {
+          const pLink = String(p?.link || '').trim().toLowerCase().replace(/\/+$/, '')
+          const pName = normProjKey(p?.name)
+          return (linkKey && pLink && linkKey === pLink) || (nameKey && pName && nameKey === pName) || (rawKey && pName && rawKey === pName)
+        })
+        if (existingIdx >= 0) {
+          if (replaceExisting) {
+            nextProjects[existingIdx] = payload
+            updatedCount += 1
+          }
+          continue
+        }
+        nextProjects.push(payload)
+        addedCount += 1
+      }
+      return { ...cur, projects: nextProjects }
+    })
+    if (replaceAll) {
+      const clearKeys = { ...ghSelectedKeys }
+      for (const it of items) delete clearKeys[ghRepoKey(it)]
+      setGhSelectedKeys(clearKeys)
+      onNotify(`Replaced Projects section with ${items.length} selected GitHub repository(ies).`, 'ok')
+    } else if (addedCount > 0 || updatedCount > 0) {
+      const clearKeys = { ...ghSelectedKeys }
+      for (const it of items) delete clearKeys[ghRepoKey(it)]
+      setGhSelectedKeys(clearKeys)
+      const parts = []
+      if (addedCount) parts.push(`Added ${addedCount}`)
+      if (updatedCount) parts.push(`Updated ${updatedCount}`)
+      onNotify(`${parts.join(' & ')} GitHub project(s) in your resume.`, 'ok')
+    } else {
+      onNotify('Selected GitHub project(s) are already in your resume.', 'mid')
+    }
   }
 
   function cleanNoCompanyExperiences() {
@@ -631,7 +907,7 @@ export default function ResumeEditorTab({
                   className={`resume-sec-pill ${section === t.id ? 'active' : ''}`}
                   onClick={() => {
                     setSection(t.id)
-                    if (t.id === 'latex' && (!latexCode || !latexDirty)) {
+                    if (t.id === 'latex' && (!latexCode || (!latexDirty && !formSyncedToLatex))) {
                       syncDraftToLatex(draft, true)
                     }
                   }}
@@ -809,7 +1085,7 @@ export default function ResumeEditorTab({
                       <Wand2 size={12} /> Keep Company Experiences Only → Move Rest to Projects
                     </button>
                     <button type="button" className="btn sm" disabled={!!busy} onClick={handleReimport}>
-                      <RotateCcw size={12} /> Re-import Cleanly from Uploaded PDF
+                      <RotateCcw size={12} /> Re-import Cleanly from Uploaded Resume
                     </button>
                   </div>
                 </div>
@@ -970,13 +1246,259 @@ export default function ResumeEditorTab({
           )}
 
           {/* 5. PROJECTS */}
-          {section === 'projects' && (
+          {section === 'projects' && (() => {
+            const q = ghSearch.trim().toLowerCase()
+            const filteredRepos = ghFetchedProjects
+              .map((gp, idx) => ({ gp, idx }))
+              .filter(({ gp }) => {
+                if (!q) return true
+                return (
+                  (gp.name || '').toLowerCase().includes(q) ||
+                  (gp.tech || '').toLowerCase().includes(q) ||
+                  (gp.concept || '').toLowerCase().includes(q) ||
+                  (gp.bullets || []).some((b) => (b || '').toLowerCase().includes(q))
+                )
+              })
+            const selectedRepos = ghFetchedProjects.filter((gp) => ghSelectedKeys[ghRepoKey(gp)])
+            const newRepos = filteredRepos.filter(({ gp }) => !isGithubProjectInDraft(gp))
+            return (
             <div style={{ display: 'grid', gap: 12 }}>
-              {(draft.projects || []).map((pr, idx) => (
-                <div key={idx} className="resume-item-box">
-                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                    <strong style={{ fontSize: '0.86rem' }}>{pr.name || `Project #${idx + 1}`}</strong>
-                    <div style={{ display: 'flex', gap: 4 }}>
+              <div className="resume-item-box" style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                  <div>
+                    <strong style={{ fontSize: '0.86rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Github size={15} /> GitHub Projects Browser &amp; README Summarizer
+                    </strong>
+                    <div style={{ fontSize: '0.73rem', color: 'var(--muted)', marginTop: 2 }}>
+                      Lists only repositories you uploaded on GitHub (excludes forks) with auto-extracted concepts &amp; 1–2 line README summaries. Check projects below to add or replace your Projects section.
+                    </div>
+                  </div>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                    <input
+                      className="input"
+                      style={{ width: 195 }}
+                      placeholder="GitHub username or URL"
+                      value={ghUserInput}
+                      onChange={(e) => setGhUserInput(e.target.value)}
+                    />
+                    <button type="button" className="btn sm primary" disabled={!!busy} onClick={() => handleFetchGithubProjects({ refresh: true, useAi: false })}>
+                      <RefreshCw size={12} /> {busy === 'gh_projects' ? 'Fetching...' : 'Fetch All & READMEs'}
+                    </button>
+                    {ghFetchedProjects.length > 0 && (
+                      <button
+                        type="button"
+                        className="btn sm"
+                        disabled={!!busy || !hasAiKey}
+                        title={hasAiKey ? 'Polish every repo concept & 1-2 line description with your AI key' : 'Add a Gemini or Claude key in Settings for AI polish (README summary already works free)'}
+                        onClick={() => handleFetchGithubProjects({ refresh: false, useAi: true })}
+                      >
+                        <Sparkles size={12} /> {busy === 'gh_ai' ? 'Summarizing...' : 'AI Polish Summaries'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {ghFetchedProjects.length > 0 && (
+                  <>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 8, paddingTop: 4, borderTop: '1px solid var(--border)' }}>
+                      <div style={{ position: 'relative', flex: '1 1 220px', minWidth: 180 }}>
+                        <Search size={13} style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+                        <input
+                          className="input"
+                          style={{ paddingLeft: 28, fontSize: '0.78rem' }}
+                          placeholder={`Filter ${ghFetchedProjects.length} repos from @${ghSyncedUser || 'github'}...`}
+                          value={ghSearch}
+                          onChange={(e) => setGhSearch(e.target.value)}
+                        />
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
+                        <span style={{ fontSize: '0.73rem', color: 'var(--muted)' }}>
+                          Showing {filteredRepos.length}/{ghFetchedProjects.length}
+                          {ghEngine && ghEngine !== 'readme_summary' ? ` · ${ghEngine} polished` : ''}
+                        </span>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={filteredRepos.length === 0}
+                          onClick={() => {
+                            const next = { ...ghSelectedKeys }
+                            filteredRepos.forEach(({ gp }) => { next[ghRepoKey(gp)] = true })
+                            setGhSelectedKeys(next)
+                          }}
+                        >
+                          Select All ({filteredRepos.length})
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={newRepos.length === 0}
+                          onClick={() => {
+                            const next = { ...ghSelectedKeys }
+                            newRepos.forEach(({ gp }) => { next[ghRepoKey(gp)] = true })
+                            setGhSelectedKeys(next)
+                          }}
+                        >
+                          Select New ({newRepos.length})
+                        </button>
+                        {selectedRepos.length > 0 && (
+                          <button type="button" className="btn sm" onClick={() => setGhSelectedKeys({})}>
+                            Clear
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={selectedRepos.length === 0}
+                          title="Append checked GitHub repos to your Projects section"
+                          onClick={() => importGithubProjects(selectedRepos, { replaceExisting: true })}
+                        >
+                          <Plus size={12} /> Add Selected ({selectedRepos.length})
+                        </button>
+                        <button
+                          type="button"
+                          className="btn sm green"
+                          disabled={selectedRepos.length === 0}
+                          title="Keep ONLY the checked GitHub repos in your Projects section"
+                          onClick={() => importGithubProjects(selectedRepos, { replaceAll: true })}
+                        >
+                          <Check size={12} /> Use Selected Only ({selectedRepos.length})
+                        </button>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'grid', gap: 8, maxHeight: 380, overflowY: 'auto', paddingRight: 2 }}>
+                      {filteredRepos.map(({ gp, idx: gIdx }) => {
+                        const added = isGithubProjectInDraft(gp)
+                        const k = ghRepoKey(gp)
+                        const checked = Boolean(ghSelectedKeys[k])
+                        const b1 = gp.bullets?.[0] ?? ''
+                        const b2 = gp.bullets?.[1] ?? ''
+                        return (
+                          <div
+                            key={`${k}-${gIdx}`}
+                            style={{
+                              display: 'grid',
+                              gap: 6,
+                              background: 'var(--panel)',
+                              border: `1px solid ${checked ? 'var(--accent)' : 'var(--border)'}`,
+                              borderRadius: 8,
+                              padding: '9px 11px',
+                            }}
+                          >
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                              <label style={{ display: 'flex', alignItems: 'flex-start', gap: 8, cursor: 'pointer', flex: 1, minWidth: 0 }}>
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => toggleGhSelect(gp)}
+                                  style={{ marginTop: 3 }}
+                                />
+                                <div style={{ minWidth: 0, flex: 1 }}>
+                                  <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6, fontSize: '0.83rem', fontWeight: 700 }}>
+                                    <span>{gp.name}</span>
+                                    {gp.stars > 0 && <span className="pill" style={{ fontSize: '0.68rem', padding: '1px 6px' }}>★ {gp.stars}</span>}
+                                    <span className={`pill ${gp.readme_found ? 'high' : ''}`} style={{ fontSize: '0.68rem', padding: '1px 6px' }}>
+                                      {gp.readme_found ? 'README Summary' : 'Repo Metadata'}
+                                    </span>
+                                    {added && (
+                                      <span className="pill high" style={{ fontSize: '0.68rem', padding: '1px 6px' }}>
+                                        In Resume ✓
+                                      </span>
+                                    )}
+                                  </div>
+                                  {gp.concept && (
+                                    <div style={{ fontSize: '0.75rem', color: 'var(--text)', marginTop: 3 }}>
+                                      <strong>Concept:</strong> {gp.concept}
+                                    </div>
+                                  )}
+                                </div>
+                              </label>
+                              <button
+                                type="button"
+                                className={`btn sm ${added ? '' : 'primary'}`}
+                                style={{ flexShrink: 0 }}
+                                onClick={() => importGithubProjects([gp], { replaceExisting: added })}
+                              >
+                                {added ? <><RefreshCw size={11} /> Update</> : <><Plus size={12} /> Add</>}
+                              </button>
+                            </div>
+
+                            <div className="grid-2" style={{ gap: 6, paddingLeft: 22 }}>
+                              <input
+                                className="input"
+                                style={{ fontSize: '0.75rem', padding: '5px 8px' }}
+                                placeholder="Tech Stack (e.g. Python, FastAPI, React)"
+                                value={gp.tech || ''}
+                                onChange={(e) => updateFetchedProject(gIdx, { tech: e.target.value })}
+                              />
+                              <input
+                                className="input"
+                                style={{ fontSize: '0.75rem', padding: '5px 8px' }}
+                                placeholder="Project Concept (1-sentence idea)"
+                                value={gp.concept || ''}
+                                onChange={(e) => updateFetchedProject(gIdx, { concept: e.target.value })}
+                              />
+                            </div>
+                            <div style={{ display: 'grid', gap: 5, paddingLeft: 22 }}>
+                              <input
+                                className="input"
+                                style={{ fontSize: '0.75rem', padding: '5px 8px' }}
+                                placeholder="Resume Line 1 (what it does & core tech)"
+                                value={b1}
+                                onChange={(e) => updateFetchedProject(gIdx, { bullets: [e.target.value, b2] })}
+                              />
+                              <input
+                                className="input"
+                                style={{ fontSize: '0.75rem', padding: '5px 8px' }}
+                                placeholder="Resume Line 2 (optional key feature / impact)"
+                                value={b2}
+                                onChange={(e) => updateFetchedProject(gIdx, { bullets: [b1, e.target.value] })}
+                              />
+                            </div>
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
+              {(draft.projects || []).map((pr, idx) => {
+                const matchedRepo = findMatchingGithubRepo(pr)
+                const hasExactRepoUrl = Boolean(pr.link && !/^https?:\/\/(?:www\.)?github\.com\/[^/]+\/?$/i.test(pr.link.trim()))
+                const urlQuery = urlDropdownTyped && !/^https?:\/\//i.test((pr.link || '').trim()) ? (pr.link || '').trim().toLowerCase() : ''
+                const urlMenuRepos = urlQuery
+                  ? ghFetchedProjects.filter((gp) =>
+                      (gp.name || '').toLowerCase().includes(urlQuery) ||
+                      (gp.tech || '').toLowerCase().includes(urlQuery) ||
+                      (gp.link || '').toLowerCase().includes(urlQuery) ||
+                      (gp.concept || '').toLowerCase().includes(urlQuery)
+                    )
+                  : ghFetchedProjects
+                return (
+                <div key={idx} className="resume-item-box" style={{ position: 'relative' }}>
+                  <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, gap: 8 }}>
+                    <strong style={{ fontSize: '0.86rem', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                      {pr.name || `Project #${idx + 1}`}
+                    </strong>
+                    <div style={{ display: 'flex', gap: 4, flexShrink: 0 }}>
+                      {(matchedRepo || pr.name || pr.link) && (
+                        <button
+                          type="button"
+                          className="btn sm"
+                          disabled={aiRepoLoadingIdx === idx}
+                          title="Generate or rewrite Project Name, Tech Stack & Highlights using AI from GitHub repo"
+                          onClick={() =>
+                            applyRepoToProjectCard(
+                              idx,
+                              matchedRepo || { name: pr.name, link: pr.link, tech: pr.tech, bullets: pr.bullets },
+                              { mode: 'full', useAi: true },
+                            )
+                          }
+                        >
+                          <Sparkles size={12} /> {aiRepoLoadingIdx === idx ? 'AI Writing...' : 'AI Write'}
+                        </button>
+                      )}
                       <button type="button" className="btn sm" disabled={idx === 0} onClick={() => updateDraft((c) => ({ ...c, projects: moveItem(c.projects, idx, -1) }))}>
                         <ArrowUp size={12} />
                       </button>
@@ -988,6 +1510,13 @@ export default function ResumeEditorTab({
                       </button>
                     </div>
                   </div>
+
+                  {aiRepoLoadingIdx === idx && (
+                    <div className="banner ok" style={{ marginBottom: 8, padding: '6px 10px', fontSize: '0.76rem', display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <Sparkles size={13} /> Writing Project Name, Tech Stack &amp; Bullet Highlights from your GitHub repository with AI...
+                    </div>
+                  )}
+
                   <div className="grid-2" style={{ marginBottom: 8 }}>
                     <input
                       className="input"
@@ -1014,19 +1543,196 @@ export default function ResumeEditorTab({
                       }
                     />
                   </div>
-                  <input
-                    className="input"
-                    style={{ marginBottom: 8 }}
-                    placeholder="GitHub / Live URL (optional)"
-                    value={pr.link || ''}
-                    onChange={(e) =>
-                      updateDraft((c) => {
-                        const list = [...c.projects]
-                        list[idx] = { ...list[idx], link: e.target.value }
-                        return { ...c, projects: list }
-                      })
-                    }
-                  />
+
+                  {/* Clickable GitHub / Live URL field that drops down uploaded GitHub repos */}
+                  <div style={{ position: 'relative', marginBottom: 8 }}>
+                    <div style={{ position: 'relative' }}>
+                      <Github size={13} style={{ position: 'absolute', left: 10, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)', pointerEvents: 'none' }} />
+                      <input
+                        className="input"
+                        style={{ paddingLeft: 28, paddingRight: 118 }}
+                        placeholder="GitHub / Live URL (click to pick your GitHub repository)"
+                        value={pr.link || ''}
+                        onFocus={() => {
+                          setOpenUrlMenuIdx(idx)
+                          setUrlDropdownTyped(false)
+                          if (ghFetchedProjects.length === 0 && (ghUserInput || profile?.github_user || profile?.github?.username)) {
+                            handleFetchGithubProjects({ refresh: false, useAi: false, quiet: true })
+                          }
+                        }}
+                        onClick={() => setOpenUrlMenuIdx(idx)}
+                        onBlur={() => {
+                          setTimeout(() => {
+                            setOpenUrlMenuIdx((cur) => (cur === idx ? null : cur))
+                          }, 180)
+                        }}
+                        onChange={(e) => {
+                          const val = e.target.value
+                          setUrlDropdownTyped(true)
+                          setOpenUrlMenuIdx(idx)
+                          updateDraft((c) => {
+                            const list = [...c.projects]
+                            list[idx] = { ...list[idx], link: val }
+                            return { ...c, projects: list }
+                          })
+                        }}
+                      />
+                      <button
+                        type="button"
+                        className="btn sm"
+                        style={{ position: 'absolute', right: 4, top: '50%', transform: 'translateY(-50%)', fontSize: '0.7rem', padding: '3px 7px' }}
+                        onMouseDown={(e) => {
+                          e.preventDefault()
+                          if (openUrlMenuIdx === idx) {
+                            setOpenUrlMenuIdx(null)
+                          } else {
+                            setUrlDropdownTyped(false)
+                            setOpenUrlMenuIdx(idx)
+                            if (ghFetchedProjects.length === 0 && (ghUserInput || profile?.github_user || profile?.github?.username)) {
+                              handleFetchGithubProjects({ refresh: false, useAi: false, quiet: true })
+                            }
+                          }
+                        }}
+                      >
+                        Repos ({ghFetchedProjects.length}) ▾
+                      </button>
+                    </div>
+
+                    {openUrlMenuIdx === idx && (
+                      <div
+                        style={{
+                          position: 'absolute',
+                          top: 'calc(100% + 4px)',
+                          left: 0,
+                          right: 0,
+                          zIndex: 50,
+                          background: 'var(--bg-card, #111827)',
+                          border: '1px solid var(--accent)',
+                          borderRadius: 10,
+                          boxShadow: '0 14px 36px rgba(0, 0, 0, 0.5)',
+                          maxHeight: 270,
+                          overflowY: 'auto',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            alignItems: 'center',
+                            padding: '7px 10px',
+                            borderBottom: '1px solid var(--border)',
+                            fontSize: '0.73rem',
+                            color: 'var(--muted)',
+                            position: 'sticky',
+                            top: 0,
+                            background: 'var(--bg-card, #111827)',
+                          }}
+                        >
+                          <span>
+                            Uploaded GitHub Repos {ghSyncedUser ? `(@${ghSyncedUser})` : ''} — click to {hasAiKey ? 'AI-fill Name, Stack & Bullets' : 'auto-fill'}
+                          </span>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onMouseDown={(e) => {
+                              e.preventDefault()
+                              handleFetchGithubProjects({ refresh: true, useAi: false })
+                            }}
+                          >
+                            <RefreshCw size={11} /> Refresh
+                          </button>
+                        </div>
+
+                        {busy === 'gh_projects' && ghFetchedProjects.length === 0 ? (
+                          <div style={{ padding: '12px 12px', fontSize: '0.78rem', color: 'var(--muted)' }}>
+                            Fetching your uploaded GitHub repositories...
+                          </div>
+                        ) : urlMenuRepos.length === 0 ? (
+                          <div style={{ padding: '12px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, fontSize: '0.77rem', color: 'var(--muted)' }}>
+                            <span>
+                              {ghFetchedProjects.length === 0
+                                ? 'No GitHub repositories loaded yet.'
+                                : 'No repository matched your filter — keep typing URL or click Refresh.'}
+                            </span>
+                            {ghFetchedProjects.length === 0 && (
+                              <button
+                                type="button"
+                                className="btn sm primary"
+                                onMouseDown={(e) => {
+                                  e.preventDefault()
+                                  handleFetchGithubProjects({ refresh: true, useAi: false })
+                                }}
+                              >
+                                Fetch My Repos
+                              </button>
+                            )}
+                          </div>
+                        ) : (
+                          urlMenuRepos.map((gp, gIdx) => (
+                            <button
+                              key={`${gp.name}-${gIdx}`}
+                              type="button"
+                              style={{
+                                width: '100%',
+                                textAlign: 'left',
+                                background: 'transparent',
+                                border: 'none',
+                                borderBottom: '1px solid var(--border)',
+                                padding: '8px 11px',
+                                cursor: 'pointer',
+                                color: 'var(--text)',
+                                display: 'grid',
+                                gap: 2,
+                              }}
+                              onMouseDown={(e) => {
+                                e.preventDefault()
+                                setOpenUrlMenuIdx(null)
+                                setUrlDropdownTyped(false)
+                                applyRepoToProjectCard(idx, gp, { mode: 'full', useAi: true })
+                              }}
+                            >
+                              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                                <strong style={{ fontSize: '0.8rem' }}>{gp.name}</strong>
+                                <span style={{ fontSize: '0.7rem', color: 'var(--muted)' }}>
+                                  {gp.tech || gp.language || 'GitHub Repo'}
+                                  {gp.stars > 0 ? ` · ★ ${gp.stars}` : ''}
+                                </span>
+                              </div>
+                              {(gp.concept || gp.bullets?.[0]) && (
+                                <div style={{ fontSize: '0.73rem', color: 'var(--muted)', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                  {gp.concept || gp.bullets[0]}
+                                </div>
+                              )}
+                            </button>
+                          ))
+                        )}
+                      </div>
+                    )}
+
+                    {matchedRepo && !hasExactRepoUrl && (
+                      <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginTop: 6, padding: '6px 9px', borderRadius: 7, background: 'var(--panel)', border: '1px dashed var(--border)', fontSize: '0.74rem' }}>
+                        <span style={{ color: 'var(--muted)' }}>
+                          Matched repo <strong>{matchedRepo.name}</strong> on GitHub:
+                        </span>
+                        <div style={{ display: 'flex', gap: 5 }}>
+                          <button
+                            type="button"
+                            className="btn sm primary"
+                            onClick={() => applyRepoToProjectCard(idx, matchedRepo, { mode: 'url_only', useAi: false })}
+                          >
+                            Link Repo URL
+                          </button>
+                          <button
+                            type="button"
+                            className="btn sm"
+                            onClick={() => applyRepoToProjectCard(idx, matchedRepo, { mode: 'full', useAi: true })}
+                          >
+                            <Sparkles size={11} /> AI Fill All
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
                   <label className="field-label">Highlights / Bullets</label>
                   <div style={{ display: 'grid', gap: 6 }}>
                     {(pr.bullets || []).map((b, bIdx) => (
@@ -1078,22 +1784,27 @@ export default function ResumeEditorTab({
                     </button>
                   </div>
                 </div>
-              ))}
+                )
+              })}
 
               <button
                 type="button"
                 className="btn"
-                onClick={() =>
+                onClick={() => {
                   updateDraft((c) => ({
                     ...c,
                     projects: [...(c.projects || []), { name: '', tech: '', link: '', bullets: [''] }],
                   }))
-                }
+                  if (ghFetchedProjects.length === 0 && (ghUserInput || profile?.github_user || profile?.github?.username)) {
+                    handleFetchGithubProjects({ refresh: false, useAi: false, quiet: true })
+                  }
+                }}
               >
-                <Plus size={14} /> Add Project
+                <Plus size={14} /> Add Project (or Pick from GitHub Repo)
               </button>
             </div>
-          )}
+            )
+          })()}
 
           {/* 6. EDUCATION */}
           {section === 'education' && (
@@ -1254,8 +1965,10 @@ export default function ResumeEditorTab({
             <div style={{ display: 'grid', gap: 12 }}>
               <div className="banner ok" style={{ fontSize: '0.8rem', lineHeight: 1.45 }}>
                 <strong>Overleaf LaTeX Two-Way Sync:</strong> Supports Jake&apos;s Resume macros (
-                <code>\section</code>, <code>\resumeSubheading</code>, <code>\resumeProjectHeading</code>, <code>\resumeItem</code>
-                ) with <code>hyphenat</code> disabled for clean 1-page ATS parsing.
+                <code>\resumeSubheading</code>, <code>\resumeProjectHeading</code>, <code>\resumeItem</code>),
+                standard Overleaf layouts (<code>\begin&#123;itemize&#125;[leftmargin=...]</code>, <code>tabular*</code>,{' '}
+                <code>\textbf</code> + <code>\hfill</code>, <code>rSection</code>/<code>rSubsection</code>), and custom{' '}
+                <code>\newcommand</code> macros.
               </div>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
                 <label className="btn sm" style={{ cursor: 'pointer' }}>
@@ -1553,14 +2266,31 @@ export default function ResumeEditorTab({
                   {(draft.experience || []).map((e, i) => {
                     const dates = [e.start, e.end].filter(Boolean).join(' – ')
                     const meta = [e.location, dates].filter(Boolean).join(' | ')
+                    const isLatexTpl = draft.template === 'latex'
+                    const subComp = e.role && e.company ? e.company : ''
                     return (
                       <div key={i} className="rp-entry">
-                        <div className="rp-entry-head">
-                          <span className="rp-entry-title">
-                            {[e.role, e.company].filter(Boolean).join(' — ')}
-                          </span>
-                          {meta && <span className="rp-entry-meta">{meta}</span>}
-                        </div>
+                        {isLatexTpl ? (
+                          <>
+                            <div className="rp-entry-head">
+                              <span className="rp-entry-title">{e.role || e.company}</span>
+                              {dates && <span className="rp-entry-dates">{dates}</span>}
+                            </div>
+                            {(subComp || e.location) && (
+                              <div className="rp-entry-sub">
+                                <span>{subComp}</span>
+                                <span>{e.location || ''}</span>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <div className="rp-entry-head">
+                            <span className="rp-entry-title">
+                              {[e.role, e.company].filter(Boolean).join(' — ')}
+                            </span>
+                            {meta && <span className="rp-entry-meta">{meta}</span>}
+                          </div>
+                        )}
                         {(e.bullets || []).filter(Boolean).length > 0 && (
                           <ul className="rp-bullets">
                             {(e.bullets || []).filter(Boolean).map((b, j) => <li key={j}>{b}</li>)}
@@ -1580,7 +2310,12 @@ export default function ResumeEditorTab({
                     <div key={i} className="rp-entry">
                       <div className="rp-entry-head">
                         <span className="rp-entry-title">
-                          {pr.name}{pr.tech ? <span className="rp-tech"> ({pr.tech})</span> : ''}
+                          {pr.name}
+                          {pr.tech && (
+                            <span className="rp-tech">
+                              {draft.template === 'latex' ? ` | ${pr.tech}` : ` (${pr.tech})`}
+                            </span>
+                          )}
                         </span>
                         {pr.link && <span className="rp-entry-meta">{pr.link}</span>}
                       </div>
@@ -1598,15 +2333,34 @@ export default function ResumeEditorTab({
               {(draft.education || []).some((ed) => ed.degree || ed.school) && (
                 <div className="rp-section">
                   <div className="rp-sec-title">Education</div>
-                  {(draft.education || []).map((ed, i) => (
-                    <div key={i} className="rp-entry">
-                      <div className="rp-entry-head">
-                        <span className="rp-entry-title">{[ed.degree, ed.school].filter(Boolean).join(' — ')}</span>
-                        <span className="rp-entry-meta">{[ed.location, ed.dates].filter(Boolean).join(' | ')}</span>
+                  {(draft.education || []).map((ed, i) => {
+                    const isLatexTpl = draft.template === 'latex'
+                    const subDeg = ed.school && ed.degree ? ed.degree : ''
+                    return (
+                      <div key={i} className="rp-entry">
+                        {isLatexTpl ? (
+                          <>
+                            <div className="rp-entry-head">
+                              <span className="rp-entry-title">{ed.school || ed.degree}</span>
+                              {ed.location && <span className="rp-entry-dates">{ed.location}</span>}
+                            </div>
+                            {(subDeg || ed.dates) && (
+                              <div className="rp-entry-sub">
+                                <span>{subDeg}</span>
+                                <span>{ed.dates || ''}</span>
+                              </div>
+                            )}
+                          </>
+                        ) : (
+                          <div className="rp-entry-head">
+                            <span className="rp-entry-title">{[ed.degree, ed.school].filter(Boolean).join(' — ')}</span>
+                            <span className="rp-entry-meta">{[ed.location, ed.dates].filter(Boolean).join(' | ')}</span>
+                          </div>
+                        )}
+                        {ed.details && <div className="rp-subtext">{ed.details}</div>}
                       </div>
-                      {ed.details && <div className="rp-subtext">{ed.details}</div>}
-                    </div>
-                  ))}
+                    )
+                  })}
                 </div>
               )}
 

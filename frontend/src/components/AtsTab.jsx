@@ -33,7 +33,9 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
 
       const res = await apiFetch('/api/ats/analyze', { method: 'POST', body: fd })
       setResult(res)
-      onScoreChange?.(res.report?.overall_score ?? null)
+      if (!fileOverride || res.updated_profile_resume) {
+        onScoreChange?.(res.report?.overall_score ?? null)
+      }
       if (res.updated_profile_resume) {
         onNotify('ATS scan complete and uploaded file saved as your active resume!', 'ok')
         await onReloadAll()
@@ -51,7 +53,7 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
     if (hasSavedResume && !result) {
       runAnalyze(false, null)
     }
-  }, [hasSavedResume])
+  }, [hasSavedResume, profile?.resume_filename])
 
   const report = result?.report
   const aiReview = result?.ai_review
@@ -111,8 +113,15 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
               )}
             </div>
             <div style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
-              Active file: <strong>{draftFile ? draftFile.name : (profile?.resume_filename || 'None uploaded yet')}</strong>
+              {draftFile
+                ? <>Testing file: <strong>{draftFile.name}</strong></>
+                : <>Uploaded active resume: <strong>{profile?.resume_filename || 'None uploaded yet'}</strong></>}
             </div>
+            {!draftFile && (
+              <div style={{ fontSize: '0.73rem', color: 'var(--muted)', marginTop: 4 }}>
+                Audits your saved uploaded file directly (unsaved drafts in Resume Editor won&apos;t change this score until you Save &amp; Activate PDF).
+              </div>
+            )}
             {draftFile && (
               <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, marginTop: 8, fontSize: '0.82rem' }}>
                 <input type="checkbox" checked={setAsActive} onChange={(e) => setSetAsActive(e.target.checked)} />

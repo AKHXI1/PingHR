@@ -11,9 +11,11 @@ from backend.models import DEFAULT_ATS_DEFAULTS, User, UserProfile, UserSecrets
 from backend.security import decrypt_secret, effective_daily_cap, encrypt_secret, get_current_user, is_user_premium
 from backend.services.matcher import (
     SKILLS,
+    extract_github_username_from_profile,
     extract_resume_text,
     find_skills,
     get_profile_skills,
+    normalize_github_username,
     sync_github_profile,
 )
 from backend.services.outreach import test_user_smtp
@@ -168,10 +170,12 @@ def update_profile(payload: ProfileUpdateIn, current_user: User = Depends(get_cu
     prof = _get_or_init_profile(db, current_user)
     sec = _get_or_init_secrets(db, current_user)
 
-    for field in ("full_name", "contact_email", "phone", "location", "headline", "summary", "availability_note", "github_user"):
+    for field in ("full_name", "contact_email", "phone", "location", "headline", "summary", "availability_note"):
         val = getattr(payload, field)
         if val is not None:
             setattr(prof, field, val.strip())
+    if payload.github_user is not None:
+        prof.github_user = normalize_github_username(payload.github_user)
     if payload.full_name is not None and payload.full_name.strip():
         current_user.full_name = payload.full_name.strip()
     if payload.links is not None:
@@ -365,15 +369,26 @@ def download_resume_file(current_user: User = Depends(get_current_user), db: Ses
     )
 
 
+class GithubSyncIn(BaseModel):
+    github_user: str | None = None
+
+
 @router.post("/github-sync")
-def github_sync(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+def github_sync(
+    payload: GithubSyncIn | None = None,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
     prof = _get_or_init_profile(db, current_user)
-    if not (prof.github_user or "").strip():
+    req_user = normalize_github_username(payload.github_user or "") if payload else ""
+    gh_user = req_user or extract_github_username_from_profile(prof)
+    if not gh_user:
         raise HTTPException(status_code=400, detail="Set your GitHub username first.")
     try:
-        gh = sync_github_profile(prof.github_user)
+        gh = sync_github_profile(gh_user)
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"GitHub sync failed: {e}")
+    prof.github_user = gh_user
     prof.github_cache_json = json.dumps(gh)
     safe_commit(db)
     return {"ok": True, "github": gh, "all_skills": get_profile_skills(prof)}
