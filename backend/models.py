@@ -292,6 +292,9 @@ class UserAutopilotState(Base):
     imap_uid_validity = Column(String(32), default="", nullable=False)
     last_reply_uid = Column(Integer, default=0, nullable=False)
     last_reply_checked_at = Column(String(40), default="", nullable=False)
+    sent_uid_validity = Column(String(32), default="", nullable=False)
+    last_sent_uid = Column(Integer, default=0, nullable=False)
+    last_sent_synced_at = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)
     logs_json = Column(Text, default="[]", nullable=False)
 
@@ -346,6 +349,7 @@ class SentRecipient(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True)
     dedupe_key = Column(String(255), nullable=False)
     email = Column(String(255), default="", nullable=False)
+    job_key = Column(String(255), default="", nullable=False)
     company_key = Column(String(120), default="", nullable=False)
     role_key = Column(String(120), default="", nullable=False)
     company = Column(String(160), default="", nullable=False)

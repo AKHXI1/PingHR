@@ -136,3 +136,14 @@ def init_db():
                 conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_uid INTEGER NOT NULL DEFAULT 0"))
             if "last_reply_checked_at" not in acols:
                 conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_checked_at VARCHAR(40) NOT NULL DEFAULT ''"))
+            if "sent_uid_validity" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN sent_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
+            if "last_sent_uid" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_uid INTEGER NOT NULL DEFAULT 0"))
+            if "last_sent_synced_at" not in acols:
+                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_synced_at VARCHAR(40) NOT NULL DEFAULT ''"))
+    if "sent_recipients" in inspector.get_table_names():
+        srcols = {c["name"] for c in inspector.get_columns("sent_recipients")}
+        if "job_key" not in srcols:
+            with engine.begin() as conn:
+                conn.execute(text("ALTER TABLE sent_recipients ADD COLUMN job_key VARCHAR(255) NOT NULL DEFAULT ''"))

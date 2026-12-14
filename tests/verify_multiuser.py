@@ -964,12 +964,19 @@ def main():
                 assert res_2["incremental"] is True and res_2["matched"] == 1, res_2
                 assert sdb.query(_UAP).filter(_UAP.user_id == alice_uid).first().last_reply_uid == 12
 
-            # 7m. Sent Mail IMAP header sync & portable Export/Import sync prevents duplicate outreach across deployments
-            from backend.services.outreach import sync_user_sent_mail, apply_user_jobs_batch
+            # 7m. Sent Mail IMAP header+body sync & Job ID / date-aware dedupe (never blocks new Job IDs or different roles!)
+            from datetime import datetime as _dt
+            from backend.services.outreach import (
+                sync_user_sent_mail,
+                apply_user_jobs_batch,
+                reconcile_queue_with_sent_history,
+                classify_reply_stage,
+                classify_reply_kind,
+            )
             from backend.services.storage import export_user_sync_bundle, import_user_sync_bundle
 
-            jl_dup_sent = _JL(source="infopark", ext_id="dup-sent-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/881", description="Python FastAPI role", email="hr@alreadyemailed.example")
-            jl_dup_sync = _JL(source="company_careers", ext_id="dup-sync-1", title="Full Stack Developer", company="SyncedLocalCo", location="Remote", url="https://syncedlocal.example/jobs/2", description="Python React", email="talent@syncedlocal.example")
+            jl_dup_sent = _JL(source="infopark", ext_id="dup-sent-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/881", description="Python FastAPI role", email="hr@alreadyemailed.example", posted="09-12-2026")
+            jl_dup_sync = _JL(source="company_careers", ext_id="dup-sync-1", title="Full Stack Developer", company="SyncedLocalCo", location="Remote", url="https://syncedlocal.example/jobs/2", description="Python React", email="talent@syncedlocal.example", posted="2026-12-10")
             sdb.add_all([jl_dup_sent, jl_dup_sync])
             sdb.flush()
             uj_dup_sent = _UJ(user_id=alice_uid, job_id=jl_dup_sent.id, score=85.0, status="new")
@@ -995,6 +1002,8 @@ def main():
                     if cmd == "search":
                         return ("OK", [b"201 202"])
                     uid_val = args[0].decode() if isinstance(args[0], bytes) else str(args[0])
+                    if len(args) >= 2 and "TEXT" in str(args[1]):
+                        return ("OK", [(b"body", b"Hi AlreadyEmailedCo Hiring Team,\r\n\r\nApplying for Backend Python Engineer at AlreadyEmailedCo.")])
                     if uid_val == "201":
                         hdr = b"To: hr@alreadyemailed.example\r\nSubject: Application for Backend Python Engineer at AlreadyEmailedCo\r\nDate: Fri, 11 Dec 2026 09:00:00 +0000\r\n\r\n"
                     else:
@@ -1008,12 +1017,9 @@ def main():
 
             # Export from Alice and import into Carol (simulating local DB -> deployed Vercel/Render website!)
             carol_uid = cr_res["user"]["id"]
-            jl_carol_queued = _JL(source="infopark", ext_id="carol-q-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/881", description="Python role", email="hr@alreadyemailed.example")
-            # Re-use jl_dup_sent / jl_dup_sync on Carol cleanly as unapplied 'new' website queue items
             uj_c1 = _UJ(user_id=carol_uid, job_id=jl_dup_sent.id, score=85.0, status="new")
             uj_c2 = _UJ(user_id=carol_uid, job_id=jl_dup_sync.id, score=84.0, status="new")
             sdb.add_all([uj_c1, uj_c2])
-            # Mark uj_dup_sync applied on Alice first so Carol receives it in Alice's export bundle
             sdb.query(_UJ).filter(_UJ.id == id_dup_sync).first().status = "applied"
             sdb.commit()
 
@@ -1024,20 +1030,90 @@ def main():
             assert sdb.query(_UJ).filter(_UJ.id == uj_c1.id).first().status == "applied"
             assert sdb.query(_UJ).filter(_UJ.id == uj_c2.id).first().status == "applied"
 
-            # Even if a brand-new job later arrives with alreadyemailed email, apply_user_jobs_batch skips it!
-            jl_future_dup = _JL(source="company_careers", ext_id="future-dup-1", title="Software Engineer", company="AnyNewName", location="Kochi", url="https://other.example/j", description="Python", email="hr@alreadyemailed.example")
-            sdb.add(jl_future_dup)
-            sdb.flush()
-            uj_fd = _UJ(user_id=carol_uid, job_id=jl_future_dup.id, score=80.0, status="new")
-            sdb.add(uj_fd)
-            sdb.commit()
+            # Prepare Carol's email sending setup (mock actual HTTP send) to test Job ID + date rules
             prof_c = sdb.query(_UP).filter(_UP.user_id == carol_uid).first()
             prof_c.smtp_user = "carol@example.com"
             prof_c.resume_text = "Carol Python FastAPI Developer"
             prof_c.verify_mx = False
             sdb.commit()
-            b_res = apply_user_jobs_batch(sdb, carol_uid, prof_c, {"brevo_api_key": "fake-key"}, [uj_fd.id], refresh_content=False)
-            assert len(b_res["sent"]) == 0 and any("already contacted" in sk["reason"].lower() for sk in b_res["skipped"]), b_res
+
+            # Case A: Same company + same role + OLDER posted date (or missing date e.g. Cyberpark) -> MUST be skipped!
+            jl_old_repost = _JL(source="infopark", ext_id="old-dup-2", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/882", description="Python role", email="hr@alreadyemailed.example", posted="10-12-2026")
+            jl_missing_dt = _JL(source="cyberpark", ext_id="cyber-dup-1", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kozhikode", url="https://ulcyberpark.com/job_vacancy?job_id=901", description="Python role", email="hr@alreadyemailed.example", posted="")
+            # Case B: Same company + same role + SAME HR email + NEW Job ID posted AFTER Dec 11 -> MUST be allowed!
+            jl_new_id_today = _JL(source="infopark", ext_id="new-opening-999", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/999", description="Python FastAPI", email="hr@alreadyemailed.example", posted="13-12-2026")
+            # Case C: Same HR email + DIFFERENT role -> MUST be allowed!
+            jl_diff_role = _JL(source="infopark", ext_id="diff-role-777", title="React Frontend Developer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/777", description="React JS", email="hr@alreadyemailed.example", posted="11-12-2026")
+            sdb.add_all([jl_old_repost, jl_missing_dt, jl_new_id_today, jl_diff_role])
+            sdb.flush()
+
+            uj_old_repost = _UJ(user_id=carol_uid, job_id=jl_old_repost.id, score=80.0, status="new")
+            uj_missing_dt = _UJ(user_id=carol_uid, job_id=jl_missing_dt.id, score=80.0, status="new")
+            # Simulate a falsely-marked legacy synced job for jl_new_id_today -> reconcile must restore it to 'new'!
+            uj_new_id_today = _UJ(
+                user_id=carol_uid, job_id=jl_new_id_today.id, score=88.0, status="applied",
+                applied_at=_dt(2026, 12, 11, 9, 0), notes="[Synced: already applied via mail/local history]",
+            )
+            uj_diff_role = _UJ(user_id=carol_uid, job_id=jl_diff_role.id, score=82.0, status="new")
+            sdb.add_all([uj_old_repost, uj_missing_dt, uj_new_id_today, uj_diff_role])
+            sdb.commit()
+
+            rec_fix = reconcile_queue_with_sent_history(sdb, carol_uid)
+            assert rec_fix["restored_to_queue"] >= 1 and rec_fix["marked_applied"] >= 2, rec_fix
+            sdb.refresh(uj_new_id_today)
+            sdb.refresh(uj_old_repost)
+            sdb.refresh(uj_missing_dt)
+            assert uj_new_id_today.status == "new", uj_new_id_today.status
+            assert uj_old_repost.status == "applied" and uj_missing_dt.status == "applied"
+
+            # Also verify apply_user_jobs_batch directly skips an unreconciled older duplicate while sending new Job ID & diff role
+            jl_old_batch = _JL(source="infopark", ext_id="old-batch-3", title="Backend Python Engineer", company="AlreadyEmailedCo", location="Kochi", url="https://infopark.in/jobs/883", description="Python role", email="hr@alreadyemailed.example", posted="11-12-2026")
+            sdb.add(jl_old_batch)
+            sdb.flush()
+            uj_old_batch = _UJ(user_id=carol_uid, job_id=jl_old_batch.id, score=80.0, status="new")
+            sdb.add(uj_old_batch)
+            sdb.commit()
+
+            with patch("backend.services.outreach._https_email_request", return_value={"messageId": "msg-test-1"}) as mock_http:
+                b_res = apply_user_jobs_batch(
+                    sdb, carol_uid, prof_c, {"brevo_api_key": "fake-key"},
+                    [uj_old_batch.id, uj_new_id_today.id, uj_diff_role.id],
+                    verify_mx=False,
+                    refresh_content=False,
+                )
+                sent_ids_out = [x["id"] for x in b_res["sent"]]
+                skipped_ids_out = [x["id"] for x in b_res["skipped"]]
+                assert uj_old_batch.id in skipped_ids_out, b_res
+                assert uj_new_id_today.id in sent_ids_out and uj_diff_role.id in sent_ids_out, b_res
+                sent_bodies = [call.kwargs.get("payload", {}).get("textContent", "") for call in mock_http.call_args_list]
+                assert any("Ref: #infopark:new-opening-999" in txt for txt in sent_bodies), sent_bodies
+
+            # Verify Gmail Apps Script Bridge list_sent fallback
+            prof_bridge = sdb.query(_UP).filter(_UP.user_id == carol_uid).first()
+            with patch("backend.services.outreach._https_email_request", return_value={
+                "ok": True,
+                "email": "carol@example.com",
+                "messages": [{
+                    "to": "talent@bridgeco.example",
+                    "cc": "",
+                    "subject": "Application for Python Developer",
+                    "date": "2026-12-10T08:00:00Z",
+                    "body_snippet": "Hi BridgeCo Hiring Team, applying for Python Developer at BridgeCo.\nRef: #infopark:bridge-101",
+                }],
+            }):
+                br_res = sync_user_sent_mail(
+                    sdb, carol_uid, prof_bridge,
+                    {"gmail_bridge_url": "https://script.google.com/macros/s/demo/exec"},
+                    days=180,
+                )
+                assert br_res["scanned_sent"] == 1 and br_res["new_sent_recipients"] == 1, br_res
+
+            # Verify reply classification fixes (auto-ack false rejection, offer/interview phrases)
+            assert classify_reply_stage("Thank you for applying", "Thank you for applying. Unfortunately we cannot respond individually.") is None
+            assert classify_reply_kind("Thank you for applying", "Thank you for applying. Unfortunately we cannot respond individually.") == "auto_ack"
+            assert classify_reply_stage("Next step", "We'd like to schedule a technical discussion / f2f round") == "interview"
+            assert classify_reply_stage("Selection update", "We are pleased to select you and share your joining letter") == "offer"
+            assert classify_reply_stage("Update", "We regret to inform you we are not moving forward") == "rejected"
 
         st_exp, exp_api = alice.req("GET", "/api/profile/export-sync")
         assert st_exp == 200 and isinstance(exp_api, dict) and "jobs" in exp_api, (st_exp, type(exp_api))

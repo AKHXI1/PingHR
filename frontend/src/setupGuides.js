@@ -4,6 +4,28 @@ export const APPS_SCRIPT_SNIPPET = `function doPost(e) {
     return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail() }))
       .setMimeType(ContentService.MimeType.JSON);
   }
+  if (data.action === 'list_sent') {
+    var days = Math.max(7, Math.min(365, Number(data.days || 180)));
+    var threads = GmailApp.search('in:sent newer_than:' + days + 'd', 0, 200);
+    var out = [];
+    for (var i = 0; i < threads.length; i++) {
+      var msgs = threads[i].getMessages();
+      for (var j = 0; j < msgs.length; j++) {
+        var m = msgs[j];
+        if (!m.isDraft() && (m.getFrom() || '').indexOf(Session.getActiveUser().getEmail()) !== -1) {
+          out.push({
+            to: m.getTo() || '',
+            cc: m.getCc() || '',
+            subject: m.getSubject() || '',
+            date: m.getDate().toISOString(),
+            body_snippet: (m.getPlainBody() || '').slice(0, 1600)
+          });
+        }
+      }
+    }
+    return ContentService.createTextOutput(JSON.stringify({ ok: true, email: Session.getActiveUser().getEmail(), messages: out }))
+      .setMimeType(ContentService.MimeType.JSON);
+  }
   var opts = { name: data.sender_name || 'Applicant' };
   if (Array.isArray(data.attachments) && data.attachments.length) {
     opts.attachments = data.attachments.map(function(att) {

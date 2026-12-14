@@ -291,6 +291,7 @@ def export_user_sync_bundle(db: Session, user_id: int) -> dict:
     sr_rows = [
         {
             "email": s.email,
+            "job_key": getattr(s, "job_key", "") or "",
             "company_key": s.company_key,
             "role_key": s.role_key,
             "company": s.company,
@@ -335,6 +336,7 @@ def import_user_sync_bundle(db: Session, user_id: int, bundle: dict) -> dict:
     """Import compact sync history into current user's workspace and reconcile queued jobs to prevent duplicate applies."""
     import hashlib
     from backend.services.outreach import (
+        make_job_key,
         normalize_company_key,
         normalize_role_key,
         reconcile_queue_with_sent_history,
@@ -394,6 +396,7 @@ def import_user_sync_bundle(db: Session, user_id: int, bundle: dict) -> dict:
             sent_at=_parse_iso_dt(sr.get("sent_at")),
             company_key=str(sr.get("company_key") or ""),
             role_key=str(sr.get("role_key") or ""),
+            job_key=str(sr.get("job_key") or ""),
             seen_keys=seen_sr,
         ):
             sr_added += 1
@@ -533,6 +536,7 @@ def import_user_sync_bundle(db: Session, user_id: int, bundle: dict) -> dict:
                 title=jl.title,
                 source_tag="local_sync",
                 sent_at=app_dt,
+                job_key=make_job_key(jl.source, jl.ext_id),
                 seen_keys=seen_sr,
             ):
                 sr_added += 1

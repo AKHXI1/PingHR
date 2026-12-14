@@ -1486,8 +1486,10 @@ def fetch_and_score_for_user(
             uj.fit_reason = f"Skills: {top_sk} | Level: {uj.exp_label or 'Any'}"[:240]
         safe_commit(db)
         try:
-            from backend.services.outreach import reconcile_queue_with_sent_history
-            reconcile_queue_with_sent_history(db, user_id)
+            from backend.services.outreach import maybe_sync_user_sent_mail, reconcile_queue_with_sent_history
+            sm = maybe_sync_user_sent_mail(db, user_id, profile, secrets_dict, min_interval_sec=45)
+            if sm is None:
+                reconcile_queue_with_sent_history(db, user_id)
         except Exception:
             pass
         try:

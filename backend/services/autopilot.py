@@ -10,6 +10,8 @@ from backend.security import decrypt_secret, is_user_premium
 from backend.services.form_filler import auto_fill_application_form, build_applicant_kit, is_playwright_available
 from backend.services.matcher import extract_experience, matches_target_regions
 from backend.services.outreach import (
+    _load_applied_records,
+    _match_applied_record,
     analyze_and_recover_bounced_jobs,
     applied_today_count,
     apply_probe_result_to_job,
@@ -19,11 +21,14 @@ from backend.services.outreach import (
     get_region_schedule_info,
     is_closed_job_posting,
     is_non_hr_email,
+    make_job_key,
+    maybe_sync_user_sent_mail,
     normalize_company_key,
     normalize_role_key,
     probe_hr_email_data,
     recent_applied_keys,
     recheck_skipped_and_failed_jobs,
+    record_sent_recipient,
     refresh_job_next_step_notes,
     resolve_job_destination_url,
     send_follow_ups_batch,
@@ -271,8 +276,8 @@ class UserAutopilotWorker:
             for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == self.user_id).all()
             if b[0]
         }
-        recent = recent_applied_keys(db, self.user_id, days=15) if bool(profile.dedupe_domain) else {"role_company_keys": set(), "recent_emails": set()}
-        recent_role_keys = recent["role_company_keys"]
+        use_dedupe = bool(profile.dedupe_domain)
+        applied_records = _load_applied_records(db, self.user_id, days=15, sent_days=180, include_synced_user_jobs=True) if use_dedupe else []
 
         min_ap_score = max(float(profile.min_score or 35), 35.0)
         min_ap_email_score = min(min_ap_score, 25.0)
@@ -288,8 +293,7 @@ class UserAutopilotWorker:
                 exp_yrs, _ = extract_experience({"title": listing.title, "description": listing.description})
                 if exp_yrs > max_exp_yrs:
                     continue
-            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-            if rk[0] and rk[1] and rk in recent_role_keys:
+            if use_dedupe and _match_applied_record(listing, uj.email_override or "", applied_records):
                 continue
             candidates.append((uj, listing))
 
@@ -333,19 +337,26 @@ class UserAutopilotWorker:
             reverse=True,
         )
         picked_ids = []
-        cycle_keys = set()
+        cycle_records = []
         email_cap = rem if max_cycle == 0 else min(max_cycle, rem)
         for uj, listing, tz_info in ordered:
             if len(picked_ids) >= email_cap or self._stop_event.is_set():
                 break
             em_low = (uj.email_override or listing.email or "").strip().lower()
-            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-            if bool(profile.dedupe_domain) and (em_low in cycle_keys or (rk[0] and rk[1] and rk in cycle_keys)):
+            if bool(profile.dedupe_domain) and _match_applied_record(listing, uj.email_override or "", cycle_records):
                 continue
-            if em_low:
-                cycle_keys.add(em_low)
-            if rk[0] and rk[1]:
-                cycle_keys.add(rk)
+            cycle_records.append({
+                "source": (listing.source or "").strip().lower(),
+                "ext_id": (listing.ext_id or "").strip(),
+                "job_key": make_job_key(listing.source, listing.ext_id),
+                "urls": {u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u},
+                "email": em_low,
+                "company_key": normalize_company_key(listing.company),
+                "role_key": normalize_role_key(listing.title),
+                "sent_at": utcnow(),
+                "source_tag": "direct_send",
+                "within_15d": True,
+            })
             self.log("TARGET", f"[{uj.id}] {listing.title} @ {listing.company} ({tz_info['label']} · {tz_info['badge']})")
             picked_ids.append(uj.id)
 
@@ -459,6 +470,17 @@ class UserAutopilotWorker:
                     )
             except Exception as e:
                 self.log("RECHECK-24H", f"Recheck note: {e}")
+
+            # Step 1d: Incremental Sent Mail cross-check (marks older openings Applied without blocking new Job IDs)
+            try:
+                sm_res = maybe_sync_user_sent_mail(db, self.user_id, profile, secrets_dict, min_interval_sec=60)
+                if sm_res and (sm_res.get("queue_marked_applied") or sm_res.get("queue_restored")):
+                    self.log(
+                        "SENT-SYNC",
+                        f"Checked {sm_res.get('scanned_sent', 0)} sent mail(s) -> {sm_res.get('queue_marked_applied', 0)} marked Applied, {sm_res.get('queue_restored', 0)} new Job ID(s) restored.",
+                    )
+            except Exception:
+                pass
 
             # Step 2: Scout live sources
             try:
@@ -634,8 +656,8 @@ class UserAutopilotWorker:
                     .order_by(UserJob.score.desc())
                     .all()
                 )
-                recent_web = recent_applied_keys(db, self.user_id, days=15) if bool(profile.dedupe_domain) else {"role_company_keys": set()}
-                recent_role_keys = recent_web["role_company_keys"]
+                use_dedupe_web = bool(profile.dedupe_domain)
+                applied_web_records = _load_applied_records(db, self.user_id, days=15, sent_days=180, include_synced_user_jobs=True) if use_dedupe_web else []
                 _UNSUPPORTED_HOSTS = (
                     "myworkdayjobs.com", "linkedin.com", "indeed.com", "naukri.com",
                     "technopark.in", "infopark.in", "ulcyberpark.com", "cyberparkkerala.org",
@@ -676,8 +698,7 @@ class UserAutopilotWorker:
                         role_kws = ROLE_PRESETS.get(role.lower(), [role.lower()])
                         if not any(rk_w in (listing.title or "").lower() for rk_w in role_kws):
                             continue
-                    rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-                    if rk[0] and rk[1] and rk in recent_role_keys:
+                    if use_dedupe_web and _match_applied_record(listing, uj.email_override or "", applied_web_records):
                         continue
                     target_url = (getattr(listing, "apply_url", "") or listing.url or "").strip()
                     t_low = target_url.lower()
@@ -742,11 +763,31 @@ class UserAutopilotWorker:
                         uj.status = "applied"
                         uj.applied_at = utcnow()
                         uj.notes = ((uj.notes or "") + f" [Web-Auto-Apply: submitted ({len(wres.get('filled', []))} fields)]").strip()
+                        web_jk = make_job_key(listing.source, listing.ext_id)
+                        record_sent_recipient(
+                            db,
+                            self.user_id,
+                            email_addr="",
+                            company=listing.company,
+                            title=listing.title,
+                            source_tag="web_auto",
+                            sent_at=uj.applied_at,
+                            job_key=web_jk,
+                        )
                         safe_commit(db)
                         stats["sent"] += 1
-                        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-                        if rk[0] and rk[1]:
-                            recent_role_keys.add(rk)
+                        applied_web_records.append({
+                            "source": (listing.source or "").strip().lower(),
+                            "ext_id": (listing.ext_id or "").strip(),
+                            "job_key": web_jk,
+                            "urls": {u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u},
+                            "email": "",
+                            "company_key": normalize_company_key(listing.company),
+                            "role_key": normalize_role_key(listing.title),
+                            "sent_at": uj.applied_at,
+                            "source_tag": "web_auto",
+                            "within_15d": True,
+                        })
                         self.log("WEB-APPLY", f"Auto-submitted -> {listing.company} ({listing.title})")
                     elif wres.get("gate_detected") or wres.get("missing_required"):
                         uj.notes = ((uj.notes or "") + f" [{wres.get('message', 'Auto-Fill Ready')[:140]}]").strip()

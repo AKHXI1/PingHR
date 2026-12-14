@@ -1,6 +1,18 @@
 import React, { useMemo, useState } from 'react'
-import { ExternalLink, Inbox, Mail, RefreshCw, ShieldAlert } from 'lucide-react'
+import { ArrowRight, ExternalLink, Inbox, Mail, RefreshCw, RotateCcw, Search, ShieldAlert } from 'lucide-react'
 import { apiFetch } from '../api'
+
+const COLUMNS = [
+  { key: 'pending_auto', title: 'Pending Auto-Apply', shortTitle: 'Pending', dropStatus: 'new', accent: '#6366f1' },
+  { key: 'manual_fallback', title: 'Manual Portal', shortTitle: 'Manual', dropStatus: 'new', accent: '#f59e0b' },
+  { key: 'applied', title: 'Applied (Waiting)', shortTitle: 'Applied', dropStatus: 'applied', accent: '#3b82f6' },
+  { key: 'replies', title: 'HR Replies', shortTitle: 'Replies', dropStatus: 'applied', accent: '#06b6d4' },
+  { key: 'interview', title: 'Interviews', shortTitle: 'Interview', dropStatus: 'interview', accent: '#8b5cf6' },
+  { key: 'offer', title: 'Offers', shortTitle: 'Offers', dropStatus: 'offer', accent: '#10b981' },
+  { key: 'rejected', title: 'Rejected', shortTitle: 'Rejected', dropStatus: 'rejected', accent: '#f43f5e' },
+  { key: 'bounced', title: 'Bounced / Failed', shortTitle: 'Bounced', dropStatus: 'bounced', accent: '#ef4444' },
+  { key: 'skipped', title: 'Skipped', shortTitle: 'Skipped', dropStatus: 'skip', accent: '#64748b' },
+]
 
 function getChannelTag(j) {
   if (j.apply_channel === 'auto_email') return { label: 'Auto Email', cls: 'high' }
@@ -15,26 +27,48 @@ function getChannelTag(j) {
 }
 
 function getColumnKey(j) {
-  if (j.status === 'interview' || j.status === 'offer') return 'replies_interviews'
+  if (j.status === 'interview') return 'interview'
+  if (j.status === 'offer') return 'offer'
+  if (j.status === 'rejected') return 'rejected'
+  if (j.status === 'bounced') return 'bounced'
+  if (j.status === 'skip') return 'skipped'
   if (j.status === 'applied') {
-    if (j.replied_at && (j.reply_kind || 'human') === 'human') return 'replies_interviews'
+    if (j.replied_at && (j.reply_kind || 'human') === 'human') return 'replies'
     return 'applied'
   }
   if (j.status === 'new') {
     if (j.action_bucket === 'auto_fill_ready') return 'manual_fallback'
     if (['email_ready', 'waiting_hr_hours', 'needs_probe'].includes(j.action_bucket)) return 'pending_auto'
-    return 'not_applied'
+    return 'skipped'
   }
-  return 'not_applied'
+  return 'skipped'
+}
+
+function activityTimeMs(j) {
+  const candidates = [j.replied_at, j.applied_at, j.follow_up_at]
+  for (const val of candidates) {
+    if (val) {
+      const ts = Date.parse(val)
+      if (!Number.isNaN(ts)) return ts
+    }
+  }
+  return 0
 }
 
 export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOpenJob }) {
   const [checking, setChecking] = useState(false)
   const [analyzing, setAnalyzing] = useState(false)
-  const [scope, setScope] = useState('auto') // 'auto' | 'all' | 'manual' | 'replied' | 'failures'
+  const [recovering, setRecovering] = useState(false)
+  const [scope, setScope] = useState('all') // 'all' | 'auto' | 'manual' | 'replied' | 'failures'
+  const [focusStage, setFocusStage] = useState('') // '' | column key
+  const [searchText, setSearchText] = useState('')
+  const [sortBy, setSortBy] = useState('activity') // 'activity' | 'score' | 'company'
+  const [skipReasonFilter, setSkipReasonFilter] = useState('all')
   const [colLimits, setColLimits] = useState({})
   const [mobileCol, setMobileCol] = useState('applied')
   const [mobileSummaryOpen, setMobileSummaryOpen] = useState(false)
+  const [dragJobId, setDragJobId] = useState(null)
+  const [dragOverCol, setDragOverCol] = useState('')
 
   async function handleCheckReplies() {
     setChecking(true)
@@ -68,63 +102,119 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
     }
   }
 
-  async function moveJob(id, status) {
-    await apiFetch(`/api/jobs/${id}/mark`, { method: 'POST', body: { status } })
-    await onReload()
+  async function handleRecoverBounced() {
+    setRecovering(true)
+    try {
+      const res = await apiFetch('/api/jobs/recover-bounced', { method: 'POST' })
+      onNotify(
+        `Checked ${res.checked || 0} bounced job(s): ${res.fixed_typo || 0} typo(s) fixed, ${res.found_alt_email || 0} alt email(s), ${res.converted_web_apply || 0} moved to Manual Portal.`,
+        'ok',
+      )
+      await onReload()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setRecovering(false)
+    }
+  }
+
+  async function moveJob(id, status, label = '') {
+    try {
+      await apiFetch(`/api/jobs/${id}/mark`, { method: 'POST', body: { status } })
+      if (label) onNotify(`Moved job to ${label}.`, 'ok')
+      await onReload()
+    } catch (e) {
+      onNotify(e.message, 'err')
+    }
   }
 
   const scopedJobs = useMemo(() => {
+    const q = searchText.trim().toLowerCase()
     return jobs.filter((j) => {
       if (scope === 'auto') {
         if (j.apply_channel === 'manual') return false
         if (j.status === 'new' && j.action_bucket === 'auto_fill_ready' && !j.moved_from_failure) return false
-        return true
+      } else if (scope === 'manual') {
+        if (!(j.apply_channel === 'manual' || (j.status === 'new' && j.action_bucket === 'auto_fill_ready'))) return false
+      } else if (scope === 'replied') {
+        if (!(j.replied_at || j.status === 'interview' || j.status === 'offer')) return false
+      } else if (scope === 'failures') {
+        if (!(j.status === 'bounced' || j.status === 'rejected' || j.reply_kind === 'bounce' || Boolean(j.moved_from_failure))) return false
       }
-      if (scope === 'manual') {
-        return j.apply_channel === 'manual' || (j.status === 'new' && j.action_bucket === 'auto_fill_ready')
-      }
-      if (scope === 'replied') {
-        return Boolean(j.replied_at)
-      }
-      if (scope === 'failures') {
-        return j.status === 'bounced' || j.status === 'rejected' || j.reply_kind === 'bounce' || Boolean(j.moved_from_failure)
+
+      if (q) {
+        const hay = `${j.title || ''} ${j.company || ''} ${j.email || ''} ${j.reply_from || ''} ${j.reply_subject || ''} ${j.notes || ''}`.toLowerCase()
+        if (!hay.includes(q)) return false
       }
       return true
     })
-  }, [jobs, scope])
+  }, [jobs, scope, searchText])
 
-  const columns = [
-    { key: 'pending_auto', title: 'Pending Auto-Apply', shortTitle: 'Pending Auto' },
-    { key: 'applied', title: scope === 'manual' ? 'Manual Applied' : 'Auto-Applied (Sent)', shortTitle: scope === 'manual' ? 'Manual Sent' : 'Sent' },
-    { key: 'replies_interviews', title: 'Replies, Interviews & Offers', shortTitle: 'Replies' },
-    { key: 'manual_fallback', title: 'Moved to Manual Portal', shortTitle: 'Manual Portal' },
-    { key: 'not_applied', title: 'Not Applied (Failed / Skipped)', shortTitle: 'Not Applied' },
-  ]
+  const columnBuckets = useMemo(() => {
+    return COLUMNS.map((col) => {
+      let items = scopedJobs.filter((j) => getColumnKey(j) === col.key)
+      if (col.key === 'skipped' && skipReasonFilter !== 'all') {
+        items = items.filter((j) => (j.skip_reason_key || 'manual_skip') === skipReasonFilter)
+      }
+      items = [...items].sort((a, b) => {
+        if (sortBy === 'score') {
+          return (b.score || 0) - (a.score || 0)
+        }
+        if (sortBy === 'company') {
+          const cCmp = (a.company || '').localeCompare(b.company || '')
+          return cCmp !== 0 ? cCmp : (b.score || 0) - (a.score || 0)
+        }
+        // 'activity': prioritize failure redirects & recent replies/applies, then score
+        const ta = activityTimeMs(a)
+        const tb = activityTimeMs(b)
+        if (ta !== tb) return tb - ta
+        const fa = a.moved_from_failure ? 2 : (a.replied_at ? 1 : 0)
+        const fb = b.moved_from_failure ? 2 : (b.replied_at ? 1 : 0)
+        if (fa !== fb) return fb - fa
+        return (b.score || 0) - (a.score || 0)
+      })
+      return { ...col, items }
+    })
+  }, [scopedJobs, sortBy, skipReasonFilter])
 
-  const columnBuckets = useMemo(
-    () =>
-      columns.map((col) => {
-        const items = scopedJobs
-          .filter((j) => getColumnKey(j) === col.key)
-          .sort((a, b) => {
-            const fa = a.moved_from_failure ? 2 : (a.replied_at ? 1 : 0)
-            const fb = b.moved_from_failure ? 2 : (b.replied_at ? 1 : 0)
-            if (fa !== fb) return fb - fa
-            return (b.score || 0) - (a.score || 0)
-          })
-        return { ...col, items }
-      }),
-    [scopedJobs, scope],
-  )
+  const visibleColumns = useMemo(() => {
+    if (!focusStage) return columnBuckets
+    return columnBuckets.filter((c) => c.key === focusStage)
+  }, [columnBuckets, focusStage])
 
   function selectScope(nextScope, defaultCol) {
     setScope(nextScope)
+    setFocusStage('')
     setMobileCol(defaultCol)
   }
 
+  function handleStagePillClick(colKey) {
+    setMobileCol(colKey)
+    setFocusStage((prev) => (prev === colKey ? '' : colKey))
+  }
+
+  function handleDropOnColumn(e, col) {
+    e.preventDefault()
+    setDragOverCol('')
+    const rawId = e.dataTransfer?.getData('text/plain') || dragJobId
+    setDragJobId(null)
+    const idNum = Number(rawId)
+    if (!idNum) return
+    const targetJob = jobs.find((x) => x.id === idNum)
+    if (!targetJob) return
+    const currentCol = getColumnKey(targetJob)
+    if (currentCol === col.key) return
+    moveJob(idNum, col.dropStatus, col.title)
+  }
+
   const nar = stats.not_applied_reasons || {}
-  const repliedCount = jobs.filter((j) => j.replied_at).length
-  const failureCount = jobs.filter((j) => j.status === 'bounced' || j.reply_kind === 'bounce' || j.moved_from_failure).length
+  const autoCount = jobs.filter(
+    (j) => j.apply_channel !== 'manual' && !(j.status === 'new' && j.action_bucket === 'auto_fill_ready' && !j.moved_from_failure),
+  ).length
+  const activeReplyStageCount = jobs.filter((j) => j.replied_at || j.status === 'interview' || j.status === 'offer').length
+  const failRejectCount = jobs.filter(
+    (j) => j.status === 'bounced' || j.status === 'rejected' || j.reply_kind === 'bounce' || j.moved_from_failure,
+  ).length
 
   return (
     <div style={{ display: 'grid', gap: 12 }}>
@@ -134,14 +224,14 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
             Application &amp; Outreach Kanban ({jobs.length} total jobs)
           </div>
           <div className="kanban-desc" style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>
-            Tracks auto-applied emails, real HR replies vs auto-acks, bounced/failure redirects moved to Manual Portal, and exact Not-Applied reasons.
+            Separate stages for HR Replies, Interviews, Offers, Rejected, Bounced, and Skipped — drag cards between columns or use 1-click actions.
           </div>
         </div>
         <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-          <button type="button" className="btn" disabled={checking || analyzing} onClick={handleAnalyzeAll}>
-            <RefreshCw size={14} /> {analyzing ? 'Analyzing...' : 'Check Mails & Analyze Notes'}
+          <button type="button" className="btn" disabled={checking || analyzing || recovering} onClick={handleAnalyzeAll}>
+            <RefreshCw size={14} /> {analyzing ? 'Analyzing...' : 'Check Mails & Analyze'}
           </button>
-          <button type="button" className="btn primary" disabled={checking || analyzing} onClick={handleCheckReplies}>
+          <button type="button" className="btn primary" disabled={checking || analyzing || recovering} onClick={handleCheckReplies}>
             {checking ? <RefreshCw size={14} /> : <Inbox size={14} />} {checking ? 'Checking Inbox...' : 'Check Inbox Replies'}
           </button>
           <button
@@ -154,50 +244,101 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
         </div>
       </div>
 
-      {/* Applied vs Not Applied Disposition Strip */}
+      {/* Pipeline Summary Strip */}
       <div className={`card mobile-collapsible ${mobileSummaryOpen ? 'open' : ''}`} style={{ padding: '10px 14px', display: 'grid', gap: 8 }}>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: '0.8rem' }}>
-          <strong style={{ color: 'var(--green)' }}>Applied ({stats.applied_total ?? 0}):</strong>
-          <span className="pill high">Auto-Applied: {stats.applied_auto ?? 0}</span>
-          <span className="pill warn">Manual Applied: {stats.applied_manual ?? 0}</span>
-          <span className="pill high">Real Replies: {stats.replied ?? 0}</span>
-          <span className="pill mid">Auto-Acks: {stats.auto_acks ?? 0}</span>
-          <span className="pill mid">Interviews/Offers: {(stats.interview ?? 0) + (stats.offer ?? 0)}</span>
+          <strong style={{ color: 'var(--green)' }}>Outreach &amp; Outcomes ({stats.applied_total ?? 0}):</strong>
+          <span className="pill high">Applied: {stats.applied_total ?? 0}</span>
+          <span className="pill mid">HR Replies: {stats.replies_waiting ?? 0}</span>
+          <span className="pill mid">Interviews: {stats.interview ?? 0}</span>
+          <span className="pill high">Offers: {stats.offer ?? 0}</span>
+          <span className="pill bounce">Rejected: {stats.rejected ?? 0}</span>
+          <span className="pill bounce">Bounced: {stats.bounced ?? 0}</span>
+          <span className="pill">Auto-Acks: {stats.auto_acks ?? 0}</span>
         </div>
         <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: '0.8rem' }}>
-          <strong style={{ color: 'var(--amber)' }}>Not Applied / Pending ({(stats.new ?? 0) + (stats.skipped ?? 0) + (stats.bounced ?? 0)}):</strong>
+          <strong style={{ color: 'var(--amber)' }}>Queue &amp; Skipped ({(stats.new ?? 0) + (stats.skipped ?? 0)}):</strong>
           <span className="pill mid">Pending Auto: {nar.pending_auto ?? 0}</span>
           <span className="pill warn">Manual Portal: {nar.pending_manual ?? 0}</span>
-          <span className="pill bounce">Bounced / Failed→Manual: {(nar.bounced ?? 0) + (nar.moved_from_failure ?? 0)}</span>
           <span className="pill">Outside Regions: {nar.outside_regions ?? 0}</span>
           <span className="pill">Exp &gt; Cap: {nar.experience_too_high ?? 0}</span>
           <span className="pill">Score &lt; Min: {nar.low_score ?? 0}</span>
-          <span className="pill">No Email/Form Stub: {nar.dead_no_link_or_email ?? 0}</span>
-          {(nar.closed_posting ?? 0) > 0 && <span className="pill">Closed Posting: {nar.closed_posting}</span>}
-          {(nar.duplicate_cooldown ?? 0) > 0 && <span className="pill">Duplicate 15d: {nar.duplicate_cooldown}</span>}
+          <span className="pill">No Email/Form: {nar.dead_no_link_or_email ?? 0}</span>
+          {(nar.closed_posting ?? 0) > 0 && <span className="pill">Closed: {nar.closed_posting}</span>}
+          {(nar.duplicate_cooldown ?? 0) > 0 && <span className="pill">Duplicate: {nar.duplicate_cooldown}</span>}
         </div>
       </div>
 
-      {/* Kanban Scope Filters */}
-      <div className="chip-grid">
-        <button type="button" className={`chip-btn ${scope === 'auto' ? 'active' : ''}`} onClick={() => selectScope('auto', 'applied')}>
-          Auto-Applied &amp; Replies (Default)
-        </button>
-        <button type="button" className={`chip-btn ${scope === 'all' ? 'active' : ''}`} onClick={() => selectScope('all', 'applied')}>
-          All Jobs ({jobs.length})
-        </button>
-        <button type="button" className={`chip-btn ${scope === 'replied' ? 'active' : ''}`} onClick={() => selectScope('replied', 'replies_interviews')}>
-          All Replies ({repliedCount})
-        </button>
-        <button type="button" className={`chip-btn ${scope === 'failures' ? 'active' : ''}`} onClick={() => selectScope('failures', 'manual_fallback')}>
-          Bounces &amp; Failure Redirects ({failureCount})
-        </button>
-        <button type="button" className={`chip-btn ${scope === 'manual' ? 'active' : ''}`} onClick={() => selectScope('manual', 'applied')}>
-          Manual Portal Only
-        </button>
+      {/* Scope, Search & Sort Controls */}
+      <div className="toolbar" style={{ justifyContent: 'space-between', gap: 10, marginBottom: 0 }}>
+        <div className="chip-grid">
+          <button type="button" className={`chip-btn ${scope === 'all' ? 'active' : ''}`} onClick={() => selectScope('all', 'applied')}>
+            All Jobs ({jobs.length})
+          </button>
+          <button type="button" className={`chip-btn ${scope === 'auto' ? 'active' : ''}`} onClick={() => selectScope('auto', 'applied')}>
+            Auto-Applied ({autoCount})
+          </button>
+          <button type="button" className={`chip-btn ${scope === 'replied' ? 'active' : ''}`} onClick={() => selectScope('replied', 'replies')}>
+            Replies, Interviews &amp; Offers ({activeReplyStageCount})
+          </button>
+          <button type="button" className={`chip-btn ${scope === 'failures' ? 'active' : ''}`} onClick={() => selectScope('failures', 'bounced')}>
+            Bounces &amp; Rejected ({failRejectCount})
+          </button>
+          <button type="button" className={`chip-btn ${scope === 'manual' ? 'active' : ''}`} onClick={() => selectScope('manual', 'manual_fallback')}>
+            Manual Portal Only
+          </button>
+        </div>
+        <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+          <div style={{ position: 'relative', minWidth: 210 }}>
+            <Search size={13} style={{ position: 'absolute', left: 9, top: '50%', transform: 'translateY(-50%)', color: 'var(--muted)' }} />
+            <input
+              className="input"
+              style={{ paddingLeft: 28, fontSize: '0.8rem', minWidth: 210 }}
+              placeholder="Search role, company, email..."
+              value={searchText}
+              onChange={(e) => setSearchText(e.target.value)}
+            />
+          </div>
+          <select
+            className="input"
+            style={{ width: 'auto', fontSize: '0.8rem', padding: '6px 10px' }}
+            value={sortBy}
+            onChange={(e) => setSortBy(e.target.value)}
+            aria-label="Sort Kanban cards"
+          >
+            <option value="activity">Sort: Latest Activity / Reply</option>
+            <option value="score">Sort: Match Score</option>
+            <option value="company">Sort: Company (A–Z)</option>
+          </select>
+        </div>
       </div>
 
-      {/* Mobile Stage Switcher (replaces 5-col horizontal scroll on phones) */}
+      {/* Stage Focus / Jump Pills (Desktop + Tablet) */}
+      <div className="chip-grid desktop-stage-pills" style={{ alignItems: 'center' }}>
+        <button
+          type="button"
+          className={`chip-btn ${focusStage === '' ? 'active' : ''}`}
+          onClick={() => setFocusStage('')}
+        >
+          All 9 Columns
+        </button>
+        {columnBuckets.map((col) => (
+          <button
+            key={col.key}
+            type="button"
+            className={`chip-btn ${focusStage === col.key ? 'active' : ''}`}
+            style={{
+              borderColor: focusStage === col.key ? col.accent : undefined,
+              background: focusStage === col.key ? col.accent : undefined,
+            }}
+            onClick={() => handleStagePillClick(col.key)}
+          >
+            {col.shortTitle} ({col.items.length})
+          </button>
+        ))}
+      </div>
+
+      {/* Mobile Stage Switcher */}
       <div className="mobile-kanban-tabs" role="tablist" aria-label="Pipeline stages">
         {columnBuckets.map((col) => (
           <button
@@ -214,30 +355,91 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
         ))}
       </div>
 
-      <div className="kanban">
-        {columnBuckets.map((col) => {
+      <div className={`kanban ${focusStage ? 'kanban-focused' : ''}`}>
+        {visibleColumns.map((col) => {
           const items = col.items
           const limit = colLimits[col.key] || 50
           const visible = items.slice(0, limit)
+          const isFocused = focusStage === col.key
           return (
-            <div key={col.key} className={`kanban-col ${mobileCol === col.key ? 'mobile-active' : ''}`}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 10 }}>
+            <div
+              key={col.key}
+              className={`kanban-col ${mobileCol === col.key ? 'mobile-active' : ''} ${dragOverCol === col.key ? 'drag-over' : ''}`}
+              style={{ borderTop: `3px solid ${col.accent}` }}
+              onDragOver={(e) => {
+                e.preventDefault()
+                if (dragOverCol !== col.key) setDragOverCol(col.key)
+              }}
+              onDragLeave={() => {
+                if (dragOverCol === col.key) setDragOverCol('')
+              }}
+              onDrop={(e) => handleDropOnColumn(e, col)}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6, marginBottom: 10 }}>
                 <strong style={{ fontSize: '0.86rem' }}>{col.title}</strong>
-                <span className="pill">{items.length}</span>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                  {col.key === 'bounced' && items.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn sm"
+                      style={{ padding: '2px 7px', fontSize: '0.7rem' }}
+                      disabled={recovering}
+                      onClick={handleRecoverBounced}
+                      title="Try fixing typos, finding alt HR emails, or converting to Manual Portal"
+                    >
+                      <RotateCcw size={11} /> {recovering ? 'Fixing...' : 'Recover'}
+                    </button>
+                  )}
+                  <span className="pill" style={{ borderColor: col.accent }}>{items.length}</span>
+                </div>
               </div>
+
+              {col.key === 'skipped' && (
+                <div style={{ marginBottom: 8 }}>
+                  <select
+                    className="input"
+                    style={{ fontSize: '0.74rem', padding: '4px 8px' }}
+                    value={skipReasonFilter}
+                    onChange={(e) => setSkipReasonFilter(e.target.value)}
+                    aria-label="Filter skipped reason"
+                  >
+                    <option value="all">Filter: All Skipped Reasons</option>
+                    <option value="outside_regions">Outside Target Regions</option>
+                    <option value="low_score">Score Below Minimum</option>
+                    <option value="experience_too_high">Experience &gt; Cap</option>
+                    <option value="duplicate_cooldown">Duplicate / Already Applied</option>
+                    <option value="dead_no_link_or_email">No Email / Dead Form</option>
+                    <option value="closed_posting">Closed Posting</option>
+                    <option value="manual_skip">Manual Skip</option>
+                  </select>
+                </div>
+              )}
+
               {items.length === 0 ? (
                 <div style={{ fontSize: '0.78rem', color: 'var(--muted)', padding: '10px 4px' }}>
                   No items in {col.title}.
                 </div>
               ) : (
-                <>
+                <div className={isFocused ? 'kanban-cards-grid' : ''}>
                   {visible.map((j) => {
                     const ch = getChannelTag(j)
                     const applyLink = j.apply_url || j.url
                     const isFail = j.reply_kind === 'bounce' || j.status === 'bounced' || j.moved_from_failure
                     const isAutoAck = j.reply_kind === 'auto_ack'
                     return (
-                      <div key={j.id} className="kanban-card">
+                      <div
+                        key={j.id}
+                        className="kanban-card"
+                        draggable
+                        onDragStart={(e) => {
+                          setDragJobId(j.id)
+                          e.dataTransfer?.setData('text/plain', String(j.id))
+                        }}
+                        onDragEnd={() => {
+                          setDragJobId(null)
+                          setDragOverCol('')
+                        }}
+                      >
                         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 6, alignItems: 'flex-start' }}>
                           <div style={{ fontWeight: 600, fontSize: '0.85rem' }}>{j.title}</div>
                           {onOpenJob && (
@@ -261,28 +463,28 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
                           {j.status === 'skip' && (j.skip_reason || j.blocker_reason) && (
                             <span className="pill warn">{j.skip_reason || j.blocker_reason}</span>
                           )}
-                          {col.key === 'manual_fallback' && applyLink && (
+                          {(col.key === 'manual_fallback' || col.key === 'bounced') && applyLink && (
                             <a className="btn sm primary" style={{ padding: '1px 7px', fontSize: '0.7rem', textDecoration: 'none' }} href={applyLink} target="_blank" rel="noreferrer">
-                              <ExternalLink size={10} /> Apply Link
+                              <ExternalLink size={10} /> Open Link
                             </a>
                           )}
                         </div>
                         {(j.reply_subject || j.reply_from || j.reply_snippet) && (
                           <div style={{
-                            background: isFail ? 'rgba(239,68,68,0.12)' : (isAutoAck ? 'rgba(245,158,11,0.1)' : 'rgba(16,185,129,0.1)'),
-                            border: `1px solid ${isFail ? 'rgba(239,68,68,0.4)' : (isAutoAck ? 'rgba(245,158,11,0.35)' : 'rgba(16,185,129,0.35)')}`,
+                            background: isFail || j.status === 'rejected' ? 'rgba(239,68,68,0.12)' : (isAutoAck ? 'rgba(245,158,11,0.1)' : 'rgba(16,185,129,0.1)'),
+                            border: `1px solid ${isFail || j.status === 'rejected' ? 'rgba(239,68,68,0.4)' : (isAutoAck ? 'rgba(245,158,11,0.35)' : 'rgba(16,185,129,0.35)')}`,
                             borderRadius: 7,
                             padding: '6px 8px',
                             marginBottom: 6,
                             fontSize: '0.74rem',
                           }}>
                             <div style={{ display: 'flex', justifyContent: 'space-between', gap: 4, alignItems: 'center' }}>
-                              <span style={{ fontWeight: 700, color: isFail ? '#f87171' : (isAutoAck ? 'var(--amber)' : 'var(--green)'), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {isFail && <ShieldAlert size={11} style={{ verticalAlign: 'text-bottom', marginRight: 4 }} />}
+                              <span style={{ fontWeight: 700, color: isFail || j.status === 'rejected' ? '#f87171' : (isAutoAck ? 'var(--amber)' : 'var(--green)'), overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                {(isFail || j.status === 'rejected') && <ShieldAlert size={11} style={{ verticalAlign: 'text-bottom', marginRight: 4 }} />}
                                 {j.reply_from || 'Reply'}
                               </span>
                               <span className="pill" style={{ fontSize: '0.66rem', padding: '1px 5px' }}>
-                                {isFail ? 'Failure / Bounce' : (isAutoAck ? 'Auto-Ack' : 'Real Reply')}
+                                {isFail ? 'Failure / Bounce' : (j.status === 'rejected' ? 'Rejected' : (j.status === 'offer' ? 'Offer' : (j.status === 'interview' ? 'Interview' : (isAutoAck ? 'Auto-Ack' : 'Real Reply'))))}
                               </span>
                             </div>
                             {j.reply_subject && (
@@ -310,6 +512,39 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
                             <strong style={{ color: 'var(--accent-2)' }}>Next:</strong> {j.next_action}
                           </div>
                         )}
+
+                        {/* 1-Click Quick Stage Actions */}
+                        <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 6 }}>
+                          {(col.key === 'applied' || col.key === 'replies') && (
+                            <>
+                              <button type="button" className="btn sm" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'interview', 'Interviews')}>
+                                <ArrowRight size={10} /> Interview
+                              </button>
+                              <button type="button" className="btn sm green" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'offer', 'Offers')}>
+                                Offer
+                              </button>
+                              <button type="button" className="btn sm red" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'rejected', 'Rejected')}>
+                                Rejected
+                              </button>
+                            </>
+                          )}
+                          {col.key === 'interview' && (
+                            <>
+                              <button type="button" className="btn sm green" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'offer', 'Offers')}>
+                                Offer
+                              </button>
+                              <button type="button" className="btn sm red" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'rejected', 'Rejected')}>
+                                Rejected
+                              </button>
+                            </>
+                          )}
+                          {(col.key === 'bounced' || col.key === 'skipped') && (
+                            <button type="button" className="btn sm" style={{ padding: '2px 7px', fontSize: '0.71rem' }} onClick={() => moveJob(j.id, 'new', 'Queue')}>
+                              <RotateCcw size={10} /> Move to Queue
+                            </button>
+                          )}
+                        </div>
+
                         <select
                           className="input"
                           style={{ padding: '4px 8px', fontSize: '0.77rem' }}
@@ -337,7 +572,7 @@ export default function PipelineTab({ jobs, stats = {}, onReload, onNotify, onOp
                       Show 50 More ({items.length - visible.length} left)
                     </button>
                   )}
-                </>
+                </div>
               )}
             </div>
           )

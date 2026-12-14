@@ -97,6 +97,8 @@ export default function ResumeEditorTab({
   const [openUrlMenuIdx, setOpenUrlMenuIdx] = useState(null)
   const [urlDropdownTyped, setUrlDropdownTyped] = useState(false)
   const [aiRepoLoadingIdx, setAiRepoLoadingIdx] = useState(null)
+  const [linksText, setLinksText] = useState('')
+  const [skillTexts, setSkillTexts] = useState([])
   const ghAutoLoadedRef = useRef(false)
 
   const debounceRef = useRef(null)
@@ -144,11 +146,19 @@ export default function ResumeEditorTab({
     handleFetchGithubProjects({ refresh: !hasFreshCache, useAi: false, quiet: true })
   }, [section, ghUserInput, profile?.github_user, profile?.github?.projects?.length])
 
+  function syncTextBuffers(nextDraft) {
+    const d = nextDraft || EMPTY_DRAFT
+    setLinksText((d.personal?.links || []).join('\n'))
+    setSkillTexts((d.skills || []).map((g) => (g.items || []).join(', ')))
+  }
+
   async function loadDraft() {
     setBusy('load')
     try {
       const res = await apiFetch('/api/resume/draft')
-      setDraft(res.draft || EMPTY_DRAFT)
+      const next = res.draft || EMPTY_DRAFT
+      setDraft(next)
+      syncTextBuffers(next)
       setAts(res.ats || null)
       setActiveFile(res.active_resume_filename || profile?.resume_filename || '')
       setDirty(false)
@@ -158,6 +168,7 @@ export default function ResumeEditorTab({
     } catch (e) {
       onNotify(e.message, 'err')
       setDraft(EMPTY_DRAFT)
+      syncTextBuffers(EMPTY_DRAFT)
     } finally {
       setBusy('')
     }
@@ -218,6 +229,7 @@ export default function ResumeEditorTab({
         },
       })
       setDraft(res.draft)
+      syncTextBuffers(res.draft)
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
@@ -246,6 +258,7 @@ export default function ResumeEditorTab({
         },
       })
       setDraft(res.draft)
+      syncTextBuffers(res.draft)
       setActiveFile(res.resume_filename)
       setDirty(false)
       if (res.ats) {
@@ -305,6 +318,7 @@ export default function ResumeEditorTab({
     try {
       const res = await apiFetch('/api/resume/reimport', { method: 'POST' })
       setDraft(res.draft)
+      syncTextBuffers(res.draft)
       setAts(res.ats || null)
       setDirty(true)
       setFormSyncedToLatex(false)
@@ -385,7 +399,10 @@ export default function ResumeEditorTab({
           job_description: jobDesc.trim(),
         },
       })
-      if (res.draft) setDraft(res.draft)
+      if (res.draft) {
+        setDraft(res.draft)
+        syncTextBuffers(res.draft)
+      }
       if (res.ats) {
         setAts(res.ats)
         onScoreChange?.(res.ats.overall_score)
@@ -439,6 +456,7 @@ export default function ResumeEditorTab({
       } else {
         skills[0] = { ...skills[0], items: [...(skills[0].items || []), clean] }
       }
+      setSkillTexts(skills.map((g) => (g.items || []).join(', ')))
       return { ...cur, skills }
     })
     onNotify(`Added "${clean}" to Skills.`, 'ok')
@@ -974,13 +992,16 @@ export default function ResumeEditorTab({
                 <textarea
                   className="input"
                   rows={3}
-                  value={(p.links || []).join('\n')}
-                  onChange={(e) =>
+                  value={linksText}
+                  onChange={(e) => {
+                    const raw = e.target.value
+                    setLinksText(raw)
                     updateDraft((c) => ({
                       ...c,
-                      personal: { ...c.personal, links: e.target.value.split('\n').map((x) => x.trim()).filter(Boolean) },
+                      personal: { ...c.personal, links: raw.split('\n').map((x) => x.trim()).filter(Boolean) },
                     }))
-                  }
+                  }}
+                  onBlur={() => setLinksText((p.links || []).join('\n'))}
                   placeholder={'https://github.com/username\nhttps://linkedin.com/in/username'}
                 />
               </div>
@@ -1029,7 +1050,10 @@ export default function ResumeEditorTab({
                     <button
                       type="button"
                       className="btn sm red"
-                      onClick={() => updateDraft((c) => ({ ...c, skills: c.skills.filter((_, i) => i !== idx) }))}
+                      onClick={() => {
+                        setSkillTexts((prev) => prev.filter((_, i) => i !== idx))
+                        updateDraft((c) => ({ ...c, skills: c.skills.filter((_, i) => i !== idx) }))
+                      }}
                       title="Delete group"
                     >
                       <Trash2 size={13} />
@@ -1038,15 +1062,28 @@ export default function ResumeEditorTab({
                   <label className="field-label">Skills (comma-separated)</label>
                   <input
                     className="input"
-                    value={(grp.items || []).join(', ')}
-                    onChange={(e) =>
+                    value={skillTexts[idx] ?? (grp.items || []).join(', ')}
+                    onChange={(e) => {
+                      const raw = e.target.value
+                      setSkillTexts((prev) => {
+                        const next = [...prev]
+                        next[idx] = raw
+                        return next
+                      })
                       updateDraft((c) => {
                         const skills = [...c.skills]
                         skills[idx] = {
                           ...skills[idx],
-                          items: e.target.value.split(',').map((x) => x.trim()).filter(Boolean),
+                          items: raw.split(',').map((x) => x.trim()).filter(Boolean),
                         }
                         return { ...c, skills }
+                      })
+                    }}
+                    onBlur={() =>
+                      setSkillTexts((prev) => {
+                        const next = [...prev]
+                        next[idx] = (grp.items || []).join(', ')
+                        return next
                       })
                     }
                     placeholder="Python, FastAPI, React, PostgreSQL, Docker"
@@ -1057,12 +1094,13 @@ export default function ResumeEditorTab({
               <button
                 type="button"
                 className="btn"
-                onClick={() =>
+                onClick={() => {
+                  setSkillTexts((prev) => [...prev, ''])
                   updateDraft((c) => ({
                     ...c,
                     skills: [...(c.skills || []), { category: 'Tools & Platforms', items: [] }],
                   }))
-                }
+                }}
               >
                 <Plus size={14} /> Add Skill Group
               </button>

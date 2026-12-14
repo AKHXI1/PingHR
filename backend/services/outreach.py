@@ -343,6 +343,111 @@ _TYPO_DOMAIN_FIXES = (
 )
 
 
+_DIRECT_JOB_BOARD_SOURCES = {
+    "infopark", "technopark", "cyberpark", "greenhouse", "lever",
+    "ashby", "smartrecruiters", "workday", "linkedin", "company_careers", "partners",
+}
+_AGGREGATOR_REPOST_SOURCES = {
+    "remotive", "remoteok", "arbeitnow", "jobicy",
+    "weworkremotely", "himalayas", "workingnomads", "hn_hiring",
+    "adzuna", "jsearch", "jooble",
+}
+_INDIAN_PARK_SOURCES = {"infopark", "technopark", "cyberpark"}
+
+_JOB_REF_HDR_RE = re.compile(r"([a-z0-9_.-]+:[^\s,;]+)", re.I)
+_JOB_REF_BODY_RE = re.compile(r"(?:^|\s)\[?Ref:\s*#?([A-Za-z0-9_.:/-]{3,120})\]?", re.I | re.M)
+_JOB_URL_ID_RES = (
+    re.compile(r"technopark\.in/job-details/(\d+)", re.I),
+    re.compile(r"infopark\.in/[^\s?#]+/(\d+)(?:$|[/?#])", re.I),
+    re.compile(r"ulcyberpark\.com/job_vacancy\?job_id=(\d+)", re.I),
+)
+
+
+def make_job_key(source: str = "", ext_id: str = "") -> str:
+    src = (source or "").strip().lower()[:50]
+    eid = (ext_id or "").strip()[:200]
+    if src and eid:
+        return f"{src}:{eid}"[:255]
+    return ""
+
+
+def _extract_job_ref_from_email(subject: str = "", body: str = "", header_ref: str = "") -> str:
+    hdr = (header_ref or "").strip()
+    if hdr:
+        m = _JOB_REF_HDR_RE.search(hdr)
+        return (m.group(1) if m else hdr)[:255]
+    for txt in (body or "", subject or ""):
+        m_ref = _JOB_REF_BODY_RE.search(txt)
+        if m_ref:
+            return m_ref.group(1).strip().rstrip(".,;)]")[:255]
+    # Also detect explicit park URLs in manual Gmail bodies
+    combined = f"{subject or ''}\n{body or ''}"
+    for src_name, rx in zip(("technopark", "infopark", "cyberpark"), _JOB_URL_ID_RES):
+        m_u = rx.search(combined)
+        if m_u:
+            return f"{src_name}:{m_u.group(1)}"
+    return ""
+
+
+def parse_job_posted_datetime(posted: str, now_naive: datetime | None = None) -> tuple[datetime | None, bool]:
+    """Parse JobListing.posted across ISO, DD-MM-YYYY, RFC2822, Unix epoch, and Workday relative strings.
+    Returns (utc_naive_datetime_or_None, is_date_only).
+    """
+    raw = (posted or "").strip()
+    if not raw:
+        return None, True
+    now_dt = now_naive or utcnow()
+    low = raw.lower()
+
+    if "today" in low or "just posted" in low:
+        return now_dt.replace(hour=0, minute=0, second=0, microsecond=0), True
+    if "yesterday" in low:
+        d = now_dt - timedelta(days=1)
+        return d.replace(hour=0, minute=0, second=0, microsecond=0), True
+    m_rel = re.search(r"(\d+)\s*\+?\s*days?\s+ago", low)
+    if m_rel:
+        d = now_dt - timedelta(days=int(m_rel.group(1)))
+        return d.replace(hour=0, minute=0, second=0, microsecond=0), True
+
+    if re.fullmatch(r"\d{10,13}", raw):
+        try:
+            val = int(raw)
+            if len(raw) == 13:
+                val = val / 1000.0
+            dt = datetime.fromtimestamp(val, tz=timezone.utc).replace(tzinfo=None)
+            return dt, False
+        except Exception:
+            return None, True
+
+    # Date-only formats (Infopark DD-MM-YYYY, Technopark/LinkedIn YYYY-MM-DD, etc.)
+    for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d", "%d %b %Y", "%d %B %Y", "%b %d, %Y", "%B %d, %Y"):
+        try:
+            return datetime.strptime(raw, fmt), True
+        except ValueError:
+            pass
+
+    # ISO-8601 full timestamp
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt, False
+    except Exception:
+        pass
+
+    # RFC 2822 / email date string
+    try:
+        dt = parsedate_to_datetime(raw)
+        if dt is not None:
+            if dt.tzinfo is not None:
+                dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+            return dt, False
+    except Exception:
+        pass
+
+    return None, True
+
+
 def normalize_company_key(company: str) -> str:
     s = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp|technologies|solutions|india)\b", "", (company or "").lower())
     return re.sub(r"[^a-z0-9]+", "", s).strip()
@@ -352,6 +457,37 @@ def normalize_role_key(title: str) -> str:
     s = re.sub(r"\([^)]*\)", " ", (title or "").lower())
     s = re.sub(r"\b(remote|urgent|immediate|hiring|fresher|intern|junior|senior|sr|jr|lead|i|ii|iii)\b", " ", s)
     return re.sub(r"[^a-z0-9]+", " ", s).strip()
+
+
+def _roles_match(rk_a: str, rk_b: str) -> bool:
+    if not rk_a or not rk_b:
+        return False
+    if rk_a == rk_b:
+        return True
+    toks_a = set(rk_a.split())
+    toks_b = set(rk_b.split())
+    return len(toks_a) >= 2 and toks_a == toks_b
+
+
+def _is_posted_after_sent(
+    posted_str: str,
+    sent_at: datetime | None,
+    source: str = "",
+    location: str = "",
+) -> bool | None:
+    """Return True if posting is strictly newer than sent_at, False if posted on/before sent_at, None if posted date missing."""
+    if not sent_at:
+        return None
+    posted_dt, is_date_only = parse_job_posted_datetime(posted_str)
+    if posted_dt is None:
+        return None
+    if is_date_only:
+        src_low = (source or "").strip().lower()
+        loc_low = (location or "").strip().lower()
+        # Indian job boards publish date-only strings in IST calendar days
+        sent_ref = (sent_at + timedelta(hours=5, minutes=30)) if (src_low in _INDIAN_PARK_SOURCES or "india" in loc_low) else sent_at
+        return posted_dt.date() > sent_ref.date()
+    return posted_dt > (sent_at + timedelta(minutes=5))
 
 
 def record_sent_recipient(
@@ -364,13 +500,19 @@ def record_sent_recipient(
     sent_at: datetime | None = None,
     company_key: str = "",
     role_key: str = "",
+    job_key: str = "",
     seen_keys: set[str] | None = None,
 ) -> bool:
     """Persist a compact (~150B) permanent dedupe marker for an applied job or Sent Mail contact."""
     em_low = (email_addr or "").strip().lower()[:255]
     ck = (company_key or normalize_company_key(company))[:120]
     rk = (role_key or normalize_role_key(title))[:120]
-    if em_low:
+    jk = (job_key or "").strip().lower()[:255]
+    eff_dt = sent_at or utcnow()
+
+    if jk:
+        dkey = f"jk:{jk}"[:255]
+    elif em_low:
         dkey = f"er:{em_low}|{rk or ck or '-'}"[:255]
     elif ck and rk:
         dkey = f"rk:{ck}|{rk}"[:255]
@@ -378,60 +520,125 @@ def record_sent_recipient(
         return False
 
     sess_bucket = db.info.setdefault("_sr_keys", {}).setdefault(user_id, set())
-    if seen_keys is not None:
-        if dkey in seen_keys or dkey in sess_bucket:
-            return False
-        seen_keys.add(dkey)
-    else:
-        if dkey in sess_bucket:
-            return False
-        exists = (
-            db.query(SentRecipient.id)
+    if seen_keys is not None and dkey in seen_keys:
+        # Refresh existing row timestamp/fields if this is a newer send or has richer metadata
+        existing = (
+            db.query(SentRecipient)
             .filter(SentRecipient.user_id == user_id, SentRecipient.dedupe_key == dkey)
             .first()
         )
-        if exists:
-            sess_bucket.add(dkey)
-            return False
+        if existing:
+            if eff_dt and (not existing.sent_at or eff_dt > existing.sent_at):
+                existing.sent_at = eff_dt
+            if ck and not existing.company_key:
+                existing.company_key = ck
+                existing.company = (company or "")[:160]
+            if rk and not existing.role_key:
+                existing.role_key = rk
+                existing.title = (title or "")[:200]
+            if jk and not getattr(existing, "job_key", ""):
+                existing.job_key = jk
+        return False
+
+    if dkey in sess_bucket:
+        return False
+    existing = (
+        db.query(SentRecipient)
+        .filter(SentRecipient.user_id == user_id, SentRecipient.dedupe_key == dkey)
+        .first()
+    )
+    if existing:
+        sess_bucket.add(dkey)
+        if seen_keys is not None:
+            seen_keys.add(dkey)
+        if eff_dt and (not existing.sent_at or eff_dt > existing.sent_at):
+            existing.sent_at = eff_dt
+        if ck and not existing.company_key:
+            existing.company_key = ck
+            existing.company = (company or "")[:160]
+        if rk and not existing.role_key:
+            existing.role_key = rk
+            existing.title = (title or "")[:200]
+        if jk and not getattr(existing, "job_key", ""):
+            existing.job_key = jk
+        return False
+
     sess_bucket.add(dkey)
+    if seen_keys is not None:
+        seen_keys.add(dkey)
+
+    # Upgrade/remove legacy role-less Sent Mail placeholder rows for this email once a role or Job ID is resolved
+    if em_low and (rk or jk):
+        stale_keys = [k for k in (f"er:{em_low}|-", f"er:{em_low}|{ck}" if ck else "") if k and k != dkey]
+        if stale_keys:
+            db.query(SentRecipient).filter(
+                SentRecipient.user_id == user_id,
+                SentRecipient.dedupe_key.in_(stale_keys),
+                SentRecipient.role_key == "",
+                SentRecipient.source_tag == "sent_mail",
+            ).delete(synchronize_session=False)
+            for sk in stale_keys:
+                sess_bucket.discard(sk)
+                if seen_keys is not None:
+                    seen_keys.discard(sk)
 
     db.add(
         SentRecipient(
             user_id=user_id,
             dedupe_key=dkey,
             email=em_low,
+            job_key=jk,
             company_key=ck,
             role_key=rk,
             company=(company or "")[:160],
             title=(title or "")[:200],
             source_tag=(source_tag or "direct_send")[:40],
-            sent_at=sent_at or utcnow(),
+            sent_at=eff_dt,
         )
     )
     return True
 
 
-def recent_applied_keys(db: Session, user_id: int, days: int = 15, sent_days: int = 180) -> dict:
-    cutoff = utcnow() - timedelta(days=days)
-    sent_cutoff = utcnow() - timedelta(days=sent_days)
+def _load_applied_records(
+    db: Session,
+    user_id: int,
+    days: int = 15,
+    sent_days: int = 180,
+    include_synced_user_jobs: bool = True,
+) -> list[dict]:
+    """Load unified applied records from UserJob + SentRecipient for accurate Job ID & date-aware matching."""
+    now_dt = utcnow()
+    cutoff = now_dt - timedelta(days=days)
+    sent_cutoff = now_dt - timedelta(days=sent_days)
+    records: list[dict] = []
+
     rows = (
         db.query(UserJob, JobListing)
         .join(JobListing, UserJob.job_id == JobListing.id)
         .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
         .all()
     )
-    role_company_keys = set()
-    recent_emails = set()
-    synced_emails = set()
     for uj, listing in rows:
-        if uj.applied_at and uj.applied_at < cutoff:
+        notes_low = (uj.notes or "").lower()
+        is_synced_only = "[synced: already applied" in notes_low and not (uj.message_id or "").strip()
+        if not include_synced_user_jobs and is_synced_only:
             continue
         em = (uj.email_override or listing.email or "").strip().lower()
-        if em:
-            recent_emails.add(em)
-        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-        if rk[0] and rk[1]:
-            role_company_keys.add(rk)
+        urls = {u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u}
+        dt = uj.applied_at
+        within_15d = bool(not dt or dt >= cutoff)
+        records.append({
+            "source": (listing.source or "").strip().lower(),
+            "ext_id": (listing.ext_id or "").strip(),
+            "job_key": make_job_key(listing.source, listing.ext_id),
+            "urls": urls,
+            "email": em,
+            "company_key": normalize_company_key(listing.company),
+            "role_key": normalize_role_key(listing.title),
+            "sent_at": dt,
+            "source_tag": "synced_user_job" if is_synced_only else "user_job",
+            "within_15d": within_15d,
+        })
 
     sr_rows = (
         db.query(SentRecipient)
@@ -439,15 +646,127 @@ def recent_applied_keys(db: Session, user_id: int, days: int = 15, sent_days: in
         .all()
     )
     for sr in sr_rows:
-        if sr.email:
-            em = sr.email.strip().lower()
-            recent_emails.add(em)
-            if sr.source_tag in ("sent_mail", "local_sync", "legacy_sync") or not sr.role_key:
-                synced_emails.add(em)
-        if sr.company_key and sr.role_key:
-            role_company_keys.add((sr.company_key, sr.role_key))
+        jk = (getattr(sr, "job_key", "") or "").strip().lower()
+        sr_src = jk.split(":", 1)[0] if ":" in jk else ""
+        sr_eid = jk.split(":", 1)[1] if ":" in jk else ""
+        dt = sr.sent_at
+        within_15d = bool(not dt or dt >= cutoff)
+        records.append({
+            "source": sr_src,
+            "ext_id": sr_eid,
+            "job_key": jk,
+            "urls": set(),
+            "email": (sr.email or "").strip().lower(),
+            "company_key": (sr.company_key or "").strip(),
+            "role_key": (sr.role_key or "").strip(),
+            "sent_at": dt,
+            "source_tag": (sr.source_tag or "").strip().lower(),
+            "within_15d": within_15d,
+        })
 
+    return records
+
+
+def _match_applied_record(
+    listing: JobListing,
+    email_override: str,
+    records: list[dict],
+    allow_cross_source_repost_block: bool = True,
+    respect_15d_for_inapp: bool = True,
+) -> dict | None:
+    """Return the blocking/matching prior applied record for a candidate job, or None if it's a genuinely new opening."""
+    cand_src = (listing.source or "").strip().lower()
+    cand_eid = (listing.ext_id or "").strip()
+    cand_jk = make_job_key(cand_src, cand_eid)
+    cand_urls = {u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u}
+    cand_em = (email_override or listing.email or "").strip().lower()
+    cand_ck = normalize_company_key(listing.company)
+    cand_rk = normalize_role_key(listing.title)
+    cand_is_direct = cand_src in _DIRECT_JOB_BOARD_SOURCES
+
+    for rec in records:
+        rec_jk = rec.get("job_key") or ""
+        rec_src = rec.get("source") or ""
+        rec_urls = rec.get("urls") or set()
+        rec_em = rec.get("email") or ""
+        rec_ck = rec.get("company_key") or ""
+        rec_rk = rec.get("role_key") or ""
+        rec_sent = rec.get("sent_at")
+        rec_tag = rec.get("source_tag") or ""
+        within_15d = bool(rec.get("within_15d", True))
+
+        # 1. Exact Job ID or URL match -> always already applied
+        if rec_jk and cand_jk and rec_jk == cand_jk:
+            return {"reason": "exact_job_id", "sent_at": rec_sent, "record": rec}
+        if cand_urls and rec_urls and (cand_urls & rec_urls):
+            return {"reason": "exact_url", "sent_at": rec_sent, "record": rec}
+
+        # Check role + company/email relation
+        same_company = bool(cand_ck and rec_ck and cand_ck == rec_ck)
+        same_email = bool(cand_em and rec_em and cand_em == rec_em)
+        if not (same_company or same_email):
+            continue
+
+        if rec_rk:
+            if not _roles_match(cand_rk, rec_rk):
+                # Same HR email or company, DIFFERENT role -> allow!
+                continue
+        else:
+            # Generic sent mail without parsed role: only match when email matches directly
+            if not same_email:
+                continue
+
+        # 2. Both have explicit job_key and they differ
+        if rec_jk and cand_jk and rec_jk != cand_jk:
+            # On the same direct board (e.g. technopark:34625 vs technopark:34769), different ext_id = different opening!
+            if cand_is_direct and rec_src == cand_src:
+                continue
+            # Cross-source aggregator reposts within 15d are treated as duplicates
+            is_agg_repost = (cand_src in _AGGREGATOR_REPOST_SOURCES or rec_src in _AGGREGATOR_REPOST_SOURCES)
+            if allow_cross_source_repost_block and is_agg_repost and within_15d:
+                return {"reason": "cross_source_repost", "sent_at": rec_sent, "record": rec}
+            # Direct board cross-site or direct board with newer posted date -> allow!
+            posted_newer = _is_posted_after_sent(listing.posted or "", rec_sent, source=cand_src, location=listing.location or "")
+            if posted_newer is True:
+                continue
+            if cand_is_direct and rec_src in _DIRECT_JOB_BOARD_SOURCES and rec_src != cand_src:
+                # Posted on two different direct boards on/before sent date: only block if within 15d & not newer
+                if respect_15d_for_inapp and not within_15d:
+                    continue
+                if posted_newer is False and within_15d:
+                    return {"reason": "same_role_prior_or_missing_date", "sent_at": rec_sent, "record": rec}
+            continue
+
+        # 3. Prior record has NO explicit job_key (e.g., manual Gmail send or legacy sync)
+        posted_newer = _is_posted_after_sent(listing.posted or "", rec_sent, source=cand_src, location=listing.location or "")
+        if posted_newer is True:
+            # Strictly posted AFTER the prior email was sent -> genuinely new opening!
+            continue
+
+        # If posted_newer is False (posted on/before sent_at) OR None (missing posted date e.g. Cyberpark):
+        # Safe fallback: prevent re-applying to the older opening!
+        if rec_tag in ("user_job", "direct_send", "manual_mark") and respect_15d_for_inapp and not within_15d:
+            continue
+        return {"reason": "prior_or_missing_date", "sent_at": rec_sent, "record": rec}
+
+    return None
+
+
+def recent_applied_keys(db: Session, user_id: int, days: int = 15, sent_days: int = 180) -> dict:
+    records = _load_applied_records(db, user_id, days=days, sent_days=sent_days, include_synced_user_jobs=True)
+    role_company_keys = set()
+    recent_emails = set()
+    synced_emails = set()
+    for rec in records:
+        if rec["within_15d"] or rec["source_tag"] in ("sent_mail", "local_sync", "legacy_sync"):
+            if rec["email"]:
+                recent_emails.add(rec["email"])
+            if rec["company_key"] and rec["role_key"]:
+                role_company_keys.add((rec["company_key"], rec["role_key"]))
+        if rec["email"] and (rec["source_tag"] in ("sent_mail", "local_sync", "legacy_sync") or not rec["role_key"]):
+            synced_emails.add(rec["email"])
     return {
+        "records": records,
         "role_company_keys": role_company_keys,
         "recent_emails": recent_emails,
         "synced_emails": synced_emails,
@@ -1396,6 +1715,7 @@ def send_user_email(
     attach_resume: bool = True,
     extra_attachments: list[tuple[bytes, str, str]] | None = None,
     resume_override: tuple[bytes, str, str] | None = None,
+    job_ref: str = "",
 ) -> str:
     resume_bytes, attach_name, ext = (
         resume_override
@@ -1410,6 +1730,10 @@ def send_user_email(
             attachments.append(item)
 
     final_subj = (subject or f"Application for {job_title} — {profile.full_name}").strip()
+    clean_ref = (job_ref or "").strip()
+    outgoing_body = letter or ""
+    if clean_ref and f"Ref: {clean_ref}" not in outgoing_body and f"Ref: #{clean_ref}" not in outgoing_body:
+        outgoing_body = outgoing_body.rstrip() + f"\n\nRef: #{clean_ref}"
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
     sender_name = (profile.full_name or "Applicant").strip()
     transport = _resolve_email_transport(profile, secrets_dict)
@@ -1422,7 +1746,7 @@ def send_user_email(
             "action": "send",
             "to": recipient.strip(),
             "subject": final_subj,
-            "body": letter,
+            "body": outgoing_body,
             "sender_name": sender_name,
         }
         if attachments:
@@ -1455,7 +1779,7 @@ def send_user_email(
             "to": [{"email": recipient.strip()}],
             "replyTo": {"email": sender_email, "name": sender_name},
             "subject": final_subj,
-            "textContent": letter,
+            "textContent": outgoing_body,
         }
         if attachments:
             b_payload["attachment"] = [
@@ -1475,7 +1799,7 @@ def send_user_email(
             "to": [recipient.strip()],
             "reply_to": sender_email,
             "subject": final_subj,
-            "text": letter,
+            "text": outgoing_body,
         }
         if attachments:
             r_payload["attachments"] = [
@@ -1495,10 +1819,12 @@ def send_user_email(
         msg["From"] = f"{profile.full_name or 'Applicant'} <{smtp_user}>"
         msg["To"] = recipient.strip()
         msg["Subject"] = final_subj
+        if clean_ref:
+            msg["X-PingHR-Job"] = clean_ref
         if in_reply_to:
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
-        msg.set_content(letter)
+        msg.set_content(outgoing_body)
         for raw, fn, fext in attachments:
             maintype, subtype = _mime_for_ext(fext).split("/", 1)
             msg.add_attachment(raw, maintype=maintype, subtype=subtype, filename=fn)
@@ -1536,9 +1862,10 @@ def apply_user_jobs_batch(
         raise RuntimeError("Email sending not configured: save a Brevo/Resend API Key (for Render Free) or Gmail App Password in Settings & Keys.")
     _get_resume_attachment(profile)
 
-    recent = recent_applied_keys(db, user_id, days=15)
-    recent_role_keys = recent["role_company_keys"]
-    recent_synced_emails = recent.get("synced_emails", set())
+    if dedupe_domain:
+        maybe_sync_user_sent_mail(db, user_id, profile, secrets_dict, min_interval_sec=45)
+
+    applied_records = _load_applied_records(db, user_id, days=15, sent_days=180, include_synced_user_jobs=True)
 
     max_per_day = max_per_day_override if max_per_day_override is not None else (profile.max_per_day or 25)
     sent, skipped, errors = [], [], []
@@ -1566,16 +1893,15 @@ def apply_user_jobs_batch(
             if not email_addr:
                 skipped.append({"id": ujid, "reason": "no HR email (apply via URL)"})
                 continue
-            rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-            already_role = bool(dedupe_domain and rk[0] and rk[1] and rk in recent_role_keys)
-            already_synced_email = bool(dedupe_domain and email_addr.lower() in recent_synced_emails)
-            if already_role or already_synced_email:
+            dup_match = _match_applied_record(listing, uj.email_override or "", applied_records) if dedupe_domain else None
+            if dup_match:
                 uj.status = "skip"
-                reason_txt = (
-                    f"already contacted {email_addr} previously"
-                    if already_synced_email
-                    else "already applied to this role within 15 days"
-                )
+                if dup_match["reason"] in ("exact_job_id", "exact_url"):
+                    reason_txt = "already applied to this exact Job ID"
+                elif dup_match["reason"] == "cross_source_repost":
+                    reason_txt = "already applied to this role/company on another board within 15 days"
+                else:
+                    reason_txt = f"already applied to this role/company (prior opening) via {email_addr}"
                 uj.notes = ((uj.notes or "") + f" [Auto-Skipped: {reason_txt}]").strip()
                 compact_user_job_row(uj)
                 safe_commit(db)
@@ -1619,17 +1945,18 @@ def apply_user_jobs_batch(
                 except Exception:
                     extra_atts = []
 
+            job_ref = make_job_key(listing.source, listing.ext_id)
             try:
                 if transport == "smtp":
                     if smtp_conn is None:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
                     try:
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov, job_ref=job_ref)
                     except smtplib.SMTPServerDisconnected:
                         smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
-                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov)
+                        msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, smtp_conn=smtp_conn, extra_attachments=extra_atts, resume_override=resume_ov, job_ref=job_ref)
                 else:
-                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, extra_attachments=extra_atts, resume_override=resume_ov)
+                    msg_id = send_user_email(db, user_id, profile, secrets_dict, email_addr, listing.title, letter, subject=uj.email_subject, extra_attachments=extra_atts, resume_override=resume_ov, job_ref=job_ref)
                 uj.status = "applied"
                 uj.applied_at = utcnow()
                 uj.message_id = msg_id
@@ -1643,10 +1970,21 @@ def apply_user_jobs_batch(
                     title=listing.title,
                     source_tag="direct_send",
                     sent_at=uj.applied_at,
+                    job_key=job_ref,
                 )
                 safe_commit(db)
-                if rk[0] and rk[1]:
-                    recent_role_keys.add(rk)
+                applied_records.append({
+                    "source": (listing.source or "").strip().lower(),
+                    "ext_id": (listing.ext_id or "").strip(),
+                    "job_key": job_ref,
+                    "urls": {u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u},
+                    "email": email_addr.lower(),
+                    "company_key": normalize_company_key(listing.company),
+                    "role_key": normalize_role_key(listing.title),
+                    "sent_at": uj.applied_at,
+                    "source_tag": "direct_send",
+                    "within_15d": True,
+                })
                 sent.append({"id": ujid, "title": listing.title, "company": listing.company, "email": email_addr})
                 if idx < len(user_job_ids) - 1:
                     if delay_range and delay_range[1] > 0:
@@ -1943,19 +2281,29 @@ _NOISE_REPLY_DOMAINS = {
 _INTERVIEW_REPLY_RE = re.compile(
     r"\b(interview|shortlist(?:ed)?|next\s+step|calendly\.com|meet\.google\.com|zoom\.us|"
     r"teams\.microsoft\.com|schedule\s+a\s+(?:call|chat|meeting|time)|your\s+availability|"
-    r"time\s+slot|technical\s+round|coding\s+(?:test|challenge|assessment)|"
+    r"time\s+slot|technical\s+(?:round|discussion|interview)|f2f|face\s+to\s+face|"
+    r"machine\s+test|hr\s+(?:round|call|discussion)|intro\s+call|coding\s+(?:test|challenge|assessment)|"
     r"online\s+assessment|application\s+form|take\s+the\s+hiring\s+process\s+forward)\b",
     re.I,
 )
 _OFFER_REPLY_RE = re.compile(
-    r"\b(offer\s+letter|pleased\s+to\s+offer|formal\s+offer|job\s+offer|extend\s+an\s+offer)\b",
+    r"\b(offer\s+letter|pleased\s+to\s+offer|formal\s+offer|job\s+offer|extend\s+an\s+offer|"
+    r"offer\s+of\s+employment|appointment\s+letter|joining\s+letter|compensation\s+package|"
+    r"salary\s+breakup|ctc\s+offer|pleased\s+to\s+select|selected\s+for\s+(?:the\s+)?(?:role|position))\b",
+    re.I,
+)
+_STRONG_REJECT_RE = re.compile(
+    r"\b(regret\s+to\s+inform|not\s+(?:be\s+)?moving\s+forward|"
+    r"decided\s+not\s+to\s+proceed|pursue\s+other\s+candidates|more\s+closely\s+align|"
+    r"position\s+has\s+been\s+filled|role\s+has\s+been\s+(?:filled|closed)|"
+    r"not\s+shortlisted|not\s+selected|application\s+was\s+not\s+successful)\b",
     re.I,
 )
 _REJECT_REPLY_RE = re.compile(
     r"\b(unfortunately|regret\s+to\s+inform|not\s+(?:be\s+)?moving\s+forward|"
     r"decided\s+not\s+to\s+proceed|pursue\s+other\s+candidates|more\s+closely\s+align|"
     r"position\s+has\s+been\s+filled|role\s+has\s+been\s+(?:filled|closed)|"
-    r"not\s+shortlisted|not\s+selected)\b",
+    r"not\s+shortlisted|not\s+selected|application\s+was\s+not\s+successful)\b",
     re.I,
 )
 _AUTO_ACK_RE = re.compile(
@@ -1971,13 +2319,76 @@ def classify_reply_stage(subject: str, body: str) -> str | None:
     text = f"{subject or ''}\n{(body or '')[:1500]}"
     if _OFFER_REPLY_RE.search(text):
         return "offer"
-    if _REJECT_REPLY_RE.search(text):
+    if _STRONG_REJECT_RE.search(text):
         return "rejected"
+    if _REJECT_REPLY_RE.search(text):
+        # Ignore soft auto-acks like "Thank you for applying. Unfortunately we cannot reply to everyone..."
+        if not _AUTO_ACK_RE.search(text):
+            return "rejected"
     if _INTERVIEW_REPLY_RE.search(text):
-        if _AUTO_ACK_RE.search(text) and not re.search(r"\b(next\s+step|interview|application\s+form|calendly|assessment|schedule)\b", text, re.I):
+        if _AUTO_ACK_RE.search(text) and not re.search(r"\b(next\s+step|interview|application\s+form|calendly|assessment|schedule|f2f|machine\s+test)\b", text, re.I):
             return None
         return "interview"
     return None
+
+
+def _classify_reply_stage_ai(profile: UserProfile | None, secrets_dict: dict | None, subject: str, body: str) -> str | None:
+    """Optional AI fallback for ambiguous human HR replies when Gemini or Claude key is configured."""
+    if not secrets_dict:
+        return None
+    gem_key = (secrets_dict.get("gemini_api_key") or "").strip()
+    ant_key = (secrets_dict.get("anthropic_api_key") or "").strip()
+    if not (gem_key or ant_key):
+        return None
+    prompt = (
+        "Classify this job-application email reply into ONE exact label: "
+        '"offer", "interview", "rejected", or "reply" (general human reply / screening question / acknowledgement).\n'
+        'Return STRICT JSON: {"stage": "<offer|interview|rejected|reply>"}\n\n'
+        f"Subject: {(subject or '')[:200]}\n"
+        f"Body:\n{(body or '')[:1400]}"
+    )
+    pref = (getattr(profile, "ai_provider", "auto") or "auto").strip().lower() if profile else "auto"
+    raw_txt = ""
+    if (pref in ("auto", "gemini") and gem_key) or (not ant_key and gem_key):
+        model = (getattr(profile, "gemini_model", "") or "gemini-flash-lite-latest") if profile else "gemini-flash-lite-latest"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{urllib.parse.quote(model)}:generateContent?key={urllib.parse.quote(gem_key)}"
+        payload = json.dumps({
+            "contents": [{"parts": [{"text": prompt}]}],
+            "generationConfig": {"responseMimeType": "application/json", "maxOutputTokens": 40, "temperature": 0.0},
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(url, data=payload, method="POST", headers={"content-type": "application/json"})
+            with urllib.request.urlopen(req, timeout=6) as r:
+                raw_txt = json.loads(r.read().decode("utf-8"))["candidates"][0]["content"]["parts"][0]["text"].strip()
+        except Exception:
+            raw_txt = ""
+    if not raw_txt and ant_key:
+        model = (getattr(profile, "claude_model", "") or "claude-sonnet-5-5") if profile else "claude-sonnet-5-5"
+        payload = json.dumps({
+            "model": model,
+            "max_tokens": 40,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": prompt}],
+        }).encode("utf-8")
+        try:
+            req = urllib.request.Request(
+                "https://api.anthropic.com/v1/messages",
+                data=payload,
+                method="POST",
+                headers={"x-api-key": ant_key, "anthropic-version": "2023-06-01", "content-type": "application/json"},
+            )
+            with urllib.request.urlopen(req, timeout=6) as r:
+                raw_txt = json.loads(r.read().decode("utf-8"))["content"][0]["text"].strip()
+        except Exception:
+            raw_txt = ""
+    if not raw_txt:
+        return None
+    try:
+        m = re.search(r"\{.*\}", raw_txt, re.S)
+        stage = str(json.loads(m.group(0) if m else raw_txt).get("stage") or "").strip().lower()
+        return stage if stage in ("offer", "interview", "rejected") else None
+    except Exception:
+        return None
 
 
 _FAILURE_REPLY_RE = re.compile(
@@ -2441,11 +2852,13 @@ def check_user_replies(
             else:
                 uj.reply_kind = rkind
                 next_stage = classify_reply_stage(subj_saved, body)
+                if next_stage is None and rkind == "human":
+                    next_stage = _classify_reply_stage_ai(profile, secrets_dict, subj_saved, body)
                 if next_stage == "offer":
                     uj.status = "offer"
                 elif next_stage == "interview" and uj.status in ("applied", "new"):
                     uj.status = "interview"
-                elif next_stage == "rejected" and uj.status in ("applied", "new"):
+                elif next_stage == "rejected" and uj.status in ("applied", "new", "interview"):
                     uj.status = "rejected"
             if (from_display or sender_email or subj_saved or snippet) and (uj.reply_date != dt_iso or uj.reply_subject != subj_saved):
                 uj.reply_from = (from_display or sender_email)[:160]
@@ -2544,7 +2957,12 @@ def compute_profile_match_sig(profile: UserProfile | None, regions: list[str] | 
 def _build_eval_ctx(db: Session, user_id: int, profile: UserProfile | None, regions: list[str] | None = None) -> dict:
     from backend.services.matcher import get_profile_skills
 
-    recent = recent_applied_keys(db, user_id, days=15) if (profile and bool(profile.dedupe_domain)) else {"role_company_keys": set()}
+    use_dedupe = bool(profile and profile.dedupe_domain)
+    applied_records = (
+        _load_applied_records(db, user_id, days=15, sent_days=180, include_synced_user_jobs=True)
+        if use_dedupe
+        else []
+    )
     bounced_set = {
         b[0].strip().lower()
         for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
@@ -2560,7 +2978,8 @@ def _build_eval_ctx(db: Session, user_id: int, profile: UserProfile | None, regi
         "excluded_domains": json.loads(profile.excluded_domains_json or "[]") if profile else [],
         "verify_mx": bool(profile.verify_mx) if profile else True,
         "regions": list(regions or []),
-        "recent_role_keys": recent.get("role_company_keys", set()),
+        "use_dedupe": use_dedupe,
+        "applied_records": applied_records,
         "bounced_set": bounced_set,
     }
 
@@ -2619,8 +3038,7 @@ def evaluate_job_applyability(
     if c["max_exp"] <= 3 and exp_yrs > c["max_exp"]:
         return {"applyable": False, "channel": "", "reason": "experience_too_high", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
 
-    rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-    if rk[0] and rk[1] and rk in c["recent_role_keys"]:
+    if c.get("use_dedupe") and _match_applied_record(listing, uj.email_override if uj else "", c.get("applied_records") or []):
         return {"applyable": False, "channel": "", "reason": "duplicate_cooldown", "score": sc_val, "matched": matched, "exp_label": exp_lbl}
 
     em = ((uj.email_override if uj else "") or listing.email or "").strip()
@@ -2888,83 +3306,102 @@ def recheck_skipped_and_failed_jobs(
     }
 
 
+_SYNCED_APPLIED_RE = re.compile(r"\s*\[Synced:\s*already applied[^\]]*\]", re.I)
+_AUTO_DUP_SKIP_RE = re.compile(r"\s*\[Auto-Skipped:\s*(?:already applied|already contacted)[^\]]*\]", re.I)
+
+
 def reconcile_queue_with_sent_history(db: Session, user_id: int) -> dict:
-    """Cross-check active 'new' queue against Sent Mail, synced local DB history, and bounced emails so already-applied jobs are marked Applied."""
-    applied_rows = (
-        db.query(UserJob, JobListing)
-        .join(JobListing, UserJob.job_id == JobListing.id)
-        .filter(UserJob.user_id == user_id, UserJob.status.in_(["applied", "interview", "offer", "rejected"]))
-        .all()
-    )
-    sent_emails: dict[str, datetime | None] = {}
-    sent_rks: dict[tuple[str, str], datetime | None] = {}
-    sent_urls: dict[str, datetime | None] = {}
-    for a_uj, a_l in applied_rows:
-        em = (a_uj.email_override or a_l.email or "").strip().lower()
-        if em:
-            sent_emails.setdefault(em, a_uj.applied_at)
-        rk = (normalize_company_key(a_l.company), normalize_role_key(a_l.title))
-        if rk[0] and rk[1]:
-            sent_rks.setdefault(rk, a_uj.applied_at)
-        for u_cand in ((getattr(a_l, "apply_url", "") or "").strip(), (a_l.url or "").strip()):
-            if u_cand:
-                sent_urls.setdefault(u_cand, a_uj.applied_at)
-
-    for sr in db.query(SentRecipient).filter(SentRecipient.user_id == user_id).all():
-        if sr.email:
-            sent_emails.setdefault(sr.email.strip().lower(), sr.sent_at)
-        if sr.company_key and sr.role_key:
-            sent_rks.setdefault((sr.company_key, sr.role_key), sr.sent_at)
-
+    """Cross-check queue against Sent Mail, synced DB history, and bounced emails using Job ID + posting date vs sent date."""
+    records = _load_applied_records(db, user_id, days=15, sent_days=180, include_synced_user_jobs=False)
     bounced_set = {
         b[0].strip().lower()
         for b in db.query(BouncedEmail.email).filter(BouncedEmail.user_id == user_id).all()
         if b[0]
     }
 
-    queued_rows = (
+    rows = (
         db.query(UserJob, JobListing)
         .join(JobListing, UserJob.job_id == JobListing.id)
-        .filter(UserJob.user_id == user_id, UserJob.status == "new")
+        .filter(UserJob.user_id == user_id, UserJob.status.in_(["new", "applied", "skip"]))
         .all()
     )
     marked_applied = 0
     marked_bounced = 0
-    for uj, listing in queued_rows:
+    restored_to_queue = 0
+    checked = 0
+    for uj, listing in rows:
         em = (uj.email_override or listing.email or "").strip().lower()
-        rk = (normalize_company_key(listing.company), normalize_role_key(listing.title))
-        urls = [u for u in ((getattr(listing, "apply_url", "") or "").strip(), (listing.url or "").strip()) if u]
+        notes_str = uj.notes or ""
+        notes_low = notes_str.lower()
 
-        matched_dt = None
-        if em and em in sent_emails:
-            matched_dt = sent_emails[em]
-        elif rk[0] and rk[1] and rk in sent_rks:
-            matched_dt = sent_rks[rk]
-        else:
-            for u_cand in urls:
-                if u_cand in sent_urls:
-                    matched_dt = sent_urls[u_cand]
-                    break
+        if uj.status == "new":
+            checked += 1
+            dup = _match_applied_record(
+                listing,
+                uj.email_override or "",
+                records,
+                allow_cross_source_repost_block=True,
+                respect_15d_for_inapp=False,
+            )
+            if dup:
+                uj.status = "applied"
+                if not uj.applied_at:
+                    uj.applied_at = dup.get("sent_at") or utcnow()
+                if "[Synced: already applied" not in notes_str:
+                    uj.notes = (notes_str + " [Synced: already applied via mail/local history]").strip()
+                marked_applied += 1
+                continue
 
-        if matched_dt is not None or (em and em in sent_emails) or (rk[0] and rk[1] and rk in sent_rks):
-            uj.status = "applied"
-            if not uj.applied_at:
-                uj.applied_at = matched_dt or utcnow()
-            if "[Synced: already applied" not in (uj.notes or ""):
-                uj.notes = ((uj.notes or "") + " [Synced: already applied via mail/local history]").strip()
-            marked_applied += 1
+            if em and em in bounced_set:
+                uj.status = "bounced"
+                if "[MX-Guard" not in notes_str and "[Bounce" not in notes_str:
+                    uj.notes = (notes_str + f" [Bounce-Blocked: {em} quarantined]").strip()
+                compact_user_job_row(uj)
+                marked_bounced += 1
             continue
 
-        if em and em in bounced_set:
-            uj.status = "bounced"
-            if "[MX-Guard" not in (uj.notes or "") and "[Bounce" not in (uj.notes or ""):
-                uj.notes = ((uj.notes or "") + f" [Bounce-Blocked: {em} quarantined]").strip()
-            compact_user_job_row(uj)
-            marked_bounced += 1
+        # Recover jobs previously misclassified by legacy email-only / blind role+company matching
+        is_legacy_synced = uj.status == "applied" and "[synced: already applied" in notes_low and not (uj.message_id or "").strip()
+        is_legacy_dup_skip = uj.status == "skip" and bool(_AUTO_DUP_SKIP_RE.search(notes_str))
+        if is_legacy_synced or is_legacy_dup_skip:
+            dup = _match_applied_record(
+                listing,
+                uj.email_override or "",
+                records,
+                allow_cross_source_repost_block=True,
+                respect_15d_for_inapp=False if is_legacy_synced else True,
+            )
+            if not dup:
+                uj.status = "new"
+                if is_legacy_synced:
+                    uj.applied_at = None
+                    uj.notes = _SYNCED_APPLIED_RE.sub("", notes_str).strip()
+                else:
+                    uj.notes = _AUTO_DUP_SKIP_RE.sub("", notes_str).strip()
+                restored_to_queue += 1
 
-    if marked_applied or marked_bounced:
+    # Un-dismiss any new Job ID previously purged under legacy duplicate_cooldown
+    dismissed_dups = (
+        db.query(UserDismissedJob, JobListing)
+        .join(JobListing, UserDismissedJob.job_id == JobListing.id)
+        .filter(UserDismissedJob.user_id == user_id, UserDismissedJob.reason == "duplicate_cooldown")
+        .all()
+    )
+    cleared_dismissed = 0
+    for d_row, d_listing in dismissed_dups:
+        if not _match_applied_record(d_listing, "", records, allow_cross_source_repost_block=True, respect_15d_for_inapp=True):
+            db.delete(d_row)
+            cleared_dismissed += 1
+
+    if marked_applied or marked_bounced or restored_to_queue or cleared_dismissed:
         safe_commit(db)
-    return {"marked_applied": marked_applied, "marked_bounced": marked_bounced, "checked": len(queued_rows)}
+    return {
+        "marked_applied": marked_applied,
+        "marked_bounced": marked_bounced,
+        "restored_to_queue": restored_to_queue,
+        "cleared_dismissed": cleared_dismissed,
+        "checked": checked,
+    }
 
 
 _APP_SUBJECT_HINT_RE = re.compile(
@@ -2973,23 +3410,85 @@ _APP_SUBJECT_HINT_RE = re.compile(
 )
 
 
+def _clean_parsed_role(raw_role: str) -> str:
+    r = (raw_role or "").strip()
+    r = re.sub(r"^(?:the|an?|application\s+for)\s+", "", r, flags=re.I).strip()
+    r = re.sub(r"\s+(?:role|position|opening|vacancy|job)\s*$", "", r, flags=re.I).strip()
+    return r[:200]
+
+
 def _parse_sent_subject_hint(subject: str) -> tuple[str, str]:
-    """Extract optional (company_hint, role_hint) from an outreach subject like 'Application for Python Dev — Akhil'."""
+    """Extract optional (company_hint, role_hint) from all PingHR and manual outreach subject formats."""
     s = (subject or "").strip()
     if not s:
         return "", ""
     s_clean = re.sub(r"^(?:re|fwd?)\s*:\s*", "", s, flags=re.I).strip()
     comp = ""
     role = ""
-    m_at = re.search(r"^(?:application\s+(?:for|to)\s+)?(.+?)\s+(?:at|@)\s+([^—|\-\n]+)", s_clean, re.I)
+
+    # Strip leading "<Name> | " (Pattern 1: "Akhil | Python Developer at Acme Corp")
+    m_pipe = re.match(r"^[^|\n]{2,45}\|\s*(.+)$", s_clean)
+    body_subj = m_pipe.group(1).strip() if m_pipe else s_clean
+
+    m_at = re.search(r"^(?:application\s+(?:for|to)\s+)?(.+?)\s+(?:at|@)\s+([^—|\-\n(]+)", body_subj, re.I)
     if m_at:
         role = m_at.group(1).strip()
         comp = m_at.group(2).strip()
     else:
-        m_for = re.search(r"^application(?:\s+for)?\s*[:\-]?\s*([^—|]+)", s_clean, re.I)
+        # Pattern 0: "Application for Python Dev — Akhil (Python & React)"
+        m_for = re.search(r"^application(?:\s+for)?\s*[:\-]?\s*([^—|\n]+)", s_clean, re.I)
+        # Pattern 2: "Python & FastAPI Candidate for Python Developer — Akhil"
+        m_cand = re.search(r"^.+?\bcandidate\s+for\s+([^—|\n]+)", s_clean, re.I)
+        # Pattern 4: "Python Developer Applicant (Python, React) — Akhil"
+        m_app = re.search(r"^(.+?)\s+applicant(?:\s*\([^)]*\))?(?:\s*[—|\-].*)?$", s_clean, re.I)
+        # Pattern 5: "Akhil — Python Developer (proj)"
+        m_dash = re.search(r"^[^—\n]{2,40}\s+—\s+([^(—\n]+)", s_clean)
         if m_for:
             role = m_for.group(1).strip()
-    return comp[:160], role[:200]
+        elif m_cand:
+            role = m_cand.group(1).strip()
+        elif m_app:
+            role = m_app.group(1).strip()
+        elif m_dash:
+            cand_r = m_dash.group(1).strip()
+            if _APP_SUBJECT_HINT_RE.search(cand_r):
+                role = cand_r
+    return comp[:160], _clean_parsed_role(role)
+
+
+def _parse_sent_email_hints(subject: str, body: str = "", header_ref: str = "") -> tuple[str, str, str]:
+    """Extract (company_hint, role_hint, job_ref) from Sent Mail subject, body snippet, and headers."""
+    comp, role = _parse_sent_subject_hint(subject)
+    job_ref = _extract_job_ref_from_email(subject, body, header_ref)
+    b = (body or "").strip()
+    if b:
+        if not role:
+            for rx in (
+                r"\babout\s+the\s+(.{2,90}?)\s+(?:role|opening|position)\s+at\b",
+                r"\binterested\s+in\s+(?:the\s+)?(.{2,90}?)\s+at\b",
+                r"\bapplying\s+for\s+(?:the\s+)?(.{2,90}?)\s+at\b",
+                r"\bhiring\s+for\s+(.{2,90}?)\s*[—\-–]",
+                r"\bapplication\s+for\s+(?:the\s+)?(.{2,90}?)\s+(?:opening|role|position)\b",
+            ):
+                m_r = re.search(rx, b, re.I)
+                if m_r:
+                    role = _clean_parsed_role(m_r.group(1))
+                    if role:
+                        break
+        if not comp:
+            for rx in (
+                r"\b(?:hi|hello|dear)\s+([A-Za-z0-9][A-Za-z0-9 &.,'-]{1,70}?)\s+(?:hiring|recruitment|talent)\s+team\b",
+                r"\b(?:role|opening|position)\s+at\s+([A-Za-z0-9][A-Za-z0-9 &.,'-]{1,70}?)(?:\.|,|\n|\s+—)",
+                r"\bjoining\s+([A-Za-z0-9][A-Za-z0-9 &.,'-]{1,70}?)(?:\.|,|\n|$)",
+                r"\bsaw\s+([A-Za-z0-9][A-Za-z0-9 &.,'-]{1,70}?)\s+is\s+hiring\b",
+            ):
+                m_c = re.search(rx, b, re.I)
+                if m_c:
+                    c_cand = m_c.group(1).strip().rstrip(".,;:-")
+                    if c_cand.lower() not in ("your", "the", "a", "this", "our", "your team"):
+                        comp = c_cand[:160]
+                        break
+    return comp[:160], _clean_parsed_role(role), job_ref[:255]
 
 
 def _find_sent_mailbox(mail) -> str:
@@ -3015,17 +3514,123 @@ def _find_sent_mailbox(mail) -> str:
     return ""
 
 
-def sync_user_sent_mail(db: Session, user_id: int, profile: UserProfile, secrets_dict: dict, days: int = 180) -> dict:
-    """Scan headers in IMAP Sent folder to import already-sent emails and prevent re-applying to the same companies/HR emails."""
+def _parse_sent_dt(raw_dt: str) -> datetime:
+    if not raw_dt:
+        return utcnow()
+    try:
+        dt = parsedate_to_datetime(raw_dt)
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        pass
+    try:
+        dt = datetime.fromisoformat(str(raw_dt).strip().replace("Z", "+00:00"))
+        if dt.tzinfo is not None:
+            dt = dt.astimezone(timezone.utc).replace(tzinfo=None)
+        return dt
+    except Exception:
+        return utcnow()
+
+
+def _ingest_sent_message_record(
+    db: Session,
+    user_id: int,
+    user_email_low: str,
+    recips: list[str],
+    subject: str,
+    body_txt: str,
+    header_ref: str,
+    sent_dt: datetime,
+    queued_emails: set[str],
+    existing_keys: set[str],
+) -> int:
+    comp_hint, role_hint, job_ref = _parse_sent_email_hints(subject, body_txt, header_ref)
+    looks_like_job = bool(_APP_SUBJECT_HINT_RE.search(f"{subject}\n{body_txt[:400]}") or job_ref)
+    added = 0
+    for rec_em in recips:
+        if not rec_em or rec_em == user_email_low or "@" not in rec_em:
+            continue
+        dom = rec_em.split("@")[-1]
+        if dom in _FREEMAIL_DOMAINS and not (looks_like_job or rec_em in queued_emails):
+            continue
+        if record_sent_recipient(
+            db,
+            user_id,
+            email_addr=rec_em,
+            company=comp_hint,
+            title=role_hint,
+            source_tag="sent_mail",
+            sent_at=sent_dt,
+            job_key=job_ref,
+            seen_keys=existing_keys,
+        ):
+            added += 1
+        _record_sent_hash(db, user_id, subject, body_txt[:600])
+    return added
+
+
+def _sync_sent_via_gmail_bridge(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    bridge_url: str,
+    days: int,
+    queued_emails: set[str],
+    existing_keys: set[str],
+) -> dict:
+    res = _https_email_request(bridge_url, {}, payload={"action": "list_sent", "days": days})
+    if not res.get("ok") or not isinstance(res.get("messages"), list):
+        raise RuntimeError(
+            res.get("error")
+            or "Gmail Apps Script bridge does not support 'list_sent' yet — update the script from Setup Guide or add your Gmail App Password."
+        )
+    user_em = (res.get("email") or profile.smtp_user or profile.contact_email or "").strip().lower()
+    scanned = 0
+    added = 0
+    for item in res["messages"]:
+        if not isinstance(item, dict):
+            continue
+        scanned += 1
+        to_raw = f"{item.get('to', '')}, {item.get('cc', '')}"
+        recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
+        if not recips:
+            continue
+        subj = str(item.get("subject") or "")
+        body = str(item.get("body") or item.get("body_snippet") or "")
+        sent_dt = _parse_sent_dt(str(item.get("date") or ""))
+        added += _ingest_sent_message_record(
+            db, user_id, user_em, recips, subj, body, "", sent_dt, queued_emails, existing_keys
+        )
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if ap_st:
+        ap_st.last_sent_synced_at = utcnow().isoformat(timespec="seconds")
+    safe_commit(db)
+    rec = reconcile_queue_with_sent_history(db, user_id)
+    return {
+        "mailbox": "Gmail Apps Script (Sent)",
+        "scanned_sent": scanned,
+        "new_sent_recipients": added,
+        "queue_marked_applied": rec["marked_applied"],
+        "queue_marked_bounced": rec["marked_bounced"],
+        "queue_restored": rec["restored_to_queue"],
+        "incremental": False,
+    }
+
+
+def sync_user_sent_mail(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    days: int = 180,
+    incremental: bool = False,
+) -> dict:
+    """Scan Sent Mail (IMAP headers + body snippet, or Gmail Bridge fallback) and reconcile queue using Job ID + date rules."""
     user = (profile.smtp_user or profile.contact_email or "").strip()
     pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
-    if not (user and pwd):
-        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password in Settings & Keys.")
-    smtp_host = profile.smtp_host or "smtp.gmail.com"
-    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
-    imap_port = int(profile.imap_port or 993)
+    bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
 
-    since_str = (date.today() - timedelta(days=days)).strftime("%d-%b-%Y")
     existing_keys = {
         r[0] for r in db.query(SentRecipient.dedupe_key).filter(SentRecipient.user_id == user_id).all()
     }
@@ -3035,9 +3640,30 @@ def sync_user_sent_mail(db: Session, user_id: int, profile: UserProfile, secrets
         if (uj.email_override or l.email or "").strip()
     }
 
+    if not (user and pwd):
+        if bridge_url.startswith("https://"):
+            return _sync_sent_via_gmail_bridge(db, user_id, profile, bridge_url, days, queued_emails, existing_keys)
+        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password (or updated Gmail Apps Script) in Settings & Keys.")
+
+    smtp_host = profile.smtp_host or "smtp.gmail.com"
+    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
+    imap_port = int(profile.imap_port or 993)
+
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if not ap_st:
+        ap_st = UserAutopilotState(user_id=user_id)
+        db.add(ap_st)
+        safe_commit(db)
+
+    stored_uidv = (getattr(ap_st, "sent_uid_validity", "") or "").strip()
+    last_sent_uid = int(getattr(ap_st, "last_sent_uid", 0) or 0)
+    since_str = (date.today() - timedelta(days=days)).strftime("%d-%b-%Y")
+
     scanned = 0
     added_recipients = 0
     mailbox_used = ""
+    use_uid_delta = False
+
     with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20) as mail:
         mail.login(user, pwd)
         mailbox_used = _find_sent_mailbox(mail)
@@ -3046,48 +3672,80 @@ def sync_user_sent_mail(db: Session, user_id: int, profile: UserProfile, secrets
         st_sel, _ = mail.select(mailbox_used, readonly=True)
         if st_sel != "OK":
             raise RuntimeError(f"Could not open Sent folder {mailbox_used}.")
-        status, data = mail.uid("search", None, f'(SINCE "{since_str}")')
-        uids = [u for u in (data[0].split() if status == "OK" and data and data[0] else []) if u.isdigit()][-600:]
+
+        uidv = ""
+        try:
+            _, uv_list = mail.response("UIDVALIDITY")
+            if uv_list and uv_list[0]:
+                uidv = uv_list[0].decode("ascii", errors="ignore").strip()
+        except Exception:
+            uidv = ""
+
+        use_uid_delta = bool(incremental and last_sent_uid > 0 and (not uidv or not stored_uidv or uidv == stored_uidv))
+        if use_uid_delta:
+            status, data = mail.uid("search", None, f"UID {last_sent_uid + 1}:*")
+        else:
+            status, data = mail.uid("search", None, f'(SINCE "{since_str}")')
+
+        raw_uids = [u for u in (data[0].split() if status == "OK" and data and data[0] else []) if u.isdigit()]
+        if use_uid_delta:
+            uids = [u for u in raw_uids if int(u) > last_sent_uid][-200:]
+        else:
+            uids = raw_uids[-600:]
+
+        max_seen_uid = last_sent_uid
         for uid_b in uids:
+            uid_int = int(uid_b)
+            if uid_int > max_seen_uid:
+                max_seen_uid = uid_int
             scanned += 1
-            st_h, hdr_data = mail.uid("fetch", uid_b, "(BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE MESSAGE-ID)])")
+            st_h, hdr_data = mail.uid("fetch", uid_b, "(BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE MESSAGE-ID X-PINGHR-JOB)])")
             if st_h != "OK" or not hdr_data or not isinstance(hdr_data[0], tuple):
                 continue
             hdr_msg = email_pkg.message_from_bytes(hdr_data[0][1])
             subject = _decode_mime(hdr_msg.get("Subject", ""))
-            date_hdr = hdr_msg.get("Date", "")
-            try:
-                sent_dt = parsedate_to_datetime(date_hdr)
-                if sent_dt.tzinfo is not None:
-                    sent_dt = sent_dt.astimezone(timezone.utc).replace(tzinfo=None)
-            except Exception:
-                sent_dt = utcnow()
+            sent_dt = _parse_sent_dt(hdr_msg.get("Date", ""))
+            header_ref = (hdr_msg.get("X-PingHR-Job", "") or "").strip()
 
             to_raw = f"{hdr_msg.get('To', '')}, {hdr_msg.get('Cc', '')}"
             recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
             recips = [r for r in recips if r != user.lower()]
             if not recips:
                 continue
-            comp_hint, role_hint = _parse_sent_subject_hint(subject)
-            looks_like_job = bool(_APP_SUBJECT_HINT_RE.search(subject))
 
-            for rec_em in recips:
-                dom = rec_em.split("@")[-1]
-                if dom in _FREEMAIL_DOMAINS and not (looks_like_job or rec_em in queued_emails):
-                    continue
-                if record_sent_recipient(
-                    db,
-                    user_id,
-                    email_addr=rec_em,
-                    company=comp_hint,
-                    title=role_hint,
-                    source_tag="sent_mail",
-                    sent_at=sent_dt,
-                    seen_keys=existing_keys,
-                ):
-                    added_recipients += 1
-                _record_sent_hash(db, user_id, subject, "")
+            subj_job_hint = bool(_APP_SUBJECT_HINT_RE.search(subject) or header_ref)
+            any_queued = any(r in queued_emails for r in recips)
+            any_non_free = any((r.split("@")[-1] not in _FREEMAIL_DOMAINS) for r in recips)
+            if not (subj_job_hint or any_queued or any_non_free):
+                continue
 
+            # Fetch lightweight body snippet for job-related / non-freemail sent mails so company, role & Ref are captured accurately
+            body_txt = ""
+            if subj_job_hint or any_queued or any_non_free:
+                try:
+                    st_b, msg_data = mail.uid("fetch", uid_b, "(BODY.PEEK[TEXT]<0.3000>)")
+                    if st_b == "OK" and msg_data and isinstance(msg_data[0], tuple) and isinstance(msg_data[0][1], bytes):
+                        raw_part = msg_data[0][1]
+                        if b"Content-Transfer-Encoding" in raw_part or b"<html" in raw_part.lower():
+                            body_txt = strip_html(raw_part.decode("utf-8", "replace"))
+                        else:
+                            body_txt = raw_part.decode("utf-8", "replace")
+                    if not body_txt or "=20" in body_txt or "base64" in body_txt[:120].lower():
+                        st_f, full_data = mail.uid("fetch", uid_b, "(BODY.PEEK[])")
+                        if st_f == "OK" and full_data and isinstance(full_data[0], tuple):
+                            body_txt = _extract_email_body(email_pkg.message_from_bytes(full_data[0][1]))[:2500]
+                except Exception:
+                    body_txt = ""
+
+            added_recipients += _ingest_sent_message_record(
+                db, user_id, user.lower(), recips, subject, body_txt, header_ref, sent_dt, queued_emails, existing_keys
+            )
+
+    if max_seen_uid > last_sent_uid:
+        ap_st.last_sent_uid = max_seen_uid
+    if uidv:
+        ap_st.sent_uid_validity = uidv[:32]
+    ap_st.last_sent_synced_at = utcnow().isoformat(timespec="seconds")
     safe_commit(db)
     rec = reconcile_queue_with_sent_history(db, user_id)
     return {
@@ -3096,4 +3754,35 @@ def sync_user_sent_mail(db: Session, user_id: int, profile: UserProfile, secrets
         "new_sent_recipients": added_recipients,
         "queue_marked_applied": rec["marked_applied"],
         "queue_marked_bounced": rec["marked_bounced"],
+        "queue_restored": rec["restored_to_queue"],
+        "incremental": use_uid_delta,
     }
+
+
+def maybe_sync_user_sent_mail(
+    db: Session,
+    user_id: int,
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    min_interval_sec: int = 60,
+    days: int = 180,
+) -> dict | None:
+    """Best-effort throttled incremental Gmail Sent Mail sync for Fetch, Autopilot, and Send-Now."""
+    if not profile or not secrets_dict:
+        return None
+    has_imap = bool((profile.smtp_user or profile.contact_email or "").strip() and (secrets_dict.get("smtp_password") or "").strip())
+    has_bridge = bool((secrets_dict.get("gmail_bridge_url") or "").strip().startswith("https://"))
+    if not (has_imap or has_bridge):
+        return None
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if ap_st and (getattr(ap_st, "last_sent_synced_at", "") or "").strip():
+        try:
+            last_dt = datetime.fromisoformat(ap_st.last_sent_synced_at.strip())
+            if (utcnow() - last_dt).total_seconds() < min_interval_sec:
+                return None
+        except Exception:
+            pass
+    try:
+        return sync_user_sent_mail(db, user_id, profile, secrets_dict, days=days, incremental=True)
+    except Exception:
+        return None

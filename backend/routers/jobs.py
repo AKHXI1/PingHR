@@ -31,6 +31,8 @@ from backend.services.outreach import (
     extract_next_action_from_notes,
     get_radar_hubs,
     get_region_schedule_info,
+    make_job_key,
+    record_sent_recipient,
     resolve_job_destination_url,
     resolve_job_resume_attachment,
     verify_email_deliverability,
@@ -472,8 +474,10 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         "reply_rate": reply_rate,
         "action_counts": action_counts,
         "waiting": sum(1 for j in applied_rows if not j["replied_at"]),
+        "replies_waiting": sum(1 for j in jobs if j["status"] == "applied" and j["replied_at"] and (j.get("reply_kind") or "human") == "human"),
         "interview": sum(1 for j in jobs if j["status"] == "interview"),
         "offer": sum(1 for j in jobs if j["status"] == "offer"),
+        "rejected": sum(1 for j in jobs if j["status"] == "rejected"),
         "bounced": sum(1 for j in jobs if j["status"] == "bounced"),
         "skipped": sum(1 for j in jobs if j["status"] == "skip"),
         "dismissed_count": dismissed_count,
@@ -767,12 +771,29 @@ class MarkIn(BaseModel):
 def mark_job(user_job_id: int, payload: MarkIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if payload.status not in VALID_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid status")
-    uj = db.query(UserJob).filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id).first()
-    if not uj:
+    row = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.id == user_job_id, UserJob.user_id == current_user.id)
+        .first()
+    )
+    if not row:
         raise HTTPException(status_code=404, detail="Job not found")
+    uj, listing = row
     uj.status = payload.status
     if payload.status == "applied" and not uj.applied_at:
         uj.applied_at = utcnow()
+    if payload.status in ("applied", "interview", "offer", "rejected"):
+        record_sent_recipient(
+            db,
+            current_user.id,
+            email_addr=(uj.email_override or listing.email or "").strip(),
+            company=listing.company,
+            title=listing.title,
+            source_tag="manual_mark",
+            sent_at=uj.applied_at or utcnow(),
+            job_key=make_job_key(listing.source, listing.ext_id),
+        )
     compact_user_job_row(uj)
     safe_commit(db)
     return {"ok": True}
@@ -787,11 +808,27 @@ class MarkBulkIn(BaseModel):
 def mark_bulk(payload: MarkBulkIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     if payload.status not in VALID_STATUSES:
         raise HTTPException(status_code=400, detail="Invalid status")
-    rows = db.query(UserJob).filter(UserJob.user_id == current_user.id, UserJob.id.in_(payload.ids)).all()
-    for uj in rows:
+    rows = (
+        db.query(UserJob, JobListing)
+        .join(JobListing, UserJob.job_id == JobListing.id)
+        .filter(UserJob.user_id == current_user.id, UserJob.id.in_(payload.ids))
+        .all()
+    )
+    for uj, listing in rows:
         uj.status = payload.status
         if payload.status == "applied" and not uj.applied_at:
             uj.applied_at = utcnow()
+        if payload.status in ("applied", "interview", "offer", "rejected"):
+            record_sent_recipient(
+                db,
+                current_user.id,
+                email_addr=(uj.email_override or listing.email or "").strip(),
+                company=listing.company,
+                title=listing.title,
+                source_tag="manual_mark",
+                sent_at=uj.applied_at or utcnow(),
+                job_key=make_job_key(listing.source, listing.ext_id),
+            )
         compact_user_job_row(uj)
     safe_commit(db)
     return {"ok": True, "count": len(rows)}
