@@ -7,7 +7,13 @@ from datetime import datetime
 from typing import Any
 
 from backend.models import UserProfile
-from backend.services.ats_checker import _extract_jd_keywords, analyze_resume_ats
+from backend.services.ats_checker import (
+    _ACTION_VERBS,
+    _CLICHE_FLUFF_RE,
+    _CREATIVE_NOISE_TOOLS,
+    _extract_jd_keywords,
+    analyze_resume_ats,
+)
 from backend.services.matcher import (
     expand_latex_macros,
     extract_latex_macros,
@@ -3449,4 +3455,416 @@ def build_tailored_resume_for_job(
         "changes": changes,
         "ats": ats_rep,
         "fallback_reason": "",
+    }
+
+
+_SCHOOL_MARK_EDU_RE = re.compile(
+    r"\b(?:class\s*x+|10th|12th|sslc|hsc|plus\s*two|higher\s*secondary|secondary\s+school|high\s+school|matriculation)\b",
+    re.I,
+)
+_COLLEGE_DEGREE_RE = re.compile(
+    r"\b(?:b\.?\s*tech|b\.?\s*e\.?|b\.?\s*sc|bachelor|bca|mca|m\.?\s*tech|m\.?\s*sc|master|mba|ph\.?d|diploma)\b",
+    re.I,
+)
+_GERUND_TO_VERB = {
+    "building": "Built", "developing": "Developed", "designing": "Designed",
+    "implementing": "Implemented", "integrating": "Integrated", "optimizing": "Optimized",
+    "automating": "Automated", "creating": "Created", "engineering": "Engineered",
+    "managing": "Managed", "leading": "Led", "testing": "Tested",
+    "deploying": "Deployed", "maintaining": "Maintained", "configuring": "Configured",
+    "streamlining": "Streamlined", "migrating": "Migrated", "refactoring": "Refactored",
+    "scaling": "Scaled", "monitoring": "Monitored", "reducing": "Reduced",
+    "delivering": "Delivered", "supporting": "Supported", "enhancing": "Enhanced",
+}
+_WORD_NUM_MAP = {
+    "two": "2", "three": "3", "four": "4", "five": "5", "six": "6",
+    "seven": "7", "eight": "8", "nine": "9", "ten": "10", "twelve": "12",
+}
+_WORD_NUM_RE = re.compile(
+    r"\b(" + "|".join(_WORD_NUM_MAP.keys()) + r")\s+(clients?|modules?|projects?|users?|apis?|endpoints?|teams?|services?|dashboards?|schools?|colleges?|integrations?|features?|models?|stages?|stores?|companies)\b",
+    re.I,
+)
+_METRIC_DETECT_RE = re.compile(
+    r"(?:\b\d+(?:\.\d+)?%|\$\s?\d+[\d,.kKmMbB]*|₹\s?\d+[\d,.kKlLcC]*|\b\d+(?:\+|x)\b|\b\d{2,}\s*(?:ms|sec|min|hr|hrs|users|clients|requests|repos|students|modules|projects|schools|colleges|integrations|orders|customers)\b)",
+    re.I,
+)
+
+
+def _fix_remove_school_marks(d: dict, changes: list[str]) -> None:
+    edus = d.get("education") or []
+    has_college = any(
+        _COLLEGE_DEGREE_RE.search(f"{e.get('degree', '')} {e.get('school', '')}")
+        for e in edus
+    )
+    if not has_college:
+        return
+    kept = [
+        e for e in edus
+        if not _SCHOOL_MARK_EDU_RE.search(f"{e.get('degree', '')} {e.get('school', '')} {e.get('details', '')}")
+    ]
+    if len(kept) < len(edus):
+        removed = len(edus) - len(kept)
+        d["education"] = kept
+        changes.append(f"removed {removed} Class X/XII school education row(s)")
+
+
+def _fix_trim_creative_tools(d: dict, changes: list[str]) -> None:
+    noise_low = {t.lower() for t in _CREATIVE_NOISE_TOOLS}
+    removed_items: list[str] = []
+    new_skills = []
+    for grp in (d.get("skills") or []):
+        items = list(grp.get("items") or [])
+        kept = []
+        for item in items:
+            ilow = item.strip().lower()
+            is_noise = ilow in noise_low or any(re.search(r"\b" + re.escape(nt) + r"\b", ilow) for nt in noise_low)
+            if is_noise:
+                removed_items.append(item.strip())
+            else:
+                kept.append(item)
+        if kept:
+            new_skills.append({"category": grp.get("category") or "Technical Skills", "items": kept})
+    if removed_items:
+        d["skills"] = new_skills
+        changes.append(f"trimmed non-SWE design tools ({', '.join(removed_items[:4])})")
+
+
+def _fix_cliche_and_pronouns(d: dict, changes: list[str], do_cliche: bool = True, do_pronouns: bool = True) -> None:
+    def _clean_txt(txt: str) -> str:
+        s = txt or ""
+        if do_pronouns:
+            s = re.sub(r"\bI\s+am\s+a\s+", "Experienced ", s, flags=re.I)
+            s = re.sub(r"\bI\s+have\s+", "Experienced with ", s, flags=re.I)
+            s = re.sub(r"\bmy\s+team\b", "the team", s, flags=re.I)
+            s = re.sub(r"\b(?:I|my|me|myself)\b\s*", "", s)
+        if do_cliche:
+            s = _CLICHE_FLUFF_RE.sub("", s)
+        s = re.sub(r"\s{2,}", " ", s)
+        s = re.sub(r"\s+([,.;:])", r"\1", s)
+        s = re.sub(r"^[,.;:\s]+", "", s).strip()
+        if s and s[0].islower():
+            s = s[0].upper() + s[1:]
+        return s
+
+    touched = False
+    if d.get("summary"):
+        ns = _clean_txt(d["summary"])
+        if ns != d["summary"]:
+            d["summary"] = ns
+            touched = True
+    for sec in ("experience", "projects"):
+        for entry in (d.get(sec) or []):
+            nb = []
+            for b in (entry.get("bullets") or []):
+                cb = _clean_txt(b)
+                if cb != b:
+                    touched = True
+                if cb:
+                    nb.append(cb)
+            entry["bullets"] = nb
+    if touched:
+        changes.append("cleaned cliché filler and first-person pronouns")
+
+
+def _rewrite_single_bullet_action_verb(bullet: str, sec_name: str) -> str:
+    s = _BULLET_PREFIX_RE.sub("", (bullet or "").strip()).strip()
+    if not s:
+        return ""
+    for pat, repl in _PASSIVE_REWRITES:
+        if pat.search(s):
+            s = pat.sub(repl, s, count=1).strip()
+            break
+    s = re.sub(r"^using\s+([^,]+?),\s+", lambda m: f"Leveraged {m.group(1)} to ", s, flags=re.I)
+    s = re.sub(r"^(?:a|an|the)\s+", "", s, flags=re.I).strip()
+
+    first_w = re.split(r"[^A-Za-z]+", s)[0].lower() if s else ""
+    if first_w in _GERUND_TO_VERB:
+        verb = _GERUND_TO_VERB[first_w]
+        s = verb + s[len(first_w):]
+        first_w = verb.lower()
+
+    if first_w not in _ACTION_VERBS:
+        # Preserve acronyms (API, SQL, ERP) or capitalized brand names (Odoo, React); lowercase regular leading nouns
+        lead_tok = s.split()[0] if s.split() else ""
+        if len(s) > 1 and not (len(lead_tok) >= 2 and (lead_tok.isupper() or any(ch.isupper() for ch in lead_tok[1:]))):
+            s_tail = s[0].lower() + s[1:]
+        else:
+            s_tail = s
+        prefix = "Built" if sec_name == "projects" else "Engineered"
+        s = f"{prefix} {s_tail}"
+
+    if s and s[0].islower():
+        s = s[0].upper() + s[1:]
+    if s and not s.endswith((".", "!", "?")):
+        s += "."
+    return s
+
+
+def _fix_action_verbs(d: dict, profile: UserProfile | None, secrets_dict: dict | None, changes: list[str]) -> None:
+    weak_targets = []
+    for sec in ("experience", "projects"):
+        for e_idx, entry in enumerate(d.get(sec) or []):
+            for b_idx, b in enumerate(entry.get("bullets") or []):
+                cleaned = _BULLET_PREFIX_RE.sub("", (b or "").strip()).strip()
+                first_w = re.split(r"[^A-Za-z]+", cleaned)[0].lower() if cleaned else ""
+                if not cleaned or first_w not in _ACTION_VERBS:
+                    weak_targets.append({"section": sec, "entry_index": e_idx, "bullet_index": b_idx, "text": b})
+
+    if weak_targets and secrets_dict and (secrets_dict.get("gemini_api_key") or secrets_dict.get("anthropic_api_key")):
+        prompt = (
+            "Rewrite each resume bullet below so it starts with a strong past-tense software engineering action verb "
+            "(e.g. Built, Engineered, Architected, Developed, Integrated, Automated, Optimized, Reduced, Led).\n"
+            "STRICT RULES: Keep facts 100% faithful to the original bullet. Never invent metrics or technologies. Keep each under 24 words.\n"
+            'Return STRICT JSON: {"rewrites": [{"section": str, "entry_index": int, "bullet_index": int, "improved": str}]}\n\n'
+            f"BULLETS:\n{json.dumps(weak_targets[:12])}"
+        )
+        ai_out, _ = _call_ai_json(profile, secrets_dict, prompt, max_tokens=900, temperature=0.2)
+        if isinstance(ai_out, dict):
+            for rw in (ai_out.get("rewrites") or []):
+                if not isinstance(rw, dict):
+                    continue
+                sec = rw.get("section")
+                if sec not in ("experience", "projects"):
+                    continue
+                try:
+                    ei, bi = int(rw.get("entry_index", -1)), int(rw.get("bullet_index", -1))
+                except Exception:
+                    continue
+                imp = _clean_str(rw.get("improved"), 400)
+                entries = d.get(sec) or []
+                if imp and 0 <= ei < len(entries) and 0 <= bi < len(entries[ei].get("bullets") or []):
+                    entries[ei]["bullets"][bi] = imp
+
+    fixed_cnt = 0
+    for sec in ("experience", "projects"):
+        for entry in (d.get(sec) or []):
+            bullets = entry.get("bullets") or []
+            new_bullets = []
+            for b in bullets:
+                rewritten = _rewrite_single_bullet_action_verb(b, sec)
+                if rewritten != b:
+                    fixed_cnt += 1
+                if rewritten:
+                    new_bullets.append(rewritten)
+            entry["bullets"] = new_bullets
+    if fixed_cnt:
+        changes.append(f"upgraded {fixed_cnt} bullet(s) to lead with strong action verbs")
+
+
+def _fix_add_profile_links(d: dict, profile: UserProfile | None, changes: list[str]) -> None:
+    if not profile:
+        return
+    cur_links = list((d.get("personal") or {}).get("links") or [])
+    cur_low = {x.strip().lower().rstrip("/") for x in cur_links}
+    added = []
+    try:
+        prof_links = json.loads(getattr(profile, "links_json", "[]") or "[]")
+    except Exception:
+        prof_links = []
+    for lk in prof_links:
+        clean = _clean_str(lk, 300)
+        if clean and clean.lower().rstrip("/") not in cur_low:
+            cur_links.append(clean)
+            cur_low.add(clean.lower().rstrip("/"))
+            added.append(clean)
+    gh_user = _clean_str(getattr(profile, "github_user", ""), 100)
+    if gh_user and not any("github.com" in x for x in cur_low):
+        gh_url = f"https://github.com/{gh_user}"
+        cur_links.append(gh_url)
+        added.append(gh_url)
+    if added:
+        d["personal"]["links"] = cur_links[:8]
+        changes.append(f"added {len(added)} profile link(s)")
+
+
+def _fix_tighten_page_fit(d: dict, changes: list[str]) -> None:
+    _fix_remove_school_marks(d, changes)
+    _fix_trim_creative_tools(d, changes)
+    _fix_cliche_and_pronouns(d, changes)
+
+    def _cur_pages() -> int:
+        is_ltx = d.get("template") == "latex"
+        _, pgs = _render_pdf_with_pages(d, tight=is_ltx)
+        return pgs
+
+    pages = _cur_pages()
+    if pages > 1 and d.get("template") != "latex":
+        d["template"] = "latex"
+        changes.append("switched to compact 1-page Overleaf LaTeX layout")
+        pages = _cur_pages()
+
+    if pages > 1 and d.get("summary"):
+        words = d["summary"].split()
+        if len(words) > 38:
+            sentences = re.split(r"(?<=[.!?])\s+", d["summary"].strip())
+            trimmed = " ".join(sentences[:2]).strip()
+            if len(trimmed.split()) > 40 or not trimmed:
+                trimmed = " ".join(words[:36]).rstrip(",;:") + "."
+            if trimmed != d["summary"]:
+                d["summary"] = trimmed
+                changes.append("tightened summary length")
+                pages = _cur_pages()
+
+    if pages > 1:
+        trimmed_bullets = False
+        for pr in (d.get("projects") or []):
+            if len(pr.get("bullets") or []) > 2:
+                pr["bullets"] = pr["bullets"][:2]
+                trimmed_bullets = True
+        if trimmed_bullets:
+            changes.append("capped project bullets to 2 concise lines each")
+            pages = _cur_pages()
+
+    dropped_proj = 0
+    while pages > 1 and len(d.get("projects") or []) > 3:
+        d["projects"].pop()
+        dropped_proj += 1
+        pages = _cur_pages()
+    if dropped_proj:
+        changes.append(f"trimmed {dropped_proj} overflow project(s) for clean 1-page fit")
+
+    if pages > 1 and len(d.get("certifications") or []) > 2:
+        d["certifications"] = d["certifications"][:2]
+        changes.append("trimmed older certifications for 1-page fit")
+        pages = _cur_pages()
+
+    while pages > 1 and len(d.get("projects") or []) > 2:
+        d["projects"].pop()
+        changes.append("trimmed overflow project for 1-page fit")
+        pages = _cur_pages()
+
+
+def _metric_hint_for_bullet(bullet: str) -> tuple[str, str]:
+    low = (bullet or "").lower()
+    if any(k in low for k in ("api", "endpoint", "query", "sql", "database", "latency", "backend")):
+        return "Add latency %, endpoint count, or query speedup", "cutting API response time by 35% across 12+ endpoints"
+    if any(k in low for k in ("odoo", "erp", "pos", "client", "workflow", "automation", "automate")):
+        return "Add modules, client count, or hours saved", "automating 5+ workflows and saving 6 hrs/week for 4 clients"
+    if any(k in low for k in ("react", "ui", "frontend", "dashboard", "portal", "app", "mobile")):
+        return "Add user count, load speed %, or screens", "serving 200+ users with 30% faster page loads"
+    if any(k in low for k in ("ai", "ml", "model", "mediapipe", "lstm", "tensorflow", "llm")):
+        return "Add accuracy %, dataset size, or inference ms", "achieving 92%+ accuracy at <100ms inference latency"
+    return "Add %, users, modules, or time saved", "improving execution speed by 30% across 3+ core modules"
+
+
+def _build_metric_prompts_and_convert_words(
+    d: dict,
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    changes: list[str],
+) -> list[dict]:
+    converted = 0
+    for sec in ("experience", "projects"):
+        for entry in (d.get(sec) or []):
+            nb = []
+            for b in (entry.get("bullets") or []):
+                b2 = _WORD_NUM_RE.sub(lambda m: f"{_WORD_NUM_MAP.get(m.group(1).lower(), m.group(1))} {m.group(2)}", b)
+                if b2 != b:
+                    converted += 1
+                nb.append(b2)
+            entry["bullets"] = nb
+    if converted:
+        changes.append(f"converted {converted} written number(s) into scannable ATS digits")
+
+    candidates = []
+    for sec in ("experience", "projects"):
+        for e_idx, entry in enumerate(d.get(sec) or []):
+            label = entry.get("role") or entry.get("name") or sec.title()
+            for b_idx, b in enumerate(entry.get("bullets") or []):
+                if not _METRIC_DETECT_RE.search(b):
+                    hint, ex = _metric_hint_for_bullet(b)
+                    candidates.append({
+                        "section": sec,
+                        "entry_index": e_idx,
+                        "bullet_index": b_idx,
+                        "entry_label": label,
+                        "original": b,
+                        "hint": hint,
+                        "example": ex,
+                    })
+    if not candidates:
+        return []
+
+    prompts_out = []
+    ai_map: dict[tuple[str, int, int], str] = {}
+    if secrets_dict and (secrets_dict.get("gemini_api_key") or secrets_dict.get("anthropic_api_key")):
+        prompt = (
+            "For each unquantified resume bullet below, suggest a concise metric-ready rewrite that keeps ALL original facts "
+            "and adds a realistic bracketed placeholder like [30%] or [500+ users] ONLY where the candidate should fill their real metric.\n"
+            'Return STRICT JSON: {"items": [{"section": str, "entry_index": int, "bullet_index": int, "suggested": str}]}\n\n'
+            f"BULLETS:\n{json.dumps([{k: c[k] for k in ('section', 'entry_index', 'bullet_index', 'entry_label', 'original')} for c in candidates[:5]])}"
+        )
+        ai_out, _ = _call_ai_json(profile, secrets_dict, prompt, max_tokens=700, temperature=0.25)
+        if isinstance(ai_out, dict):
+            for it in (ai_out.get("items") or []):
+                if isinstance(it, dict):
+                    try:
+                        key = (str(it.get("section")), int(it.get("entry_index", -1)), int(it.get("bullet_index", -1)))
+                        sug = _clean_str(it.get("suggested"), 350)
+                        if sug:
+                            ai_map[key] = sug
+                    except Exception:
+                        pass
+
+    for c in candidates[:5]:
+        key = (c["section"], c["entry_index"], c["bullet_index"])
+        base_orig = c["original"].rstrip(". ")
+        fallback_sug = f"{base_orig}, {c['example']}."
+        prompts_out.append({
+            **c,
+            "suggested": ai_map.get(key) or fallback_sug,
+        })
+    return prompts_out
+
+
+def apply_ats_fixes_to_draft(
+    profile: UserProfile | None,
+    secrets_dict: dict | None,
+    draft: dict,
+    fix_id: str = "all",
+    job_description: str = "",
+) -> dict:
+    """Apply 1-click ATS diagnostic fixes safely to a resume draft without fabricating metrics."""
+    d = normalize_draft(draft)
+    fid = (fix_id or "all").strip().lower()
+    changes: list[str] = []
+    metric_prompts: list[dict] = []
+
+    if fid in ("remove_school_marks", "all"):
+        _fix_remove_school_marks(d, changes)
+    if fid in ("trim_creative_tools", "all"):
+        _fix_trim_creative_tools(d, changes)
+    if fid in ("fix_cliche_buzzwords", "fix_pronouns", "all"):
+        _fix_cliche_and_pronouns(
+            d,
+            changes,
+            do_cliche=(fid in ("fix_cliche_buzzwords", "all")),
+            do_pronouns=(fid in ("fix_pronouns", "all")),
+        )
+    if fid in ("add_profile_links", "all"):
+        _fix_add_profile_links(d, profile, changes)
+    if fid == "fix_section_headings":
+        if not (d.get("summary") or "").strip():
+            role_lbl = (d.get("personal") or {}).get("headline") or "Software Developer"
+            sk = [x for g in (d.get("skills") or []) for x in (g.get("items") or [])][:5]
+            sk_txt = ", ".join(sk) or "Python and modern web technologies"
+            d["summary"] = f"Results-driven {role_lbl} experienced in designing and shipping reliable software using {sk_txt}."
+            changes.append("added concise Summary section")
+    if fid in ("fix_lowercase_months", "fix_hyphen_breaks", "all"):
+        before = json.dumps(d, sort_keys=True)
+        d = normalize_draft(d)
+        if json.dumps(d, sort_keys=True) != before:
+            changes.append("normalized date capitalization and line wraps")
+    if fid in ("fix_action_verbs", "all"):
+        _fix_action_verbs(d, profile, secrets_dict, changes)
+    if fid in ("tighten_page_fit", "all"):
+        _fix_tighten_page_fit(d, changes)
+    if fid in ("fix_quantified_metrics", "all"):
+        metric_prompts = _build_metric_prompts_and_convert_words(d, profile, secrets_dict, changes)
+
+    d = normalize_draft(d)
+    return {
+        "draft": d,
+        "changes": list(dict.fromkeys(changes)),
+        "metric_prompts": metric_prompts,
     }

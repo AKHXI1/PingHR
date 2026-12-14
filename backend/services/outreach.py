@@ -5,6 +5,7 @@ import html as html_lib
 import imaplib
 import json
 import os
+import quopri
 import random
 import re
 import smtplib
@@ -1609,15 +1610,28 @@ def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
     return {"user": user, "host": profile.smtp_host or "smtp.gmail.com"}
 
 
-def _record_sent_hash(db: Session, user_id: int, subject: str, body: str):
+def _record_sent_hash(
+    db: Session,
+    user_id: int,
+    subject: str,
+    body: str,
+    seen_hashes: set[str] | None = None,
+    commit: bool = True,
+):
     norm_body = re.sub(r"\s+", " ", (body or "").strip().lower())
     for hv in (
         hashlib.sha256(norm_body.encode("utf-8")).hexdigest()[:20],
         hashlib.sha256((subject or "").strip().lower().encode("utf-8")).hexdigest()[:16],
     ):
-        if not db.query(SentHash).filter(SentHash.user_id == user_id, SentHash.hash_val == hv).first():
+        if seen_hashes is not None:
+            if hv in seen_hashes:
+                continue
+            seen_hashes.add(hv)
             db.add(SentHash(user_id=user_id, hash_val=hv))
-    safe_commit(db)
+        elif not db.query(SentHash).filter(SentHash.user_id == user_id, SentHash.hash_val == hv).first():
+            db.add(SentHash(user_id=user_id, hash_val=hv))
+    if commit:
+        safe_commit(db)
 
 
 def applied_today_count(db: Session, user_id: int) -> int:
@@ -3533,6 +3547,56 @@ def _parse_sent_dt(raw_dt: str) -> datetime:
         return utcnow()
 
 
+def _decode_imap_body_snippet(raw_part: bytes) -> str:
+    if not raw_part:
+        return ""
+    sample = raw_part[:3200]
+    # Decode quoted-printable artifacts (=20, =\r\n) without fetching full PDF attachments
+    if b"=20" in sample or b"=\r\n" in sample or b"=\n" in sample:
+        try:
+            sample = quopri.decodestring(sample)
+        except Exception:
+            pass
+    txt = sample.decode("utf-8", "replace")
+    if "<html" in txt.lower() or "<div" in txt.lower() or "<p>" in txt.lower():
+        txt = strip_html(txt)
+    # Strip any MIME boundary noise and collapse whitespace
+    txt = re.sub(r"--[A-Za-z0-9_=.-]{8,}", " ", txt)
+    txt = re.sub(r"Content-(?:Type|Transfer-Encoding|Disposition):[^\r\n]+", " ", txt, flags=re.I)
+    return re.sub(r"\s+", " ", txt).strip()[:2200]
+
+
+def _imap_batch_fetch(mail, uid_list: list[bytes], fetch_spec: str, chunk_size: int = 80) -> dict[int, bytes]:
+    """Fetch an IMAP spec across many UIDs in batches; falls back cleanly for single-UID mocks."""
+    out: dict[int, bytes] = {}
+    if not uid_list:
+        return out
+    for i in range(0, len(uid_list), chunk_size):
+        chunk = uid_list[i : i + chunk_size]
+        uid_arg = chunk[0] if len(chunk) == 1 else b",".join(chunk)
+        st, resp = mail.uid("fetch", uid_arg, fetch_spec)
+        if st != "OK" or not resp:
+            continue
+        parsed_any = False
+        for item in resp:
+            if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
+                continue
+            meta = item[0] if isinstance(item[0], bytes) else b""
+            m_uid = re.search(rb"\bUID\s+(\d+)\b", meta, re.I)
+            if m_uid:
+                out[int(m_uid.group(1))] = item[1]
+                parsed_any = True
+            elif len(chunk) == 1:
+                out[int(chunk[0])] = item[1]
+                parsed_any = True
+        if not parsed_any and len(chunk) > 1:
+            for single_uid in chunk:
+                st_s, resp_s = mail.uid("fetch", single_uid, fetch_spec)
+                if st_s == "OK" and resp_s and isinstance(resp_s[0], tuple) and isinstance(resp_s[0][1], bytes):
+                    out[int(single_uid)] = resp_s[0][1]
+    return out
+
+
 def _ingest_sent_message_record(
     db: Session,
     user_id: int,
@@ -3544,6 +3608,7 @@ def _ingest_sent_message_record(
     sent_dt: datetime,
     queued_emails: set[str],
     existing_keys: set[str],
+    seen_hashes: set[str] | None = None,
 ) -> int:
     comp_hint, role_hint, job_ref = _parse_sent_email_hints(subject, body_txt, header_ref)
     looks_like_job = bool(_APP_SUBJECT_HINT_RE.search(f"{subject}\n{body_txt[:400]}") or job_ref)
@@ -3566,7 +3631,7 @@ def _ingest_sent_message_record(
             seen_keys=existing_keys,
         ):
             added += 1
-        _record_sent_hash(db, user_id, subject, body_txt[:600])
+        _record_sent_hash(db, user_id, subject, body_txt[:600], seen_hashes=seen_hashes, commit=False)
     return added
 
 
@@ -3578,6 +3643,7 @@ def _sync_sent_via_gmail_bridge(
     days: int,
     queued_emails: set[str],
     existing_keys: set[str],
+    seen_hashes: set[str] | None = None,
 ) -> dict:
     res = _https_email_request(bridge_url, {}, payload={"action": "list_sent", "days": days})
     if not res.get("ok") or not isinstance(res.get("messages"), list):
@@ -3600,7 +3666,7 @@ def _sync_sent_via_gmail_bridge(
         body = str(item.get("body") or item.get("body_snippet") or "")
         sent_dt = _parse_sent_dt(str(item.get("date") or ""))
         added += _ingest_sent_message_record(
-            db, user_id, user_em, recips, subj, body, "", sent_dt, queued_emails, existing_keys
+            db, user_id, user_em, recips, subj, body, "", sent_dt, queued_emails, existing_keys, seen_hashes=seen_hashes
         )
     ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
     if ap_st:
@@ -3625,14 +3691,20 @@ def sync_user_sent_mail(
     secrets_dict: dict,
     days: int = 180,
     incremental: bool = False,
+    max_uids: int = 450,
+    time_budget_sec: float = 15.0,
 ) -> dict:
-    """Scan Sent Mail (IMAP headers + body snippet, or Gmail Bridge fallback) and reconcile queue using Job ID + date rules."""
+    """Scan Sent Mail in fast batched IMAP calls (headers + text snippet) or Gmail Bridge fallback."""
+    t_start = time.monotonic()
     user = (profile.smtp_user or profile.contact_email or "").strip()
     pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
     bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
 
     existing_keys = {
         r[0] for r in db.query(SentRecipient.dedupe_key).filter(SentRecipient.user_id == user_id).all()
+    }
+    seen_hashes = {
+        r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()
     }
     queued_emails = {
         (uj.email_override or l.email or "").strip().lower()
@@ -3642,7 +3714,7 @@ def sync_user_sent_mail(
 
     if not (user and pwd):
         if bridge_url.startswith("https://"):
-            return _sync_sent_via_gmail_bridge(db, user_id, profile, bridge_url, days, queued_emails, existing_keys)
+            return _sync_sent_via_gmail_bridge(db, user_id, profile, bridge_url, days, queued_emails, existing_keys, seen_hashes=seen_hashes)
         raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password (or updated Gmail Apps Script) in Settings & Keys.")
 
     smtp_host = profile.smtp_host or "smtp.gmail.com"
@@ -3664,7 +3736,7 @@ def sync_user_sent_mail(
     mailbox_used = ""
     use_uid_delta = False
 
-    with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=20) as mail:
+    with imaplib.IMAP4_SSL(imap_host, imap_port, timeout=12) as mail:
         mail.login(user, pwd)
         mailbox_used = _find_sent_mailbox(mail)
         if not mailbox_used:
@@ -3688,58 +3760,69 @@ def sync_user_sent_mail(
             status, data = mail.uid("search", None, f'(SINCE "{since_str}")')
 
         raw_uids = [u for u in (data[0].split() if status == "OK" and data and data[0] else []) if u.isdigit()]
+        cap = max(10, int(max_uids or 450))
         if use_uid_delta:
-            uids = [u for u in raw_uids if int(u) > last_sent_uid][-200:]
+            uids = [u for u in raw_uids if int(u) > last_sent_uid][-cap:]
         else:
-            uids = raw_uids[-600:]
+            uids = raw_uids[-cap:]
 
         max_seen_uid = last_sent_uid
-        for uid_b in uids:
-            uid_int = int(uid_b)
-            if uid_int > max_seen_uid:
-                max_seen_uid = uid_int
-            scanned += 1
-            st_h, hdr_data = mail.uid("fetch", uid_b, "(BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE MESSAGE-ID X-PINGHR-JOB)])")
-            if st_h != "OK" or not hdr_data or not isinstance(hdr_data[0], tuple):
-                continue
-            hdr_msg = email_pkg.message_from_bytes(hdr_data[0][1])
-            subject = _decode_mime(hdr_msg.get("Subject", ""))
-            sent_dt = _parse_sent_dt(hdr_msg.get("Date", ""))
-            header_ref = (hdr_msg.get("X-PingHR-Job", "") or "").strip()
-
-            to_raw = f"{hdr_msg.get('To', '')}, {hdr_msg.get('Cc', '')}"
-            recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
-            recips = [r for r in recips if r != user.lower()]
-            if not recips:
-                continue
-
-            subj_job_hint = bool(_APP_SUBJECT_HINT_RE.search(subject) or header_ref)
-            any_queued = any(r in queued_emails for r in recips)
-            any_non_free = any((r.split("@")[-1] not in _FREEMAIL_DOMAINS) for r in recips)
-            if not (subj_job_hint or any_queued or any_non_free):
-                continue
-
-            # Fetch lightweight body snippet for job-related / non-freemail sent mails so company, role & Ref are captured accurately
-            body_txt = ""
-            if subj_job_hint or any_queued or any_non_free:
-                try:
-                    st_b, msg_data = mail.uid("fetch", uid_b, "(BODY.PEEK[TEXT]<0.3000>)")
-                    if st_b == "OK" and msg_data and isinstance(msg_data[0], tuple) and isinstance(msg_data[0][1], bytes):
-                        raw_part = msg_data[0][1]
-                        if b"Content-Transfer-Encoding" in raw_part or b"<html" in raw_part.lower():
-                            body_txt = strip_html(raw_part.decode("utf-8", "replace"))
-                        else:
-                            body_txt = raw_part.decode("utf-8", "replace")
-                    if not body_txt or "=20" in body_txt or "base64" in body_txt[:120].lower():
-                        st_f, full_data = mail.uid("fetch", uid_b, "(BODY.PEEK[])")
-                        if st_f == "OK" and full_data and isinstance(full_data[0], tuple):
-                            body_txt = _extract_email_body(email_pkg.message_from_bytes(full_data[0][1]))[:2500]
-                except Exception:
-                    body_txt = ""
-
-            added_recipients += _ingest_sent_message_record(
-                db, user_id, user.lower(), recips, subject, body_txt, header_ref, sent_dt, queued_emails, existing_keys
+        if uids:
+            hdr_map = _imap_batch_fetch(
+                mail,
+                uids,
+                "(UID BODY.PEEK[HEADER.FIELDS (TO CC SUBJECT DATE MESSAGE-ID X-PINGHR-JOB)])",
+                chunk_size=80,
             )
+            parsed_entries: list[tuple[bytes, int, str, datetime, str, list[str], bool]] = []
+            body_fetch_uids: list[bytes] = []
+            for uid_b in uids:
+                uid_int = int(uid_b)
+                if uid_int > max_seen_uid:
+                    max_seen_uid = uid_int
+                raw_hdr = hdr_map.get(uid_int)
+                if not raw_hdr:
+                    continue
+                scanned += 1
+                hdr_msg = email_pkg.message_from_bytes(raw_hdr)
+                subject = _decode_mime(hdr_msg.get("Subject", ""))
+                sent_dt = _parse_sent_dt(hdr_msg.get("Date", ""))
+                header_ref = (hdr_msg.get("X-PingHR-Job", "") or "").strip()
+
+                to_raw = f"{hdr_msg.get('To', '')}, {hdr_msg.get('Cc', '')}"
+                recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
+                recips = [r for r in recips if r != user.lower()]
+                if not recips:
+                    continue
+
+                subj_job_hint = bool(_APP_SUBJECT_HINT_RE.search(subject) or header_ref)
+                any_queued = any(r in queued_emails for r in recips)
+                any_non_free = any((r.split("@")[-1] not in _FREEMAIL_DOMAINS) for r in recips)
+                if not (subj_job_hint or any_queued or any_non_free):
+                    continue
+                parsed_entries.append((uid_b, uid_int, subject, sent_dt, header_ref, recips, True))
+                body_fetch_uids.append(uid_b)
+
+            body_map: dict[int, bytes] = {}
+            if body_fetch_uids and (time.monotonic() - t_start) < max(2.0, time_budget_sec - 2.0):
+                # Fetch first text part / snippet only (never download attachments via BODY.PEEK[])
+                body_map = _imap_batch_fetch(mail, body_fetch_uids, "(UID BODY.PEEK[TEXT]<0.2500>)", chunk_size=35)
+
+            for _, uid_int, subject, sent_dt, header_ref, recips, _ in parsed_entries:
+                body_txt = _decode_imap_body_snippet(body_map.get(uid_int, b""))
+                added_recipients += _ingest_sent_message_record(
+                    db,
+                    user_id,
+                    user.lower(),
+                    recips,
+                    subject,
+                    body_txt,
+                    header_ref,
+                    sent_dt,
+                    queued_emails,
+                    existing_keys,
+                    seen_hashes=seen_hashes,
+                )
 
     if max_seen_uid > last_sent_uid:
         ap_st.last_sent_uid = max_seen_uid
@@ -3765,7 +3848,9 @@ def maybe_sync_user_sent_mail(
     profile: UserProfile | None,
     secrets_dict: dict | None,
     min_interval_sec: int = 60,
-    days: int = 180,
+    days: int = 90,
+    max_uids: int = 120,
+    time_budget_sec: float = 6.0,
 ) -> dict | None:
     """Best-effort throttled incremental Gmail Sent Mail sync for Fetch, Autopilot, and Send-Now."""
     if not profile or not secrets_dict:
@@ -3783,6 +3868,15 @@ def maybe_sync_user_sent_mail(
         except Exception:
             pass
     try:
-        return sync_user_sent_mail(db, user_id, profile, secrets_dict, days=days, incremental=True)
+        return sync_user_sent_mail(
+            db,
+            user_id,
+            profile,
+            secrets_dict,
+            days=days,
+            incremental=True,
+            max_uids=max_uids,
+            time_budget_sec=time_budget_sec,
+        )
     except Exception:
         return None

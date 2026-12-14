@@ -1,10 +1,10 @@
 import React, { useEffect, useState } from 'react'
 import {
-  AlertTriangle, CheckCircle2, FileCheck2, FileText, FileUp, Sparkles, XCircle,
+  AlertTriangle, CheckCircle2, FileCheck2, FileText, FileUp, Sparkles, Wand2, XCircle,
 } from 'lucide-react'
 import { apiFetch } from '../api'
 
-export default function AtsTab({ profile, jobs, isPremium = false, onRequestPremium, onReloadAll, onNotify, onScoreChange }) {
+export default function AtsTab({ profile, jobs, isPremium = false, onRequestPremium, onReloadAll, onNotify, onScoreChange, onFixInEditor }) {
   const [draftFile, setDraftFile] = useState(null)
   const [setAsActive, setSetAsActive] = useState(false)
   const [selectedJobId, setSelectedJobId] = useState('')
@@ -375,15 +375,34 @@ export default function AtsTab({ profile, jobs, isPremium = false, onRequestPrem
           {/* Fix Checklist & Raw Extracted ATS Text */}
           <div className="grid-2">
             <div className="card">
-              <h4 style={{ margin: '0 0 10px' }}>ATS Diagnostic Checklist</h4>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+                <h4 style={{ margin: 0 }}>ATS Diagnostic Checklist</h4>
+                {onFixInEditor && report.checks.some((c) => c.status !== 'pass' && c.fix_id) && (
+                  <button type="button" className="btn sm primary" onClick={() => onFixInEditor('all')}>
+                    <Wand2 size={12} /> Fix All in Editor
+                  </button>
+                )}
+              </div>
               <div style={{ display: 'grid', gap: 8 }}>
                 {report.checks.map((chk, idx) => (
-                  <div key={idx} className="ats-check-row">
-                    {statusIcon(chk.status)}
-                    <div>
-                      <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>{chk.title}</div>
-                      <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 2 }}>{chk.detail}</div>
+                  <div key={idx} className="ats-check-row" style={{ justifyContent: 'space-between', alignItems: 'flex-start' }}>
+                    <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flex: 1 }}>
+                      {statusIcon(chk.status)}
+                      <div>
+                        <div style={{ fontWeight: 600, fontSize: '0.86rem' }}>{chk.title}</div>
+                        <div style={{ fontSize: '0.8rem', color: 'var(--muted)', marginTop: 2 }}>{chk.detail}</div>
+                      </div>
                     </div>
+                    {onFixInEditor && chk.status !== 'pass' && chk.fix_id && (
+                      <button
+                        type="button"
+                        className="btn sm primary"
+                        style={{ padding: '3px 9px', fontSize: '0.74rem', flexShrink: 0 }}
+                        onClick={() => onFixInEditor(chk.fix_id)}
+                      >
+                        <Wand2 size={11} /> {chk.fix_label || 'Fix'}
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>

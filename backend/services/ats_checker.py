@@ -150,8 +150,12 @@ def analyze_resume_ats(
 
     checks: list[dict] = []
 
-    def add_check(category: str, status: str, title: str, detail: str):
-        checks.append({"category": category, "status": status, "title": title, "detail": detail})
+    def add_check(category: str, status: str, title: str, detail: str, fix_id: str = "", fix_label: str = ""):
+        item = {"category": category, "status": status, "title": title, "detail": detail}
+        if fix_id and status != "pass":
+            item["fix_id"] = fix_id
+            item["fix_label"] = fix_label or "Fix"
+        checks.append(item)
 
     # 1. Parseability & File Structure (0-25)
     parse_score = 25
@@ -198,6 +202,8 @@ def analyze_resume_ats(
             "warn",
             f"Hyphenated words split across lines ({len(hy_breaks)} found)",
             f"Broken words ({', '.join(hy_breaks[:4])}) split ATS tokens across line wraps — disable hyphenation or widen margins.",
+            fix_id="fix_hyphen_breaks",
+            fix_label="Fix Wraps",
         )
 
     if struct["ext"] == ".pdf" and struct["pages"] >= 2 and (word_count <= 650 or struct["last_page_chars"] < 1100):
@@ -207,6 +213,8 @@ def analyze_resume_ats(
             "warn",
             f"Sparse Page {struct['pages']} overflow ({word_count} words total)",
             f"Page {struct['pages']} holds only {struct['last_page_chars']} characters. Tighten spacing/older school lines to fit cleanly on 1 page.",
+            fix_id="tighten_page_fit",
+            fix_label="Fit 1 Page",
         )
 
     parse_score = max(0, min(25, parse_score))
@@ -241,9 +249,9 @@ def analyze_resume_ats(
         add_check("sections", "pass", "LinkedIn & GitHub/Portfolio URLs found", "Key profile links are extractable in plain text.")
     elif has_linkedin or has_code_or_site:
         sec_score += 2
-        add_check("sections", "warn", "Add both LinkedIn and GitHub/Portfolio links", "Including both LinkedIn and GitHub improves recruiter verification.")
+        add_check("sections", "warn", "Add both LinkedIn and GitHub/Portfolio links", "Including both LinkedIn and GitHub improves recruiter verification.", fix_id="add_profile_links", fix_label="Add Link")
     else:
-        add_check("sections", "warn", "No LinkedIn / GitHub URL found", "Include full plain-text URLs to your GitHub or LinkedIn profile.")
+        add_check("sections", "warn", "No LinkedIn / GitHub URL found", "Include full plain-text URLs to your GitHub or LinkedIn profile.", fix_id="add_profile_links", fix_label="Add Links")
 
     heading_lines = [ln for ln in lines if len(ln.split()) <= 5]
     section_defs = [
@@ -270,7 +278,7 @@ def analyze_resume_ats(
             msg_parts.append(f"Missing: {', '.join(missing_secs)}")
         if prose_only_secs:
             msg_parts.append(f"Use dedicated heading lines for: {', '.join(prose_only_secs)}")
-        add_check("sections", "warn", "Section heading structure can be clearer", " | ".join(msg_parts))
+        add_check("sections", "warn", "Section heading structure can be clearer", " | ".join(msg_parts), fix_id="fix_section_headings", fix_label="Add Section")
 
     date_range_pat = (
         r"(?:(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4}|(?:19|20)\d{2})"
@@ -284,7 +292,7 @@ def analyze_resume_ats(
         sec_score += 5
         if lowercase_months:
             sec_score -= 2
-            add_check("sections", "warn", f"Lowercase month formatting ({lowercase_months[0]})", "Capitalize all month names consistently (e.g. 'April 2026', not 'april 2026').")
+            add_check("sections", "warn", f"Lowercase month formatting ({lowercase_months[0]})", "Capitalize all month names consistently (e.g. 'April 2026', not 'april 2026').", fix_id="fix_lowercase_months", fix_label="Fix Dates")
     else:
         sec_score += 1
         add_check("sections", "warn", "Standard date ranges not clearly detected", "Use standard 'Month YYYY – Month YYYY' or 'Present' dates for ATS timeline parsing.")
@@ -319,12 +327,14 @@ def analyze_resume_ats(
             "warn",
             f"Only {metric_bullet_cnt}/{max(1, len(eval_bullets))} work/project bullets quantified ({round(quant_ratio * 100)}%)",
             "Add measurable results (%, response time, throughput, users, or scale) to at least 50% of your experience & project bullets.",
+            fix_id="fix_quantified_metrics",
+            fix_label="Add Metrics",
         )
     elif metric_bullet_cnt >= 1:
         imp_score += 3
-        add_check("impact", "warn", f"Limited quantified metrics ({metric_bullet_cnt} bullet)", "Aim for 4+ bullets with concrete numbers or percentages.")
+        add_check("impact", "warn", f"Limited quantified metrics ({metric_bullet_cnt} bullet)", "Aim for 4+ bullets with concrete numbers or percentages.", fix_id="fix_quantified_metrics", fix_label="Add Metrics")
     else:
-        add_check("impact", "critical", "No quantified metrics in experience/project bullets", "Add measurable outcomes (%, latency, users, revenue, time saved) to your bullets.")
+        add_check("impact", "critical", "No quantified metrics in experience/project bullets", "Add measurable outcomes (%, latency, users, revenue, time saved) to your bullets.", fix_id="fix_quantified_metrics", fix_label="Add Metrics")
 
     bullet_verb_starts = 0
     weak_starts = 0
@@ -344,10 +354,10 @@ def analyze_resume_ats(
         add_check("impact", "pass", f"Strong action-verb bullet openings ({len(used_verbs)} verbs)", f"Examples: {', '.join(used_verbs[:6])}.")
     elif verb_start_ratio >= 0.50 or len(used_verbs) >= 3:
         imp_score += 5
-        add_check("impact", "warn", f"Improve action-verb consistency ({bullet_verb_starts}/{max(1, len(eval_bullets))} bullets)", "Start every work/project bullet with a decisive past/present action verb (avoid 'Worked on...', 'Responsible for...').")
+        add_check("impact", "warn", f"Improve action-verb consistency ({bullet_verb_starts}/{max(1, len(eval_bullets))} bullets)", "Start every work/project bullet with a decisive past/present action verb (avoid 'Worked on...', 'Responsible for...').", fix_id="fix_action_verbs", fix_label="Fix Verbs")
     else:
         imp_score += 2
-        add_check("impact", "warn", "Very few action verbs leading bullets", "Start bullets with Built, Architected, Engineered, Automated, Optimized, Reduced.")
+        add_check("impact", "warn", "Very few action verbs leading bullets", "Start bullets with Built, Architected, Engineered, Automated, Optimized, Reduced.", fix_id="fix_action_verbs", fix_label="Fix Verbs")
     if weak_starts > 0:
         imp_score = max(0, imp_score - 2)
 
@@ -363,7 +373,7 @@ def analyze_resume_ats(
     if pronouns <= 1:
         imp_score += 2
     else:
-        add_check("impact", "warn", f"First-person pronouns used ({pronouns}x)", "Resumes traditionally omit 'I', 'my', and 'me' for crisper ATS readability.")
+        add_check("impact", "warn", f"First-person pronouns used ({pronouns}x)", "Resumes traditionally omit 'I', 'my', and 'me' for crisper ATS readability.", fix_id="fix_pronouns", fix_label="Remove I/My")
 
     imp_score = max(0, min(25, imp_score))
 
@@ -372,12 +382,15 @@ def analyze_resume_ats(
     if 300 <= word_count <= 850 and not (struct["ext"] == ".pdf" and struct["pages"] >= 2 and word_count <= 650):
         read_score += 9
         add_check("readability", "pass", f"Ideal resume length ({word_count} words)", "Fits cleanly within the standard ATS sweet spot.")
-    elif 200 <= word_count <= 950:
-        read_score += 6
-        add_check("readability", "warn", f"Length / page fit needs tightening ({word_count} words, {struct['pages']} page(s))", "Target 350–700 concise words fitting cleanly on 1 page (or full 2 pages for 5+ yrs).")
+    elif struct["pages"] >= 2 or word_count > 850:
+        read_score += 6 if word_count <= 950 else 3
+        add_check("readability", "warn", f"Length / page fit needs tightening ({word_count} words, {struct['pages']} page(s))", "Target 350–700 concise words fitting cleanly on 1 page (or full 2 pages for 5+ yrs).", fix_id="tighten_page_fit", fix_label="Fit 1 Page")
+    elif word_count >= 200:
+        read_score += 7
+        add_check("readability", "warn", f"Resume is brief ({word_count} words, {struct['pages']} page)", "Add concise impact details or technical skills to reach 300–700 words on 1 page.")
     else:
         read_score += 3
-        add_check("readability", "warn" if word_count > 180 else "critical", f"Resume word count ({word_count}) outside optimal range", "Aim for 350–750 focused words.")
+        add_check("readability", "critical", f"Resume word count ({word_count}) is too low", "Aim for 350–750 focused words.")
 
     if len(detected_skills) >= 10:
         read_score += 10
@@ -399,6 +412,8 @@ def analyze_resume_ats(
             "warn",
             f"Unfocused non-SWE design tools ({', '.join(creative_hits[:4])})",
             "Trim Photoshop/Illustrator/Premiere tools when applying to backend or software engineering ATS portals.",
+            fix_id="trim_creative_tools",
+            fix_label="Trim Tools",
         )
     if re.search(r"\b(?:b\.?tech|bachelor|b\.?s\.?|mca)\b", txt, re.I) and re.search(r"\b(?:class\s*x+|secondary\s+school|higher\s+secondary)\b", txt, re.I):
         focus_score -= 2
@@ -407,10 +422,12 @@ def analyze_resume_ats(
             "warn",
             "School marks (Class X / XII) take space below Bachelor's degree",
             "Remove Class X / XII percentages after graduation to shorten to 1 page and improve keyword density.",
+            fix_id="remove_school_marks",
+            fix_label="Remove Marks",
         )
     if _CLICHE_FLUFF_RE.search(txt):
         focus_score -= 1
-        add_check("readability", "warn", "Generic buzzwords detected", "Replace soft filler ('fast learner', 'team player', 'hardworking') with concrete technical outcomes.")
+        add_check("readability", "warn", "Generic buzzwords detected", "Replace soft filler ('fast learner', 'team player', 'hardworking') with concrete technical outcomes.", fix_id="fix_cliche_buzzwords", fix_label="Remove Fluff")
 
     read_score += max(0, focus_score)
     read_score = max(0, min(25, read_score))

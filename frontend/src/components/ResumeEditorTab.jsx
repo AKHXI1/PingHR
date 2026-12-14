@@ -70,6 +70,8 @@ export default function ResumeEditorTab({
   onNotify,
   onScoreChange,
   onPublishedScore,
+  initialFixId = '',
+  onConsumeFixIntent,
 }) {
   const [draft, setDraft] = useState(null)
   const [section, setSection] = useState('personal')
@@ -99,6 +101,8 @@ export default function ResumeEditorTab({
   const [aiRepoLoadingIdx, setAiRepoLoadingIdx] = useState(null)
   const [linksText, setLinksText] = useState('')
   const [skillTexts, setSkillTexts] = useState([])
+  const [metricPrompts, setMetricPrompts] = useState([])
+  const [metricEdits, setMetricEdits] = useState({})
   const ghAutoLoadedRef = useRef(false)
 
   const debounceRef = useRef(null)
@@ -109,6 +113,14 @@ export default function ResumeEditorTab({
       if (debounceRef.current) clearTimeout(debounceRef.current)
     }
   }, [])
+
+  useEffect(() => {
+    if (!initialFixId || !draft) return
+    setShowChecks(true)
+    const fid = initialFixId
+    onConsumeFixIntent?.()
+    handleAtsFix(fid)
+  }, [initialFixId, Boolean(draft)])
 
   useEffect(() => {
     if (ghUserInput) return
@@ -329,6 +341,79 @@ export default function ResumeEditorTab({
     } finally {
       setBusy('')
     }
+  }
+
+  async function handleAtsFix(fixId = 'all', draftOverride = draft) {
+    if (!draftOverride) return
+    setBusy(`fix_${fixId}`)
+    try {
+      const res = await apiFetch('/api/resume/ats-fix', {
+        method: 'POST',
+        body: {
+          draft: draftOverride,
+          fix_id: fixId,
+          user_job_id: selectedJobId ? Number(selectedJobId) : null,
+          job_description: jobDesc.trim(),
+        },
+      })
+      if (res.draft) {
+        setDraft(res.draft)
+        syncTextBuffers(res.draft)
+        setDirty(true)
+        setFormSyncedToLatex(false)
+      }
+      if (res.ats) {
+        setAts(res.ats)
+        onScoreChange?.(res.ats.overall_score)
+        onPublishedScore?.(res.ats.overall_score)
+      }
+      const prompts = Array.isArray(res.metric_prompts) ? res.metric_prompts : []
+      if (fixId === 'fix_quantified_metrics' || fixId === 'all') {
+        setMetricPrompts(prompts)
+        const initEdits = {}
+        prompts.forEach((mp, i) => {
+          initEdits[`${mp.section}:${mp.entry_index}:${mp.bullet_index}:${i}`] = mp.suggested || mp.original
+        })
+        setMetricEdits(initEdits)
+      }
+      const changesTxt = (res.changes || []).join(', ')
+      if (changesTxt) {
+        onNotify(
+          `Applied ATS fix (${changesTxt}) -> ATS ${res.ats?.overall_score ?? '--'}/100. Click Save & Activate PDF when ready.`,
+          'ok',
+        )
+      } else if (prompts.length > 0) {
+        onNotify('Metric suggestions ready below — add your real numbers and click Apply on each bullet.', 'ok')
+      } else if (fixId === 'add_profile_links') {
+        setSection('personal')
+        onNotify('Add your GitHub & LinkedIn URLs in the Header Links box on the left.', 'warn')
+      } else {
+        onNotify('Already clean for that check!', 'ok')
+      }
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  function applyMetricPrompt(mp, key) {
+    const updatedText = (metricEdits[key] ?? mp.suggested ?? '').trim()
+    if (!updatedText) return
+    updateDraft((cur) => {
+      const list = [...(cur[mp.section] || [])]
+      const entry = list[mp.entry_index]
+      if (!entry) return cur
+      const bullets = [...(entry.bullets || [])]
+      if (mp.bullet_index < 0 || mp.bullet_index >= bullets.length) return cur
+      bullets[mp.bullet_index] = updatedText
+      list[mp.entry_index] = { ...entry, bullets }
+      return { ...cur, [mp.section]: list }
+    })
+    setMetricPrompts((prev) =>
+      prev.filter((item) => !(item.section === mp.section && item.entry_index === mp.entry_index && item.bullet_index === mp.bullet_index)),
+    )
+    onNotify(`Updated metric bullet in "${mp.entry_label}".`, 'ok')
   }
 
   async function handleAiTailor(mode = 'tailor') {
@@ -2234,7 +2319,21 @@ export default function ResumeEditorTab({
                   </span>
                 )}
               </div>
-              <div style={{ display: 'flex', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                {(ats?.checks || []).some((c) => c.status !== 'pass' && c.fix_id) && (
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={!!busy}
+                    onClick={() => {
+                      setShowChecks(true)
+                      handleAtsFix('all')
+                    }}
+                    title="Auto-fix school marks, non-SWE tools, action verbs, dates, and 1-page fit"
+                  >
+                    <Wand2 size={12} /> {busy === 'fix_all' ? 'Fixing All...' : 'Fix All Issues'}
+                  </button>
+                )}
                 <button type="button" className="btn sm" onClick={() => setShowChecks((v) => !v)}>
                   {showChecks ? 'Hide Checks' : `Checks (${(ats?.checks || []).filter((c) => c.status !== 'pass').length} tips)`}
                 </button>
@@ -2245,18 +2344,64 @@ export default function ResumeEditorTab({
             </div>
 
             {showChecks && ats?.checks && (
-              <div style={{ display: 'grid', gap: 6, marginTop: 10, maxHeight: 220, overflowY: 'auto' }}>
+              <div style={{ display: 'grid', gap: 6, marginTop: 10, maxHeight: 380, overflowY: 'auto' }}>
                 {[...ats.checks]
                   .sort((a, b) => (a.status === 'critical' ? -1 : a.status === 'warn' && b.status === 'pass' ? -1 : 1))
                   .map((chk, idx) => (
-                    <div key={idx} className="ats-check-row" style={{ padding: '7px 10px' }}>
-                      {statusIcon(chk.status)}
-                      <div style={{ fontSize: '0.78rem' }}>
-                        <strong>{chk.title}</strong>
-                        <div style={{ color: 'var(--muted)' }}>{chk.detail}</div>
+                    <div
+                      key={idx}
+                      className="ats-check-row"
+                      style={{ padding: '7px 10px', justifyContent: 'space-between', alignItems: 'flex-start' }}
+                    >
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'flex-start', flex: 1, minWidth: 0 }}>
+                        {statusIcon(chk.status)}
+                        <div style={{ fontSize: '0.78rem' }}>
+                          <strong>{chk.title}</strong>
+                          <div style={{ color: 'var(--muted)' }}>{chk.detail}</div>
+                        </div>
                       </div>
+                      {chk.status !== 'pass' && chk.fix_id && (
+                        <button
+                          type="button"
+                          className="btn sm primary"
+                          style={{ padding: '3px 9px', fontSize: '0.72rem', flexShrink: 0 }}
+                          disabled={!!busy}
+                          onClick={() => handleAtsFix(chk.fix_id)}
+                        >
+                          <Wand2 size={11} /> {busy === `fix_${chk.fix_id}` ? 'Fixing...' : (chk.fix_label || 'Fix')}
+                        </button>
+                      )}
                     </div>
                   ))}
+
+                {metricPrompts.length > 0 && (
+                  <div style={{ borderTop: '1px solid var(--border)', paddingTop: 8, marginTop: 4, display: 'grid', gap: 8 }}>
+                    <div style={{ fontSize: '0.78rem', fontWeight: 700, color: 'var(--accent-2)' }}>
+                      Add Real Metrics to Boost Impact ({metricPrompts.length} bullet{metricPrompts.length > 1 ? 's' : ''})
+                    </div>
+                    {metricPrompts.map((mp, idx) => {
+                      const k = `${mp.section}:${mp.entry_index}:${mp.bullet_index}:${idx}`
+                      return (
+                        <div key={k} style={{ background: 'var(--panel)', border: '1px solid var(--border)', borderRadius: 8, padding: 8, display: 'grid', gap: 5 }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
+                            <span style={{ fontSize: '0.73rem', fontWeight: 700, color: 'var(--muted)' }}>
+                              {mp.entry_label} · <span style={{ color: 'var(--accent-2)' }}>{mp.hint}</span>
+                            </span>
+                            <button type="button" className="btn sm green" style={{ padding: '2px 8px', fontSize: '0.72rem' }} onClick={() => applyMetricPrompt(mp, k)}>
+                              <Check size={11} /> Apply
+                            </button>
+                          </div>
+                          <input
+                            className="input"
+                            style={{ fontSize: '0.77rem', padding: '5px 8px' }}
+                            value={metricEdits[k] ?? mp.suggested}
+                            onChange={(e) => setMetricEdits((prev) => ({ ...prev, [k]: e.target.value }))}
+                          />
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </div>

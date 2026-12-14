@@ -985,6 +985,35 @@ def main():
             sdb.commit()
             id_dup_sent, id_dup_sync = uj_dup_sent.id, uj_dup_sync.id
 
+            from backend.services.outreach import _decode_imap_body_snippet, _imap_batch_fetch
+
+            qp_text = _decode_imap_body_snippet(b"Hi Acme=20Hiring Team,\r\nApplying=20for=20=\r\nPython")
+            assert "Hi Acme Hiring Team" in qp_text and "Applying for Python" in qp_text, (
+                f"Unexpected quoted-printable decode: {qp_text!r}"
+            )
+
+            class _BatchMockIMAP:
+                def __init__(self):
+                    self.calls = []
+
+                def uid(self, cmd, *args):
+                    self.calls.append((cmd, *args))
+                    return (
+                        "OK",
+                        [
+                            (b"1 (UID 301 BODY.PEEK[TEXT]<0> {24}", b"Hi Acme=20Team"),
+                            b")",
+                            (b"2 (UID 302 BODY.PEEK[TEXT]<0> {24}", b"Hello Beta=20Team"),
+                            b")",
+                        ],
+                    )
+
+            batch_mail = _BatchMockIMAP()
+            batched = _imap_batch_fetch(batch_mail, [b"301", b"302"], "(UID BODY.PEEK[TEXT]<0.2500>)", chunk_size=80)
+            assert len(batch_mail.calls) == 1, f"Expected 1 batched IMAP call, got {batch_mail.calls}"
+            assert _decode_imap_body_snippet(batched.get(301, b"")) == "Hi Acme Team", f"Unexpected 301: {batched}"
+            assert _decode_imap_body_snippet(batched.get(302, b"")) == "Hello Beta Team", f"Unexpected 302: {batched}"
+
             class _MockSentIMAP:
                 def __init__(self, *args, **kwargs):
                     pass
@@ -1691,6 +1720,81 @@ uvicorn backend.main:app
         })
         assert st_ghp_ai == 200 and ghp_ai_res["ok"] is True, (st_ghp_ai, ghp_ai_res)
         assert ghp_ai_res["project"]["link"] == "https://github.com/akhxi1/sign-language-ai" and len(ghp_ai_res["project"]["bullets"]) >= 1, ghp_ai_res
+
+        # 7o. 1-Click ATS Auto-Fix endpoint (school marks, non-SWE tools, action verbs, 1-page fit, metric prompts)
+        unoptimized_draft = {
+            "template": "modern",
+            "accent_color": "#1e3a8a",
+            "personal": {
+                "full_name": "Akhil Sabu",
+                "headline": "Python Developer",
+                "email": "akhil@example.com",
+                "phone": "+91 8138902941",
+                "location": "Kochi",
+                "links": ["https://linkedin.com/in/akhxi1/", "https://github.com/AKHXI1"],
+            },
+            "summary": "I am a hardworking fast learner software developer experienced in Python, Odoo ERP, FastAPI, Django, PostgreSQL, and React web applications across enterprise workflows and API integrations.",
+            "skills": [
+                {"category": "Engineering", "items": ["Python", "Django", "FastAPI", "PostgreSQL", "React", "Docker", "Git", "Odoo"]},
+                {"category": "Design Tools", "items": ["Photoshop", "Illustrator", "Premiere Pro", "After Effects"]},
+            ],
+            "experience": [
+                {
+                    "role": "Odoo Developer",
+                    "company": "EMPIRE AE",
+                    "location": "Kochi",
+                    "start": "July 2026",
+                    "end": "Present",
+                    "bullets": [
+                        "Worked on enterprise Odoo ERP modules and Point of Sale integrations.",
+                        "API integration with custom backend REST workflows and database models.",
+                    ],
+                },
+                {
+                    "role": "Python Full Stack Intern",
+                    "company": "Altus Technologies",
+                    "location": "Remote",
+                    "start": "October 2025",
+                    "end": "April 2026",
+                    "bullets": [
+                        "Responsible for Django REST APIs and PostgreSQL queries for internal dashboards.",
+                        "Building responsive frontend views for reporting portals.",
+                    ],
+                },
+            ],
+            "projects": [
+                {"name": f"Project {i}", "tech": "Python, FastAPI, PostgreSQL", "link": "", "bullets": [f"Worked on module {i} backend endpoints and automated deployments.", f"Helped with data validation and API schema design for module {i}."]}
+                for i in range(1, 7)
+            ],
+            "education": [
+                {"degree": "B.Tech in Computer Science", "school": "KTU", "location": "Kerala", "dates": "2021 - 2025", "details": ""},
+                {"degree": "Class XII (Higher Secondary)", "school": "CBSE Board", "location": "Kerala", "dates": "2021", "details": "94%"},
+                {"degree": "Class X (Secondary School)", "school": "CBSE Board", "location": "Kerala", "dates": "2019", "details": "95%"},
+            ],
+            "certifications": [],
+        }
+        st_pre_fix, pre_fix_res = alice.req("POST", "/api/resume/ats-preview", {"draft": unoptimized_draft})
+        assert st_pre_fix == 200 and pre_fix_res["ats"], (st_pre_fix, pre_fix_res)
+        pre_checks = pre_fix_res["ats"]["checks"]
+        assert any(c.get("fix_id") == "remove_school_marks" for c in pre_checks), pre_checks
+        assert any(c.get("fix_id") == "trim_creative_tools" for c in pre_checks), pre_checks
+        assert any(c.get("fix_id") == "fix_action_verbs" for c in pre_checks), pre_checks
+        assert any(c.get("fix_id") == "fix_quantified_metrics" for c in pre_checks), pre_checks
+
+        st_fix_all, fix_all_res = alice.req("POST", "/api/resume/ats-fix", {"draft": unoptimized_draft, "fix_id": "all"})
+        assert st_fix_all == 200 and fix_all_res["ok"] is True, (st_fix_all, fix_all_res)
+        fixed_d = fix_all_res["draft"]
+        assert len(fixed_d["education"]) == 1 and "B.Tech" in fixed_d["education"][0]["degree"], fixed_d["education"]
+        all_fixed_skills = [x.lower() for g in fixed_d["skills"] for x in g["items"]]
+        assert not any(t in all_fixed_skills for t in ("photoshop", "illustrator", "premiere pro", "after effects")), all_fixed_skills
+        assert fix_all_res["ats"]["overall_score"] > pre_fix_res["ats"]["overall_score"], (
+            pre_fix_res["ats"]["overall_score"],
+            fix_all_res["ats"]["overall_score"],
+        )
+        assert fix_all_res["ats"]["stats"]["pages"] == 1, fix_all_res["ats"]["stats"]
+        assert len(fix_all_res["metric_prompts"]) >= 1, fix_all_res
+        fixed_checks = fix_all_res["ats"]["checks"]
+        assert not any(c.get("fix_id") in ("remove_school_marks", "trim_creative_tools", "fix_action_verbs", "tighten_page_fit") for c in fixed_checks), fixed_checks
 
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")

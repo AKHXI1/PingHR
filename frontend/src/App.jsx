@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity, Crown, ExternalLink, FileCheck2, FilePenLine, HelpCircle, Kanban, LayoutDashboard, LogOut, Menu, MessageSquareHeart, Moon, Settings, Sun, UserCheck, X, Zap,
 } from 'lucide-react'
-import { apiFetch } from './api'
+import { apiFetch, wakeRenderBackend } from './api'
 import AuthPage from './components/AuthPage'
 import AdminPage from './components/AdminPage'
 import PingHRLogo from './components/PingHRLogo'
@@ -27,6 +27,7 @@ export default function App() {
   const [tab, setTab] = useState('dashboard')
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false)
   const [jobIntent, setJobIntent] = useState({ jobId: null, statusFilter: null })
+  const [editorFixIntent, setEditorFixIntent] = useState('')
   const [feedbackCatIntent, setFeedbackCatIntent] = useState(null)
   const [atsFileScore, setAtsFileScore] = useState(null)
   const [editorScore, setEditorScore] = useState(null)
@@ -94,6 +95,7 @@ export default function App() {
   }
 
   useEffect(() => {
+    wakeRenderBackend(35000)
     apiFetch('/api/auth/me')
       .then((res) => {
         setUser(res.user)
@@ -515,6 +517,10 @@ export default function App() {
             onReloadAll={loadAll}
             onNotify={notify}
             onScoreChange={setAtsFileScore}
+            onFixInEditor={(fixId) => {
+              setEditorFixIntent(fixId || 'all')
+              setTab('resume_editor')
+            }}
           />
         )}
         {tab === 'resume_editor' && (
@@ -528,6 +534,8 @@ export default function App() {
               setEditorScore(s)
               if (s !== null && s !== undefined) setAtsFileScore(s)
             }}
+            initialFixId={editorFixIntent}
+            onConsumeFixIntent={() => setEditorFixIntent('')}
           />
         )}
         {tab === 'feedback' && (

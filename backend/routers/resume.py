@@ -23,6 +23,7 @@ from backend.services.resume_builder import (
     ai_generate_single_github_project,
     ai_polish_github_project_summaries,
     ai_tailor_resume,
+    apply_ats_fixes_to_draft,
     draft_to_docx_bytes,
     draft_to_latex,
     draft_to_pdf_bytes,
@@ -322,6 +323,36 @@ def publish_resume(payload: PublishIn, current_user: User = Depends(get_current_
         "all_skills": get_profile_skills(prof),
         "ats": ats,
         "rescore": rescore_res,
+    }
+
+
+class AtsFixIn(BaseModel):
+    draft: dict
+    fix_id: str = "all"
+    user_job_id: int | None = None
+    job_description: str = ""
+
+
+@router.post("/ats-fix")
+def auto_fix_resume_ats(payload: AtsFixIn, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    prof = _get_or_init_profile(db, current_user)
+    sec = db.query(UserSecrets).filter(UserSecrets.user_id == current_user.id).first()
+    jd_text, _, _ = _resolve_jd(db, current_user.id, payload.user_job_id, payload.job_description)
+    res = apply_ats_fixes_to_draft(
+        profile=prof,
+        secrets_dict=_secrets_dict(sec),
+        draft=payload.draft,
+        fix_id=payload.fix_id or "all",
+        job_description=jd_text,
+    )
+    custom_skills = json.loads(prof.custom_skills_json or "[]")
+    ats = _compute_ats(res["draft"], custom_skills, jd_text=jd_text)
+    return {
+        "ok": True,
+        "draft": res["draft"],
+        "changes": res["changes"],
+        "metric_prompts": res["metric_prompts"],
+        "ats": ats,
     }
 
 
