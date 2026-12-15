@@ -276,6 +276,7 @@ class UserAutopilotState(Base):
     last_sent_synced_at = Column(String(40), default="", nullable=False)
     last_stats_json = Column(Text, default="{}", nullable=False)
     logs_json = Column(Text, default="[]", nullable=False)
+    staged_manual_job_id = Column(Integer, nullable=True)
 
     user = relationship("User", back_populates="autopilot")
 

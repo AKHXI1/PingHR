@@ -1,5 +1,6 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
+import threading
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -8,23 +9,46 @@ from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 
-from backend.config import ADMIN_PASSWORD_GENERATED, ADMIN_USERNAME, DATA_DIR, FRONTEND_ORIGINS, ROOT_DIR
+from backend.config import ADMIN_PASSWORD_GENERATED, ADMIN_USERNAME, DATA_DIR, FRONTEND_ORIGINS, IS_VERCEL, ROOT_DIR
 from backend.database import engine, init_db
 from backend.routers import admin, ats, auth, feedback, jobs, outreach, profile, resume
 from backend.services.autopilot import autopilot_manager
 
+_db_init_lock = threading.Lock()
+_db_initialized = False
+
+
+def _ensure_db_initialized() -> None:
+    global _db_initialized
+    if _db_initialized:
+        return
+    with _db_init_lock:
+        if not _db_initialized:
+            init_db()
+            _db_initialized = True
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    init_db()
-    autopilot_manager.resume_enabled_workers()
+    _ensure_db_initialized()
+    if not IS_VERCEL:
+        autopilot_manager.resume_enabled_workers()
     if ADMIN_PASSWORD_GENERATED:
         print(f"[PingHR] Separate Admin Panel at /admin (username: {ADMIN_USERNAME}; password written to {DATA_DIR / '.admin_password'})")
     yield
-    autopilot_manager.stop_all(persist_disable=False)
+    if not IS_VERCEL:
+        autopilot_manager.stop_all(persist_disable=False)
 
 
 app = FastAPI(title="PingHR Multi-User API", version="2.0.0", lifespan=lifespan)
+
+
+@app.middleware("http")
+async def ensure_db_ready_middleware(request: Request, call_next):
+    path = request.url.path or ""
+    if path.startswith("/api/") and path != "/api/health":
+        _ensure_db_initialized()
+    return await call_next(request)
 
 
 @app.exception_handler(OperationalError)
@@ -42,7 +66,7 @@ async def handle_db_operational_error(request: Request, exc: OperationalError):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=FRONTEND_ORIGINS,
-    allow_origin_regex=r"^(chrome-extension://.*|https://[a-z0-9-]+\.vercel\.app|https://pinghr\.onrender\.com)$",
+    allow_origin_regex=r"^(chrome-extension://.*|https://[a-z0-9-]+\.vercel\.app)$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

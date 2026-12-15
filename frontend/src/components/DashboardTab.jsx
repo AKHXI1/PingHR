@@ -30,7 +30,7 @@ export default function DashboardTab({
     stats?.smtp_ready
   )
   const isCloudHost = typeof window !== 'undefined' && (
-    window.location.hostname.endsWith('.vercel.app') || window.location.hostname.endsWith('.onrender.com')
+    window.location.hostname.endsWith('.vercel.app')
   )
   const hasHttpsEmail = Boolean(
     profile?.keys?.gmail_oauth_set ||
@@ -69,7 +69,7 @@ export default function DashboardTab({
       done: smtpReady && !smtpOnlyOnCloud,
       label: 'Connect Email for Auto Apply',
       detail: smtpOnlyOnCloud
-        ? 'Direct SMTP is blocked on Render Free — connect Gmail (1-click) or add Brevo for HTTPS'
+        ? 'Direct SMTP is blocked on Vercel Serverless — connect Gmail (1-click) or add Brevo for HTTPS'
         : (smtpReady ? 'Ready to send & check replies' : 'Needed for 1-click email & Autopilot sending'),
       actionLabel: (smtpReady && !smtpOnlyOnCloud) ? 'Settings' : 'Configure Email (Step 3)',
       onClick: () => ((smtpReady && !smtpOnlyOnCloud) || !onOpenSetupGuide ? onNavigateTab('settings') : onOpenSetupGuide(3)),

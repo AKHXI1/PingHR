@@ -1521,7 +1521,7 @@ def _smtp_connect_and_login(profile: UserProfile, secrets_dict: dict):
     except Exception as e:
         raise RuntimeError(
             f"SMTP connection failed ({host}:{port}): {e}. "
-            "If hosted on Render Free, outbound SMTP ports 465/587 are blocked — use 1-Click Connect Gmail, or a Brevo/Resend API key in Settings & Keys."
+            "If hosted on cloud/serverless platforms (like Vercel), outbound SMTP ports 465/587 are blocked — use 1-Click Connect Gmail, or a Brevo/Resend API key in Settings & Keys."
         ) from e
 
 

@@ -499,7 +499,7 @@ def auto_fill_application_form(
             "supported": False,
             "submitted": False,
             "message": (
-                "Playwright is not installed on this server (expected on Render Free). "
+                "Playwright is not installed on this server (expected on Vercel serverless). "
                 "Use the 1-Click Copy Kit below, or run locally after: pip install playwright && playwright install chromium"
             ),
         }

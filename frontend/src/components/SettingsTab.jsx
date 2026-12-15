@@ -460,7 +460,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             <div>
               <strong style={{ fontSize: '0.88rem' }}>1-Click Gmail Account Connection (Recommended)</strong>
               <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 2 }}>
-                Sign in with Google once to send directly from Gmail &amp; track replies over HTTPS (works on Render Free without App Passwords).
+                Sign in with Google once to send directly from Gmail &amp; track replies over HTTPS (works on Vercel without App Passwords).
               </div>
             </div>
             {keys.gmail_oauth_set && (
@@ -494,7 +494,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         {(emailProvider === 'smtp' || (keys.smtp_password_set && !keys.gmail_oauth_set && !keys.gmail_bridge_set && !keys.brevo_key_set && !keys.resend_key_set)) && (
           <div className="banner warn" style={{ marginBottom: 12, fontSize: '0.8rem' }}>
             <span>
-              <strong>Cloud Hosting Note (Render Free):</strong> Outbound SMTP ports <code>465/587</code> are blocked on Render Free (<code>Network is unreachable</code>). Use <strong>1-Click Connect Gmail</strong> above or add a free <strong>Brevo API Key</strong> with Delivery Method set to <strong>Auto</strong> to send over HTTPS.
+              <strong>Cloud Hosting Note (Vercel Serverless):</strong> Direct outbound SMTP ports <code>465/587</code> are blocked or unreliable on serverless hosts. Use <strong>1-Click Connect Gmail</strong> above or add a free <strong>Brevo API Key</strong> with Delivery Method set to <strong>Auto</strong> to send over HTTPS.
             </span>
           </div>
         )}

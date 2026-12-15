@@ -12,7 +12,9 @@ try:
     load_dotenv(ROOT_DIR / ".env", override=False)
 except Exception:
     pass
-DATA_DIR = Path(os.environ.get("JOBPILOT_DATA_DIR", ROOT_DIR / "data"))
+IS_VERCEL = os.environ.get("VERCEL", "").strip().lower() in ("1", "true", "yes")
+DEFAULT_DATA_DIR = Path("/tmp/pinghr_data") if IS_VERCEL else (ROOT_DIR / "data")
+DATA_DIR = Path(os.environ.get("JOBPILOT_DATA_DIR") or DEFAULT_DATA_DIR)
 UPLOADS_DIR = DATA_DIR / "uploads"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
@@ -78,7 +80,8 @@ def _load_or_create_fernet_key() -> bytes:
 
 
 FERNET_KEY = _load_or_create_fernet_key()
-COOKIE_SECURE = os.environ.get("COOKIE_SECURE", "").lower() in ("1", "true", "yes")
+_raw_cookie_secure = os.environ.get("COOKIE_SECURE", "").strip()
+COOKIE_SECURE = (_raw_cookie_secure.lower() in ("1", "true", "yes")) if _raw_cookie_secure else IS_VERCEL
 FRONTEND_ORIGINS = [
     o.strip()
     for o in os.environ.get(

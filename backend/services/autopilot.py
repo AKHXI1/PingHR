@@ -4,6 +4,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 
+from backend.config import IS_VERCEL
 from backend.database import SessionLocal, db_write_lock, safe_commit
 from backend.models import BouncedEmail, JobListing, User, UserAutopilotState, UserJob, UserProfile, UserSecrets, utcnow
 from backend.security import decrypt_secret, is_user_premium
@@ -95,13 +96,14 @@ class UserAutopilotWorker:
     def status(self) -> dict:
         with self._lock:
             is_alive = self._thread is not None and self._thread.is_alive()
-            is_running = is_alive and not self._stop_event.is_set()
             db = SessionLocal()
             try:
                 st = self._ensure_state(db)
+                is_running = bool(st.enabled) if IS_VERCEL else (is_alive and not self._stop_event.is_set())
                 return {
                     "running": is_running,
-                    "stopping": is_alive and self._stop_event.is_set(),
+                    "stopping": False if IS_VERCEL else (is_alive and self._stop_event.is_set()),
+                    "serverless": IS_VERCEL,
                     "cycle_running": self._cycle_running,
                     "interval_min": st.interval_min,
                     "max_per_cycle": st.max_per_cycle,
@@ -109,7 +111,7 @@ class UserAutopilotWorker:
                     "role": st.role,
                     "weekend_policy": getattr(st, "weekend_policy", "smart") or "smart",
                     "last_run": st.last_run,
-                    "next_run": st.next_run if is_running else "",
+                    "next_run": (st.next_run or "Vercel Schedule (~15m)") if is_running else "",
                     "last_recheck_at": getattr(st, "last_recheck_at", "") or "",
                     "last_stats": json.loads(st.last_stats_json or "{}"),
                     "logs": json.loads(st.logs_json or "[]")[-50:],
@@ -133,6 +135,8 @@ class UserAutopilotWorker:
                 if weekend_policy in ("smart", "pause_all", "allow_all"):
                     st.weekend_policy = weekend_policy
                 st.enabled = True
+                if IS_VERCEL:
+                    st.next_run = "Vercel Schedule (~15m)"
                 db.commit()
                 cfg_snap = (
                     st.interval_min,
@@ -143,6 +147,14 @@ class UserAutopilotWorker:
                 )
             finally:
                 db.close()
+
+            if IS_VERCEL:
+                mode_label = "instant (all eligible)" if cfg_snap[1] == 0 else f"max {cfg_snap[1]}/cycle"
+                self.log(
+                    "AUTOPILOT",
+                    f"Enabled scheduled Autopilot (~15m Vercel Schedule, {mode_label}, regions={cfg_snap[2] or ['all']}, role='{cfg_snap[3] or 'all'}', policy={cfg_snap[4]}).",
+                )
+                return self.status()
 
             if self._thread is not None and self._thread.is_alive():
                 was_stopping = self._stop_event.is_set()
@@ -191,11 +203,16 @@ class UserAutopilotWorker:
                 if weekend_policy in ("smart", "pause_all", "allow_all"):
                     st.weekend_policy = weekend_policy
                 st.enabled = True
+                if IS_VERCEL:
+                    st.next_run = "Vercel Schedule (~15m)"
                 db.commit()
             finally:
                 db.close()
             if self._cycle_running:
                 return {"started": False, "message": "Cycle already running."}
+        if IS_VERCEL:
+            stats = self.run_cycle()
+            return {"started": True, "completed": True, "stats": stats, "message": "Autopilot cycle completed."}
         t = threading.Thread(target=self.run_cycle, daemon=True, name=f"autopilot-once-u{self.user_id}")
         t.start()
         return {"started": True, "message": "Instant autopilot cycle started."}
@@ -899,6 +916,8 @@ class AutopilotManager:
 
     def schedule_post_send_reply_check(self, user_id: int, delays: tuple[int, ...] = (12, 45)) -> None:
         """Schedule fast debounced incremental IMAP reply checks right after sending emails."""
+        if IS_VERCEL:
+            return
         with self._lock:
             gen = self._post_send_gen.get(user_id, 0) + 1
             self._post_send_gen[user_id] = gen
@@ -952,6 +971,8 @@ class AutopilotManager:
 
     def resume_enabled_workers(self):
         """Auto-resume Autopilot workers that were enabled before server restart."""
+        if IS_VERCEL:
+            return
         db = SessionLocal()
         try:
             enabled_rows = db.query(UserAutopilotState).filter(UserAutopilotState.enabled == True).all()  # noqa: E712
@@ -967,6 +988,43 @@ class AutopilotManager:
             finally:
                 db.close()
             self.get_worker(uid).start()
+
+    def run_due_scheduled_cycles(self) -> dict:
+        """Run one Autopilot cycle for each enabled active Premium user whose interval has elapsed (for Vercel Schedules)."""
+        db = SessionLocal()
+        candidates: list[tuple[int, int, str]] = []
+        try:
+            enabled_rows = db.query(UserAutopilotState).filter(UserAutopilotState.enabled == True).all()  # noqa: E712
+            for row in enabled_rows:
+                candidates.append((row.user_id, int(row.interval_min or 15), (row.last_run or "").strip()))
+        finally:
+            db.close()
+
+        ran = 0
+        skipped = 0
+        details: list[dict] = []
+        now_local = datetime.now()
+        for uid, interval_min, last_run in candidates:
+            if last_run:
+                try:
+                    last_dt = datetime.strptime(last_run, "%Y-%m-%d %H:%M:%S")
+                    if (now_local - last_dt).total_seconds() < max(0, (interval_min - 2) * 60):
+                        skipped += 1
+                        continue
+                except Exception:
+                    pass
+            udb = SessionLocal()
+            try:
+                user_row = udb.query(User).filter(User.id == uid).first()
+                if not user_row or not getattr(user_row, "is_active", True) or not is_user_premium(user_row):
+                    skipped += 1
+                    continue
+            finally:
+                udb.close()
+            stats = self.get_worker(uid).run_cycle()
+            ran += 1
+            details.append({"user_id": uid, "stats": stats})
+        return {"ok": True, "ran": ran, "skipped": skipped, "details": details}
 
 
 autopilot_manager = AutopilotManager()

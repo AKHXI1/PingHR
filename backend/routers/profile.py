@@ -610,7 +610,7 @@ def _is_allowed_oauth_origin(origin: str, request: Request) -> bool:
         return True
     if host in ("localhost", "127.0.0.1") or (req_host and host == req_host):
         return True
-    if host.endswith(".vercel.app") or host.endswith(".onrender.com"):
+    if host.endswith(".vercel.app"):
         return True
     return False
 

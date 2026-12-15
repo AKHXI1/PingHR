@@ -1,4 +1,7 @@
-from fastapi import APIRouter, Depends, HTTPException
+import hmac
+import os
+
+from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -189,6 +192,17 @@ def control_autopilot(payload: AutopilotActionIn, current_user: User = Depends(g
         )
         return {"ok": True, **res, "autopilot": worker.status()}
     return {"ok": True, "autopilot": worker.status()}
+
+
+@router.api_route("/autopilot/cron", methods=["GET", "POST"])
+def trigger_scheduled_autopilot(authorization: str = Header(default="")):
+    """Scheduled Autopilot tick for Vercel Schedules / Cron Jobs (authenticated via CRON_SECRET)."""
+    expected = os.environ.get("CRON_SECRET", "").strip()
+    if not expected:
+        raise HTTPException(status_code=503, detail="CRON_SECRET is not configured on this deployment.")
+    if not hmac.compare_digest((authorization or "").strip(), f"Bearer {expected}"):
+        raise HTTPException(status_code=401, detail="Unauthorized schedule trigger")
+    return autopilot_manager.run_due_scheduled_cycles()
 
 
 class FollowUpIn(BaseModel):

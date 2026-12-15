@@ -152,25 +152,29 @@ def _run_init_db_once(json, models_mod, inspect, text):
     if "user_autopilot_states" in inspector.get_table_names():
         acols = {c["name"] for c in inspector.get_columns("user_autopilot_states")}
         bool_false = "0" if is_sqlite else "FALSE"
-        with engine.begin() as conn:
-            if "weekend_policy" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN weekend_policy VARCHAR(20) NOT NULL DEFAULT 'smart'"))
-            if "enabled" not in acols:
-                conn.execute(text(f"ALTER TABLE user_autopilot_states ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT {bool_false}"))
-            if "last_recheck_at" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_recheck_at VARCHAR(40) NOT NULL DEFAULT ''"))
-            if "imap_uid_validity" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN imap_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
-            if "last_reply_uid" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_uid INTEGER NOT NULL DEFAULT 0"))
-            if "last_reply_checked_at" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_checked_at VARCHAR(40) NOT NULL DEFAULT ''"))
-            if "sent_uid_validity" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN sent_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
-            if "last_sent_uid" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_uid INTEGER NOT NULL DEFAULT 0"))
-            if "last_sent_synced_at" not in acols:
-                conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_synced_at VARCHAR(40) NOT NULL DEFAULT ''"))
+        missing_acols = [c for c in ("last_sent_synced_at", "staged_manual_job_id") if c not in acols]
+        if "weekend_policy" not in acols or "enabled" not in acols or "last_recheck_at" not in acols or "imap_uid_validity" not in acols or "last_reply_uid" not in acols or "last_reply_checked_at" not in acols or "sent_uid_validity" not in acols or "last_sent_uid" not in acols or missing_acols:
+            with engine.begin() as conn:
+                if "weekend_policy" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN weekend_policy VARCHAR(20) NOT NULL DEFAULT 'smart'"))
+                if "enabled" not in acols:
+                    conn.execute(text(f"ALTER TABLE user_autopilot_states ADD COLUMN enabled BOOLEAN NOT NULL DEFAULT {bool_false}"))
+                if "last_recheck_at" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_recheck_at VARCHAR(40) NOT NULL DEFAULT ''"))
+                if "imap_uid_validity" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN imap_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
+                if "last_reply_uid" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_uid INTEGER NOT NULL DEFAULT 0"))
+                if "last_reply_checked_at" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_reply_checked_at VARCHAR(40) NOT NULL DEFAULT ''"))
+                if "sent_uid_validity" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN sent_uid_validity VARCHAR(32) NOT NULL DEFAULT ''"))
+                if "last_sent_uid" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_uid INTEGER NOT NULL DEFAULT 0"))
+                if "last_sent_synced_at" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN last_sent_synced_at VARCHAR(40) NOT NULL DEFAULT ''"))
+                if "staged_manual_job_id" not in acols:
+                    conn.execute(text("ALTER TABLE user_autopilot_states ADD COLUMN staged_manual_job_id INTEGER NULL"))
     if "sent_recipients" in inspector.get_table_names():
         srcols = {c["name"] for c in inspector.get_columns("sent_recipients")}
         if "job_key" not in srcols:

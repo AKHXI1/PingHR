@@ -120,7 +120,7 @@ export default function AutopilotTab({ regions, roles, isPremium = false, onRequ
             </h3>
             <span className={`pill ${ap.running ? 'high' : 'warn'}`}>
               <span className={`dot ${ap.running ? 'on' : 'off'}`} />
-              {ap.running ? 'Running' : 'Paused'}
+              {ap.running ? (ap.serverless ? 'Scheduled' : 'Running') : 'Paused'}
             </span>
           </div>
 

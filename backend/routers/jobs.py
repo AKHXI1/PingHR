@@ -14,7 +14,7 @@ from sqlalchemy.orm import Session, load_only
 
 from backend.config import DATA_DIR, ROOT_DIR
 from backend.database import get_db, safe_commit
-from backend.models import JobListing, SentHash, User, UserDismissedJob, UserJob, UserProfile, UserSecrets, utcnow
+from backend.models import JobListing, SentHash, User, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, UserSecrets, utcnow
 from backend.security import decrypt_secret, effective_daily_cap, get_current_user, is_user_premium
 from backend.services.autopilot import autopilot_manager
 from backend.services.form_filler import auto_fill_application_form, build_applicant_kit, is_playwright_available
@@ -556,13 +556,15 @@ def _staged_file(user_id: int) -> Path:
 def get_active_apply_kit(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
     """Return the most recently staged job's applicant kit (or profile defaults) for the Chrome Auto-Fill extension."""
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
-    staged_id = None
-    sf = _staged_file(current_user.id)
-    if sf.is_file():
-        try:
-            staged_id = json.loads(sf.read_text(encoding="utf-8")).get("user_job_id")
-        except Exception:
-            staged_id = None
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == current_user.id).first()
+    staged_id = getattr(ap_st, "staged_manual_job_id", None) if ap_st else None
+    if not staged_id:
+        sf = _staged_file(current_user.id)
+        if sf.is_file():
+            try:
+                staged_id = json.loads(sf.read_text(encoding="utf-8")).get("user_job_id")
+            except Exception:
+                staged_id = None
 
     row = None
     if staged_id:
@@ -1215,7 +1217,17 @@ def stage_manual_apply(user_job_id: int, current_user: User = Depends(get_curren
                 safe_commit(db)
         except Exception:
             pass
-    _staged_file(current_user.id).write_text(json.dumps({"user_job_id": uj.id}), encoding="utf-8")
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == current_user.id).first()
+    if not ap_st:
+        ap_st = UserAutopilotState(user_id=current_user.id, staged_manual_job_id=uj.id)
+        db.add(ap_st)
+    else:
+        ap_st.staged_manual_job_id = uj.id
+    safe_commit(db)
+    try:
+        _staged_file(current_user.id).write_text(json.dumps({"user_job_id": uj.id}), encoding="utf-8")
+    except Exception:
+        pass
     prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
     letter, _, _ = _lazy_cover_preview(prof, uj, listing)
     kit = build_applicant_kit(current_user, prof, uj, listing, cover_letter=letter)

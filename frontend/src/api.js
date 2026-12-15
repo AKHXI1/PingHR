@@ -1,9 +1,9 @@
-const RENDER_HEALTH_URL = 'https://pinghr.onrender.com/api/health?db=1'
+const BACKEND_HEALTH_URL = '/api/health?db=1'
 
 let _wakePromise = null
 
-export function wakeRenderBackend(maxWaitMs = 35000) {
-  if (typeof window === 'undefined' || !window.location.hostname.endsWith('.vercel.app')) {
+export function wakeBackend(maxWaitMs = 20000) {
+  if (typeof window === 'undefined') {
     return Promise.resolve(false)
   }
   if (_wakePromise) return _wakePromise
@@ -12,14 +12,14 @@ export function wakeRenderBackend(maxWaitMs = 35000) {
     while (Date.now() < deadline) {
       try {
         const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null
-        const t = ctrl ? setTimeout(() => ctrl.abort(), 12000) : null
-        const r = await fetch(RENDER_HEALTH_URL, { mode: 'cors', credentials: 'omit', signal: ctrl?.signal })
+        const t = ctrl ? setTimeout(() => ctrl.abort(), 8000) : null
+        const r = await fetch(BACKEND_HEALTH_URL, { credentials: 'include', signal: ctrl?.signal })
         if (t) clearTimeout(t)
         if (r.ok) return true
       } catch {
-        // Render container still waking up; retry shortly
+        // Serverless function or Neon Postgres waking up; retry shortly
       }
-      await new Promise((r) => setTimeout(r, 2500))
+      await new Promise((r) => setTimeout(r, 1500))
     }
     return false
   })().finally(() => {
@@ -75,9 +75,9 @@ export async function apiFetch(path, options = {}) {
     if (res.status === 204) return null
     text = await res.text()
     if (isProxyColdStartFailure(res.status, text) && attempt < maxAttempts) {
-      const woke = await wakeRenderBackend(30000)
+      const woke = await wakeBackend(15000)
       if (!woke) {
-        await new Promise((r) => setTimeout(r, 2000 * attempt))
+        await new Promise((r) => setTimeout(r, 1500 * attempt))
       }
       continue
     }
@@ -93,13 +93,12 @@ export async function apiFetch(path, options = {}) {
   if (!res.ok) {
     let msg = data?.detail || data?.error || data?.message || `Request failed (${res.status})`
     const rawLow = typeof msg === 'string' ? msg.trim().toLowerCase() : ''
-    if (rawLow.includes('router_external_target_error') || rawLow.includes('function_invocation_timeout')) {
-      wakeRenderBackend(25000)
-      msg = 'Backend server is waking up or busy (Render timeout). Wait 15–20 seconds and retry — or use Start 24/7 Autopilot for heavy syncing.'
+    if (rawLow.includes('function_invocation_timeout')) {
+      msg = 'Server function timed out. Retry in a moment or filter by 1–2 Regions in Jobs.'
     } else if (res.status === 503 && (!data?.detail || rawLow.startsWith('<!doctype') || rawLow.includes('service unavailable'))) {
-      msg = 'Backend server is waking up or finishing a deploy (503). Wait 15–20 seconds and retry.'
+      msg = 'Backend or database is waking up (503). Wait a few seconds and retry.'
     } else if (res.status === 500 && rawLow === 'internal server error') {
-      msg = 'Backend or database is waking up from idle sleep. Wait 10–15 seconds and click Sign In again.'
+      msg = 'Backend or database is waking up. Wait a few seconds and retry.'
     } else if (rawLow.startsWith('<!doctype')) {
       msg = res.status === 502 || res.status === 504
         ? `Server busy or timed out (${res.status}). Wait a moment and retry, or filter by 1–2 Regions in Jobs.`

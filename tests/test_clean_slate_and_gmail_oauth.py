@@ -36,13 +36,13 @@ class ApiClient:
             urllib.request.HTTPCookieProcessor(self.cj),
         )
 
-    def req(self, method: str, path: str, body=None):
-        headers = {}
+    def req(self, method: str, path: str, body=None, headers: dict | None = None):
+        req_headers = dict(headers or {})
         data = None
         if body is not None:
             data = json.dumps(body).encode("utf-8")
-            headers["Content-Type"] = "application/json"
-        r = urllib.request.Request(self.base_url + path, data=data, method=method, headers=headers)
+            req_headers["Content-Type"] = "application/json"
+        r = urllib.request.Request(self.base_url + path, data=data, method=method, headers=req_headers)
         try:
             with self.opener.open(r, timeout=20) as resp:
                 return resp.status, json.loads(resp.read().decode("utf-8"))
@@ -372,6 +372,58 @@ def _test_unit_isolation_and_gmail_oauth(tmp_dir: Path):
         assert h_ok["ok"] is True and h_ok["db"] is True
         err_resp = asyncio.run(handle_db_operational_error(fake_req, OperationalError("SELECT 1", {}, Exception("lost"))))
         assert err_resp.status_code == 503
+
+        # Vercel-only entrypoint, schedule config, Render removal, DB-backed manual-stage, & cron security
+        for removed_file in ("render.yaml", "Dockerfile", ".dockerignore", "frontend/vercel.json"):
+            assert not (ROOT / removed_file).exists(), f"Legacy deployment file still exists: {removed_file}"
+
+        vercel_cfg = json.loads((ROOT / "vercel.json").read_text(encoding="utf-8"))
+        assert vercel_cfg.get("outputDirectory") == "frontend/dist", vercel_cfg
+        assert any(
+            r.get("source") == "/api/(.*)" and r.get("destination") == "/api/index.py"
+            for r in vercel_cfg.get("rewrites", [])
+        ), vercel_cfg
+        assert vercel_cfg.get("schedules", {}).get("autopilot-tick", {}).get("path") == "/api/outreach/autopilot/cron", vercel_cfg
+
+        from api.index import app as vercel_app
+        from backend.main import app as backend_app
+        assert vercel_app is backend_app
+
+        from fastapi import HTTPException
+        from backend.routers.jobs import get_active_apply_kit, stage_manual_apply
+        from backend.routers.outreach import trigger_scheduled_autopilot
+
+        prev_cron_secret = os.environ.pop("CRON_SECRET", None)
+        try:
+            try:
+                trigger_scheduled_autopilot(authorization="Bearer anything")
+                raise AssertionError("Expected 503 when CRON_SECRET is unset")
+            except HTTPException as exc:
+                assert exc.status_code == 503
+
+            os.environ["CRON_SECRET"] = "cron-unit-secret"
+            try:
+                trigger_scheduled_autopilot(authorization="Bearer wrong")
+                raise AssertionError("Expected 401 on wrong CRON_SECRET")
+            except HTTPException as exc:
+                assert exc.status_code == 401
+
+            cron_res = trigger_scheduled_autopilot(authorization="Bearer cron-unit-secret")
+            assert cron_res["ok"] is True and "ran" in cron_res and "skipped" in cron_res, cron_res
+        finally:
+            if prev_cron_secret is None:
+                os.environ.pop("CRON_SECRET", None)
+            else:
+                os.environ["CRON_SECRET"] = prev_cron_secret
+
+        listing_u2.apply_url = "https://private-b.example/apply"
+        db.commit()
+        staged_res = stage_manual_apply(uj_u2.id, current_user=u2, db=db)
+        assert staged_res["ok"] is True and staged_res["user_job_id"] == uj_u2.id, staged_res
+        for local_stage in (tmp_dir / "unit_data").glob("*staged*.json"):
+            local_stage.unlink()
+        kit_res = get_active_apply_kit(current_user=u2, db=db)
+        assert kit_res["ok"] is True and kit_res["user_job_id"] == uj_u2.id, kit_res
     finally:
         db.close()
         from backend.database import engine as _eng
@@ -490,11 +542,89 @@ def _test_e2e_api_onboarding_and_oauth(tmp_dir: Path):
         log_file.close()
 
 
+def _test_vercel_serverless_env(tmp_dir: Path):
+    cfg_data = tmp_dir / "vercel_cfg_data"
+    cfg_data.mkdir(parents=True, exist_ok=True)
+    cfg_env = os.environ.copy()
+    cfg_env["VERCEL"] = "1"
+    cfg_env["JOBPILOT_DATA_DIR"] = str(cfg_data)
+    cfg_env["APP_SECRET_KEY"] = "test_vercel_secret"
+    cfg_env.pop("COOKIE_SECURE", None)
+    cfg_out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import json; from pathlib import Path; from backend import config; "
+                "print(json.dumps({'is_vercel': config.IS_VERCEL, 'cookie_secure': config.COOKIE_SECURE, "
+                "'default_dir_ok': config.DEFAULT_DATA_DIR == Path('/tmp/pinghr_data')}))"
+            ),
+        ],
+        cwd=str(ROOT),
+        env=cfg_env,
+        text=True,
+    )
+    cfg_info = json.loads(cfg_out.strip().splitlines()[-1])
+    assert cfg_info == {"is_vercel": True, "cookie_secure": True, "default_dir_ok": True}, cfg_info
+
+    port = _free_port()
+    base = f"http://127.0.0.1:{port}"
+    vercel_data = tmp_dir / "vercel_e2e_data"
+    vercel_data.mkdir(parents=True, exist_ok=True)
+    log_path = tmp_dir / "vercel_server.log"
+
+    env_vercel = os.environ.copy()
+    env_vercel["VERCEL"] = "1"
+    env_vercel["JOBPILOT_DATA_DIR"] = str(vercel_data)
+    env_vercel["APP_SECRET_KEY"] = "test_vercel_secret"
+    env_vercel["CRON_SECRET"] = "vercel-e2e-cron-secret"
+    env_vercel["PYTHONUNBUFFERED"] = "1"
+    env_vercel.pop("DATABASE_URL", None)
+
+    log_file = open(log_path, "w", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", "api.index:app", "--host", "127.0.0.1", "--port", str(port)],
+        cwd=str(ROOT),
+        env=env_vercel,
+        stdout=log_file,
+        stderr=subprocess.STDOUT,
+    )
+    client = ApiClient(base)
+    try:
+        for _ in range(80):
+            if proc.poll() is not None:
+                log_file.flush()
+                raise RuntimeError(f"Vercel ASGI exited early ({proc.returncode}): {log_path.read_text(encoding='utf-8')}")
+            try:
+                st_h, body_h = client.req("GET", "/api/health?db=1")
+                if st_h == 200 and body_h.get("db") is True:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.25)
+        else:
+            log_file.flush()
+            raise RuntimeError(f"Vercel ASGI startup timeout:\n{log_path.read_text(encoding='utf-8')}")
+
+        st_bad, _ = client.req("POST", "/api/outreach/autopilot/cron", headers={"Authorization": "Bearer wrong"})
+        assert st_bad == 401, st_bad
+        st_ok, cron_body = client.req("POST", "/api/outreach/autopilot/cron", headers={"Authorization": "Bearer vercel-e2e-cron-secret"})
+        assert st_ok == 200 and cron_body.get("ok") is True, (st_ok, cron_body)
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+        log_file.close()
+
+
 def main():
     tmp_dir = Path(tempfile.mkdtemp(prefix="pinghr_clean_test_"))
     try:
         _test_unit_isolation_and_gmail_oauth(tmp_dir)
         _test_e2e_api_onboarding_and_oauth(tmp_dir)
+        _test_vercel_serverless_env(tmp_dir)
         print("ALL CLEAN-SLATE, RESUME-EXTRACTION, ISOLATION & GMAIL OAUTH TESTS PASSED!")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)

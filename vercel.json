@@ -3,13 +3,26 @@
   "installCommand": "npm --prefix frontend install",
   "buildCommand": "npm --prefix frontend run build",
   "outputDirectory": "frontend/dist",
+  "functions": {
+    "api/index.py": {
+      "maxDuration": 300,
+      "excludeFiles": "{data/**,tests/**,frontend/**,.venv/**,docs/**,*.db,resume.pdf}"
+    }
+  },
+  "schedules": {
+    "autopilot-tick": {
+      "schedule": "*/15 * * * *",
+      "path": "/api/outreach/autopilot/cron",
+      "requestMethod": "POST"
+    }
+  },
   "rewrites": [
     {
       "source": "/api/(.*)",
-      "destination": "https://pinghr.onrender.com/api/$1"
+      "destination": "/api/index.py"
     },
     {
-      "source": "/(.*)",
+      "source": "/((?!api/).*)",
       "destination": "/index.html"
     }
   ]

@@ -76,9 +76,13 @@ $env:DATABASE_URL="postgresql://user:pass@localhost:5432/jobpilot"
 $env:APP_SECRET_KEY="<fernet-key>"
 ```
 
-## Deploy Live on Render (GitHub Blueprint)
-PingHR includes a multi-stage `Dockerfile` and `render.yaml` Blueprint wired to managed PostgreSQL (with DB-backed resume storage so uploaded PDFs survive container restarts):
+## Deploy 100% on Vercel (Frontend + FastAPI Serverless)
+PingHR deploys the Vite React frontend and Python FastAPI backend (`api/index.py`) together in one Vercel project configured by [vercel.json](vercel.json):
 1. Push your latest code to GitHub (`main`).
-2. Go to [Render Dashboard](https://dashboard.render.com/) -> **New +** -> **Blueprint** -> select `AKHXI1/PingHR`.
-3. When prompted for `ADMIN_PASSWORD`, enter your desired admin password (for example `admin@123`) and click **Apply**.
-4. Once built, your live app will be available at `https://pinghr.onrender.com` (and Admin Console at `/admin`).
+2. Import `AKHXI1/PingHR` in **Vercel** and leave **Root Directory** as `.` (repo root).
+3. Add a managed serverless PostgreSQL store (such as **Neon Postgres** from **Vercel Dashboard → Storage**) so `DATABASE_URL` is injected.
+4. Add required Environment Variables in **Vercel Project Settings → Environment Variables**:
+   - `APP_SECRET_KEY`: random Fernet/passphrase for cookie & secret encryption
+   - `ADMIN_PASSWORD`: admin password for `/admin`
+   - `CRON_SECRET`: random secret (>= 16 chars) so Vercel Schedules can run `/api/outreach/autopilot/cron`
+   - `GOOGLE_CLIENT_ID` & `GOOGLE_CLIENT_SECRET` (optional for 1-click Gmail OAuth): register `https://<your-vercel-domain>/api/profile/gmail/callback` in Google Cloud Console.

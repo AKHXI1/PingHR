@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react'
 import {
   Activity, Crown, ExternalLink, FileCheck2, FilePenLine, HelpCircle, Kanban, LayoutDashboard, LogOut, Menu, MessageSquareHeart, Moon, Settings, Sun, UserCheck, X, Zap,
 } from 'lucide-react'
-import { apiFetch, wakeRenderBackend } from './api'
+import { apiFetch, wakeBackend } from './api'
 import AuthPage from './components/AuthPage'
 import AdminPage from './components/AdminPage'
 import PingHRLogo from './components/PingHRLogo'
@@ -95,7 +95,7 @@ export default function App() {
   }
 
   useEffect(() => {
-    wakeRenderBackend(35000)
+    wakeBackend(15000)
     apiFetch('/api/auth/me')
       .then((res) => {
         setUser(res.user)
@@ -274,7 +274,7 @@ export default function App() {
   const hasResend = Boolean(hasSenderAddr && profile?.keys?.resend_key_set)
   const hasDirectSmtp = Boolean(hasSenderAddr && profile?.keys?.smtp_password_set)
   const isCloudHost = typeof window !== 'undefined' && (
-    window.location.hostname.endsWith('.vercel.app') || window.location.hostname.endsWith('.onrender.com')
+    window.location.hostname.endsWith('.vercel.app')
   )
   let emailStatusLabel = 'Not configured'
   let emailDotOn = smtpReady
