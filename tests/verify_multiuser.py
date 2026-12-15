@@ -985,7 +985,11 @@ def main():
             sdb.commit()
             id_dup_sent, id_dup_sync = uj_dup_sent.id, uj_dup_sync.id
 
-            from backend.services.outreach import _decode_imap_body_snippet, _imap_batch_fetch
+            import imaplib
+            from backend.services.outreach import _decode_imap_body_snippet, _imap_batch_fetch, _quote_imap_mailbox
+
+            assert _quote_imap_mailbox("[Gmail]/Sent Mail") == '"[Gmail]/Sent Mail"'
+            assert _quote_imap_mailbox('"[Gmail]/Sent Mail"') == '"[Gmail]/Sent Mail"'
 
             qp_text = _decode_imap_body_snippet(b"Hi Acme=20Hiring Team,\r\nApplying=20for=20=\r\nPython")
             assert "Hi Acme Hiring Team" in qp_text and "Applying for Python" in qp_text, (
@@ -1003,8 +1007,8 @@ def main():
                         [
                             (b"1 (UID 301 BODY.PEEK[TEXT]<0> {24}", b"Hi Acme=20Team"),
                             b")",
-                            (b"2 (UID 302 BODY.PEEK[TEXT]<0> {24}", b"Hello Beta=20Team"),
-                            b")",
+                            (b"2 (BODY.PEEK[TEXT]<0> {24}", b"Hello Beta=20Team"),
+                            b" UID 302)",
                         ],
                     )
 
@@ -1026,6 +1030,8 @@ def main():
                 def list(self):
                     return ("OK", [b'(\\Sent) "/" "[Gmail]/Sent Mail"'])
                 def select(self, mbox, readonly=True):
+                    if not (isinstance(mbox, str) and mbox.startswith('"') and mbox.endswith('"')):
+                        raise imaplib.IMAP4.error("EXAMINE command error: BAD [b'Could not parse command']")
                     return ("OK", [b"2"])
                 def uid(self, cmd, *args):
                     if cmd == "search":
@@ -1795,6 +1801,41 @@ uvicorn backend.main:app
         assert len(fix_all_res["metric_prompts"]) >= 1, fix_all_res
         fixed_checks = fix_all_res["ats"]["checks"]
         assert not any(c.get("fix_id") in ("remove_school_marks", "trim_creative_tools", "fix_action_verbs", "tighten_page_fit") for c in fixed_checks), fixed_checks
+
+        # 7v. Email transport test_user_smtp provider field, Apps Script HTML login error handling, and SMTP port-block guidance
+        from backend.services.outreach import _https_email_request, _smtp_connect_and_login, test_user_smtp
+
+        with _mock_patch("backend.services.outreach._https_email_request", return_value={"ok": True, "email": "alice@gmail.com"}):
+            t_gb = test_user_smtp(
+                SimpleNamespace(email_provider="gmail_bridge", smtp_user="alice@gmail.com", contact_email="alice@gmail.com"),
+                {"gmail_bridge_url": "https://script.google.com/macros/s/demo/exec"},
+            )
+            assert t_gb["provider"] == "gmail_bridge" and t_gb["user"] == "alice@gmail.com", t_gb
+
+        class _FakeHtmlResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                return False
+            def read(self):
+                return b"<!doctype html><html><title>Sign in - Google Accounts</title></html>"
+
+        with _mock_patch("backend.services.outreach.urllib.request.urlopen", return_value=_FakeHtmlResp()):
+            try:
+                _https_email_request("https://script.google.com/macros/s/demo/exec", {}, payload={"action": "ping"})
+                assert False, "Expected clear RuntimeError on Apps Script HTML response"
+            except RuntimeError as html_err:
+                assert "Who has access: Anyone" in str(html_err), str(html_err)
+
+        with _mock_patch("backend.services.outreach.smtplib.SMTP_SSL", side_effect=OSError(101, "Network is unreachable")):
+            try:
+                _smtp_connect_and_login(
+                    SimpleNamespace(smtp_user="alice@gmail.com", contact_email="alice@gmail.com", smtp_host="smtp.gmail.com", smtp_port=465),
+                    {"smtp_password": "abcd efgh ijkl mnop"},
+                )
+                assert False, "Expected SMTP connection RuntimeError"
+            except RuntimeError as smtp_err:
+                assert "1-Click Connect Gmail" in str(smtp_err) and "Brevo/Resend API key" in str(smtp_err), str(smtp_err)
 
         # 8. Logout Alice & Admin -> /api/auth/me and /api/admin/me return 401
         st, _ = alice.req("POST", "/api/auth/logout")

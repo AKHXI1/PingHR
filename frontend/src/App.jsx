@@ -99,14 +99,54 @@ export default function App() {
     apiFetch('/api/auth/me')
       .then((res) => {
         setUser(res.user)
+        window.postMessage({ type: 'PINGHR_SET_USER', userId: res.user?.id ?? null }, '*')
         return loadAll()
       })
       .catch(() => setUser(null))
       .finally(() => setAuthChecked(true))
   }, [])
 
+  useEffect(() => {
+    if (typeof window === 'undefined') return
+    const params = new URLSearchParams(window.location.search)
+    const connected = params.get('gmail_connected')
+    const oauthErr = params.get('gmail_error')
+    const emailParam = params.get('email')
+    if (connected === '1' || oauthErr) {
+      if (connected === '1') {
+        notify(`Gmail connected (${emailParam || 'your Google account'})!`, 'ok')
+        loadAll().catch(() => {})
+      } else if (oauthErr) {
+        notify(oauthErr, 'err')
+      }
+      params.delete('gmail_connected')
+      params.delete('gmail_error')
+      params.delete('email')
+      const cleanQs = params.toString()
+      window.history.replaceState({}, '', window.location.pathname + (cleanQs ? `?${cleanQs}` : ''))
+    }
+
+    const onOAuthMsg = (event) => {
+      if (event.origin !== window.location.origin) return
+      const d = event.data
+      if (d && d.type === 'pinghr_gmail_oauth') {
+        if (d.ok) {
+          notify(`Gmail connected (${d.email || 'your Google account'})!`, 'ok')
+          loadAll().catch(() => {})
+        } else if (d.error) {
+          notify(d.error, 'err')
+        }
+      }
+    }
+    window.addEventListener('message', onOAuthMsg)
+    return () => window.removeEventListener('message', onOAuthMsg)
+  }, [])
+
   const autopilotRunning = Boolean(jobsData?.stats?.autopilot_running)
-  const imapReady = Boolean((profile?.apply?.smtp_user || profile?.contact_email) && profile?.keys?.smtp_password_set)
+  const imapReady = Boolean(
+    profile?.keys?.gmail_oauth_set ||
+    ((profile?.apply?.smtp_user || profile?.contact_email) && profile?.keys?.smtp_password_set)
+  )
   const appliedTotal = Number(jobsData?.stats?.applied_total ?? 0)
   const bouncedTotal = Number(jobsData?.stats?.bounced ?? 0)
   const prevAppliedRef = useRef(0)
@@ -174,16 +214,30 @@ export default function App() {
   }, [Boolean(user), imapReady, appliedTotal, bouncedTotal])
 
   async function handleAuthSuccess(authedUser) {
+    setTab('dashboard')
+    setGuideOpen(false)
+    setGuideStep(1)
+    setJobIntent({ jobId: null, statusFilter: null })
+    setFeedbackCatIntent(null)
+    setBanner(null)
+    window.postMessage({ type: 'PINGHR_SET_USER', userId: authedUser?.id ?? null }, '*')
     setUser(authedUser)
     await loadAll()
   }
 
   async function handleLogout() {
     setMobileMenuOpen(false)
+    window.postMessage({ type: 'PINGHR_CLEAR_KIT' }, '*')
     await apiFetch('/api/auth/logout', { method: 'POST' })
     seededScoresRef.current = false
     setAtsFileScore(null)
     setEditorScore(null)
+    setTab('dashboard')
+    setGuideOpen(false)
+    setGuideStep(1)
+    setJobIntent({ jobId: null, statusFilter: null })
+    setFeedbackCatIntent(null)
+    setBanner(null)
     setUser(null)
     setProfile(null)
     setJobsData({ jobs: [], stats: {}, regions: [], roles: [] })
@@ -204,6 +258,7 @@ export default function App() {
   const stats = jobsData.stats || {}
   const showOnboarding = profile && !profile.onboarding_completed
   const smtpReady = Boolean(
+    profile?.keys?.gmail_oauth_set ||
     profile?.keys?.gmail_bridge_set ||
     ((profile?.apply?.smtp_user || profile?.contact_email) && (
       profile?.keys?.smtp_password_set ||
@@ -211,6 +266,38 @@ export default function App() {
       profile?.keys?.resend_key_set
     ))
   ) || Boolean(stats.smtp_ready)
+  const emailPref = profile?.apply?.email_provider || 'auto'
+  const hasSenderAddr = Boolean(profile?.apply?.smtp_user || profile?.contact_email)
+  const hasOAuth = Boolean(profile?.keys?.gmail_oauth_set)
+  const hasBridge = Boolean(profile?.keys?.gmail_bridge_set)
+  const hasBrevo = Boolean(hasSenderAddr && profile?.keys?.brevo_key_set)
+  const hasResend = Boolean(hasSenderAddr && profile?.keys?.resend_key_set)
+  const hasDirectSmtp = Boolean(hasSenderAddr && profile?.keys?.smtp_password_set)
+  const isCloudHost = typeof window !== 'undefined' && (
+    window.location.hostname.endsWith('.vercel.app') || window.location.hostname.endsWith('.onrender.com')
+  )
+  let emailStatusLabel = 'Not configured'
+  let emailDotOn = smtpReady
+  if (emailPref === 'gmail_oauth' || (emailPref === 'auto' && hasOAuth)) {
+    emailStatusLabel = hasOAuth ? 'Gmail OAuth' : 'Connect Gmail'
+    emailDotOn = hasOAuth
+  } else if (emailPref === 'gmail_bridge' || (emailPref === 'auto' && hasBridge)) {
+    emailStatusLabel = hasBridge ? 'Gmail HTTPS' : 'Needs Script URL'
+    emailDotOn = hasBridge
+  } else if (emailPref === 'brevo' || (emailPref === 'auto' && hasBrevo)) {
+    emailStatusLabel = hasBrevo ? 'Brevo HTTPS' : 'Needs Brevo Key'
+    emailDotOn = hasBrevo
+  } else if (emailPref === 'resend' || (emailPref === 'auto' && hasResend)) {
+    emailStatusLabel = hasResend ? 'Resend HTTPS' : 'Needs Resend Key'
+    emailDotOn = hasResend
+  } else if (emailPref === 'smtp' || hasDirectSmtp) {
+    emailStatusLabel = hasDirectSmtp
+      ? (isCloudHost ? 'SMTP (Add HTTPS)' : 'Direct SMTP')
+      : 'Needs App Password'
+    emailDotOn = hasDirectSmtp && !isCloudHost
+  } else if (smtpReady) {
+    emailStatusLabel = 'Ready'
+  }
   const hasResume = Boolean((profile?.resume_text || '').trim()) || Boolean(stats.has_resume)
   const skillsCount = profile?.all_skills?.length ?? stats.skills_count ?? 0
   const isPremium = Boolean(user?.is_premium || stats.is_premium)
@@ -341,10 +428,10 @@ export default function App() {
           <div
             style={{ cursor: 'pointer' }}
             onClick={() => selectTab('settings')}
-            title="Configure SMTP in Settings & Keys"
+            title="Configure Email Delivery (Gmail Apps Script / Brevo / SMTP) in Settings & Keys"
           >
-            <span className={`dot ${smtpReady ? 'on' : 'off'}`} />
-            SMTP: {smtpReady ? 'Ready' : 'Not configured'}
+            <span className={`dot ${emailDotOn ? 'on' : 'off'}`} />
+            Email: {emailStatusLabel}
           </div>
           <div
             style={{ cursor: 'pointer' }}

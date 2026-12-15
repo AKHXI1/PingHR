@@ -64,6 +64,7 @@ def build_applicant_kit(
     has_resume = bool(profile and ((profile.resume_path and Path(profile.resume_path).exists()) or profile.resume_blob))
     apply_url = (getattr(listing, "apply_url", "") or listing.url or "").strip()
     return {
+        "user_id": getattr(user, "id", None),
         "full_name": full_name,
         "first_name": first_name,
         "last_name": last_name,
@@ -291,8 +292,8 @@ def _navigate_to_apply_form(context, page, url: str, is_linkedin: bool):
 def _is_authorized_for_job(kit: dict) -> tuple[bool, bool]:
     """Determine (work_authorized_here, requires_sponsorship_here) from ATS defaults & job location."""
     defaults = kit.get("ats_defaults") or {}
-    auth_countries = [str(c).strip().lower() for c in (defaults.get("work_authorized_countries") or ["india"]) if str(c).strip()]
-    req_spons = bool(defaults.get("requires_sponsorship", True))
+    auth_countries = [str(c).strip().lower() for c in (defaults.get("work_authorized_countries") or []) if str(c).strip()]
+    req_spons = bool(defaults.get("requires_sponsorship", False))
     jloc = (kit.get("job_location") or "").lower()
 
     if any(c in jloc for c in auth_countries):
@@ -422,13 +423,15 @@ def _fill_custom_ats_questions(page, scope, kit: dict) -> list[str]:
             ) or ""
             low = lbl.lower()
             if any(k in low for k in ("years of experience", "how many years", "total experience")):
-                exp_val = str(defaults.get("experience_years") or "1").strip()
-                inp.fill(exp_val)
-                answered.append("experience_years")
+                exp_val = str(defaults.get("experience_years") if defaults.get("experience_years") is not None else "").strip()
+                if exp_val:
+                    inp.fill(exp_val)
+                    answered.append("experience_years")
             elif any(k in low for k in ("notice period", "when can you start", "earliest start", "availability")):
-                np_val = str(defaults.get("notice_period") or "Immediate").strip()
-                inp.fill(np_val)
-                answered.append("notice_period")
+                np_val = str(defaults.get("notice_period") or "").strip()
+                if np_val:
+                    inp.fill(np_val)
+                    answered.append("notice_period")
             elif any(k in low for k in ("salary", "compensation", "ctc")) and defaults.get("expected_salary"):
                 inp.fill(str(defaults["expected_salary"]).strip())
                 answered.append("expected_salary")

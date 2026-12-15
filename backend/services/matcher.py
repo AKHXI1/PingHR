@@ -1557,17 +1557,18 @@ def score_job(job: dict, skills: list[str], titles: list[str], exclude: list[str
         return None, [], ""
     matched = [s for s in skills if skill_pattern(s).search(text)]
     skill_part = min(1.0, len(matched) / max(1, min(len(skills), 8)))
+    active_titles = [(t or "").strip().lower() for t in titles if (t or "").strip()]
     title_hits = False
-    for t in titles:
-        tl = (t or "").strip().lower()
-        if not tl:
-            continue
+    for tl in active_titles:
         if tl in title or (tl == "software engineer" and "software developer" in title) or (tl == "software developer" and "software engineer" in title):
             title_hits = True
             break
     title_part = 1.0 if title_hits else 0.0
     exp_yrs, exp_label = extract_experience(job)
-    score = 100 * (0.65 * skill_part + 0.35 * title_part)
+    if active_titles:
+        score = 100 * (0.65 * skill_part + 0.35 * title_part)
+    else:
+        score = 100 * skill_part
     if exp_yrs <= 2:
         score = min(100.0, score + 8.0)
     elif exp_yrs > max_exp:

@@ -21,17 +21,7 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
-DEFAULT_SEARCH_TITLES = [
-    "software engineer",
-    "software developer",
-    "full stack developer",
-    "backend developer",
-    "frontend developer",
-    "python developer",
-    "react developer",
-    "junior developer",
-    "intern",
-]
+DEFAULT_SEARCH_TITLES: list[str] = []
 
 DEFAULT_SEARCH_EXCLUDE = [
     "director",
@@ -64,19 +54,6 @@ DEFAULT_ENABLED_SOURCES = [
     "himalayas",
     "workingnomads",
     "hn_hiring",
-    "greenhouse",
-    "lever",
-    "ashby",
-    "smartrecruiters",
-    "workday",
-    "infopark",
-    "technopark",
-    "cyberpark",
-    "company_careers",
-    "adzuna",
-    "jsearch",
-    "jooble",
-    "linkedin",
 ]
 
 DEFAULT_ATS_BOARDS = {
@@ -95,10 +72,10 @@ DEFAULT_ATS_BOARDS = {
 }
 
 DEFAULT_ATS_DEFAULTS = {
-    "work_authorized_countries": ["India"],
-    "requires_sponsorship": True,
-    "experience_years": "1",
-    "notice_period": "Immediate",
+    "work_authorized_countries": [],
+    "requires_sponsorship": False,
+    "experience_years": "",
+    "notice_period": "",
     "willing_to_relocate": True,
     "remote_ready": True,
     "expected_salary": "",
@@ -173,7 +150,7 @@ class UserProfile(Base):
 
     enabled_sources_json = Column(Text, default=lambda: json.dumps(DEFAULT_ENABLED_SOURCES), nullable=False)
     ats_boards_json = Column(Text, default=lambda: json.dumps(DEFAULT_ATS_BOARDS), nullable=False)
-    adzuna_country = Column(String(16), default="in", nullable=False)
+    adzuna_country = Column(String(16), default="", nullable=False)
     adzuna_where = Column(String(120), default="", nullable=False)
 
     max_per_day = Column(Integer, default=25, nullable=False)
@@ -209,6 +186,7 @@ class UserSecrets(Base):
     user_id = Column(Integer, ForeignKey("users.id", ondelete="CASCADE"), primary_key=True)
     smtp_password_enc = Column(Text, default="", nullable=False)
     gmail_bridge_url_enc = Column(Text, default="", nullable=False)
+    gmail_oauth_json_enc = Column(Text, default="", nullable=False)
     brevo_api_key_enc = Column(Text, default="", nullable=False)
     resend_api_key_enc = Column(Text, default="", nullable=False)
     gemini_api_key_enc = Column(Text, default="", nullable=False)
@@ -227,6 +205,7 @@ class JobListing(Base):
     __table_args__ = (UniqueConstraint("source", "ext_id", name="uq_source_ext_id"),)
 
     id = Column(Integer, primary_key=True, index=True)
+    owner_user_id = Column(Integer, nullable=True, index=True)
     source = Column(String(50), nullable=False, index=True)
     ext_id = Column(String(255), nullable=False)
     title = Column(String(300), nullable=False)

@@ -19,6 +19,8 @@ from backend.services.outreach import (
     check_user_replies,
     follow_ups_today_count,
     get_region_schedule_info,
+    has_email_delivery_configured,
+    has_inbox_monitoring_configured,
     is_closed_job_posting,
     is_non_hr_email,
     make_job_key,
@@ -43,6 +45,7 @@ def _get_secrets_dict(secrets: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(secrets.smtp_password_enc),
+        "gmail_oauth_json": decrypt_secret(getattr(secrets, "gmail_oauth_json_enc", "")),
         "gmail_bridge_url": decrypt_secret(getattr(secrets, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(secrets, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(secrets, "resend_api_key_enc", "")),
@@ -214,7 +217,7 @@ class UserAutopilotWorker:
                 next_run_str = st.next_run
             finally:
                 db.close()
-            self.log("SLEEP", f"Sleeping {mins}m until {next_run_str} (instant IMAP reply watch active)...")
+            self.log("SLEEP", f"Sleeping {mins}m until {next_run_str} (instant reply watch active)...")
             for sec_i in range(mins * 60):
                 if self._stop_event.is_set():
                     break
@@ -226,7 +229,7 @@ class UserAutopilotWorker:
                             prof_w = wdb.query(UserProfile).filter(UserProfile.user_id == self.user_id).first()
                             sec_w = wdb.query(UserSecrets).filter(UserSecrets.user_id == self.user_id).first()
                             sd_w = _get_secrets_dict(sec_w)
-                            if prof_w and (prof_w.smtp_user or prof_w.contact_email) and sd_w.get("smtp_password"):
+                            if has_inbox_monitoring_configured(prof_w, sd_w):
                                 rep_w = check_user_replies(
                                     wdb,
                                     self.user_id,
@@ -417,14 +420,8 @@ class UserAutopilotWorker:
                 self.log("ERROR", "User profile missing.")
                 return stats
             secrets_dict = _get_secrets_dict(secrets)
-            has_imap = bool((profile.smtp_user or profile.contact_email) and secrets_dict.get("smtp_password"))
-            has_send = bool(
-                secrets_dict.get("gmail_bridge_url")
-                or (
-                    (profile.smtp_user or profile.contact_email)
-                    and (secrets_dict.get("smtp_password") or secrets_dict.get("brevo_api_key") or secrets_dict.get("resend_api_key"))
-                )
-            )
+            has_imap = has_inbox_monitoring_configured(profile, secrets_dict)
+            has_send = has_email_delivery_configured(profile, secrets_dict)
 
             # Step 1: Replies & failure/bounce detection (auto-moves failed emails to Manual Apply when needed)
             if has_imap:
@@ -440,9 +437,9 @@ class UserAutopilotWorker:
                         )
                     self.log("BOUNCE-GUARD", f"Checked {rep['checked']} inbox msgs -> {rep['new_replies']} replies, {stats['bounces']} failure/bounce(s).{rec_note}")
                 except Exception as e:
-                    self.log("BOUNCE-GUARD", f"IMAP check skipped: {e}")
+                    self.log("BOUNCE-GUARD", f"Inbox reply check skipped: {e}")
             else:
-                self.log("AUTH", "IMAP App Password not set — skipping inbox reply check.")
+                self.log("AUTH", "Connect Gmail (1-click) or add an App Password in Settings to enable inbox reply checks.")
 
             # Step 1b: Recover any remaining un-analyzed bounced jobs
             try:
@@ -894,7 +891,7 @@ class AutopilotManager:
         prof = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
         sec = db.query(UserSecrets).filter(UserSecrets.user_id == user_id).first()
         sd = _get_secrets_dict(sec)
-        if not prof or not (prof.smtp_user or prof.contact_email) or not sd.get("smtp_password"):
+        if not has_inbox_monitoring_configured(prof, sd):
             return {"ok": True, "skipped": True, "checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
         res = check_user_replies(db, user_id, prof, sd, incremental=True, refresh_only_replied=True)
         self._watch_last[user_id] = time.time()

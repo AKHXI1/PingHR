@@ -2,19 +2,19 @@
   {
     "source": "demo",
     "ext_id": "demo-1",
-    "title": "Odoo Developer",
-    "company": "Kochi ERP Solutions",
-    "location": "Kochi, Kerala, India",
-    "url": "https://example.com/jobs/odoo-developer",
-    "description": "We are looking for an Odoo Developer with strong Python, PostgreSQL, XML-RPC, JSONRPC, and custom ERP module experience. POS hardware integration is a plus. Apply at careers@kochierp.example.org.",
+    "title": "Full Stack Software Engineer",
+    "company": "Northstar Cloud Labs",
+    "location": "Remote - Worldwide",
+    "url": "https://example.com/jobs/fullstack-engineer",
+    "description": "Build and scale SaaS web applications using Python, FastAPI, React, TypeScript, PostgreSQL, and Docker. Collaborate across backend APIs and modern UI workflows.",
     "posted": "2026-11-20"
   },
   {
     "source": "demo",
     "ext_id": "demo-2",
     "title": "Python Backend Developer (FastAPI / Django)",
-    "company": "CloudScale India",
-    "location": "Remote - India",
+    "company": "CloudScale Systems",
+    "location": "Remote - Global",
     "url": "https://example.com/jobs/python-backend",
     "description": "Build REST API services using Python, FastAPI, Django, PostgreSQL, Redis, Docker, and Git. Experience with microservices and AWS preferred.",
     "posted": "2026-11-21"
@@ -22,11 +22,11 @@
   {
     "source": "demo",
     "ext_id": "demo-3",
-    "title": "Python Intern",
-    "company": "StartupXYZ",
-    "location": "Bangalore, India",
-    "url": "https://example.com/jobs/intern",
-    "description": "Unpaid Python internship for students.",
+    "title": "Junior Software Developer",
+    "company": "BrightPath Tech",
+    "location": "Austin, TX / Remote",
+    "url": "https://example.com/jobs/junior-developer",
+    "description": "Entry-level software engineering role working with Python, JavaScript, SQL, Git, and automated testing.",
     "posted": "2026-11-22"
   },
   {

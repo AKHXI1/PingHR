@@ -74,6 +74,7 @@ export default function AuthPage({ onAuthSuccess, light = false, onToggleTheme }
                   className="input"
                   type="text"
                   required
+                  autoComplete="name"
                   placeholder="Alex Rivera"
                   value={fullName}
                   onChange={(e) => setFullName(e.target.value)}
@@ -87,6 +88,7 @@ export default function AuthPage({ onAuthSuccess, light = false, onToggleTheme }
                 className="input"
                 type="email"
                 required
+                autoComplete="email"
                 placeholder="you@example.com"
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
@@ -99,6 +101,7 @@ export default function AuthPage({ onAuthSuccess, light = false, onToggleTheme }
                 className="input"
                 type="password"
                 required
+                autoComplete={mode === 'register' ? 'new-password' : 'current-password'}
                 minLength={mode === 'register' ? 6 : 1}
                 placeholder={mode === 'register' ? 'At least 6 characters' : 'Your password'}
                 value={password}

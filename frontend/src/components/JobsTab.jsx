@@ -1022,16 +1022,16 @@ export default function JobsTab({
                   <button
                     type="button"
                     className="btn sm"
-                    onClick={() => copyField('Extension Path', String.raw`d:\self made projects\job seeker\chrome_extension`)}
+                    onClick={() => copyField('Extensions URL', 'chrome://extensions')}
                   >
-                    <Copy size={12} /> Copy Folder Path
+                    <Copy size={12} /> Copy chrome://extensions
                   </button>
                 </div>
               </div>
               <div style={{ fontSize: '0.82rem', color: 'var(--muted)', display: 'grid', gap: 4 }}>
                 <div>Why: Opening links uses your active Chrome logins (LinkedIn, Workday, Google), while this extension adds the floating <strong>⚡ PingHR Auto-Fill</strong> helper &amp; attaches your Resume PDF directly inside those tabs.</div>
-                <div><strong>1.</strong> Open <code style={{ color: 'var(--text)' }}>chrome://extensions</code> in this Chrome window and switch on <strong>Developer mode</strong> (top-right).</div>
-                <div><strong>2.</strong> Click <strong>Load unpacked</strong> → choose <code style={{ color: 'var(--text)' }}>d:\self made projects\job seeker\chrome_extension</code> (or unzip the downloaded ZIP).</div>
+                <div><strong>1.</strong> Download and unzip the extension folder, then open <code style={{ color: 'var(--text)' }}>chrome://extensions</code> and switch on <strong>Developer mode</strong> (top-right).</div>
+                <div><strong>2.</strong> Click <strong>Load unpacked</strong> → choose the extracted <code style={{ color: 'var(--text)' }}>pinghr_chrome_extension</code> folder.</div>
                 <div><strong>3.</strong> Refresh this PingHR page once — badge changes to <strong>Running Chrome Connected ✓</strong>. Then click <strong>Open Application Page ↗</strong> on any job!</div>
               </div>
             </div>

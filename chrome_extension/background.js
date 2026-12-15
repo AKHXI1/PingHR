@@ -1,7 +1,7 @@
 const DEFAULT_ORIGIN = 'http://127.0.0.1:8765';
 
 async function getStored() {
-  return chrome.storage.local.get(['pinghrOrigin', 'pinghrKit', 'pinghrStagedAt']);
+  return chrome.storage.local.get(['pinghrOrigin', 'pinghrKit', 'pinghrStagedAt', 'pinghrUserId']);
 }
 
 async function fetchActiveKit(origin) {
@@ -10,6 +10,10 @@ async function fetchActiveKit(origin) {
     method: 'GET',
     credentials: 'include',
   });
+  if (resp.status === 401 || resp.status === 403) {
+    await chrome.storage.local.remove(['pinghrKit', 'pinghrStagedAt', 'pinghrUserId']);
+    throw new Error(`PingHR auth/status ${resp.status} — make sure PingHR is open and signed in at ${base}`);
+  }
   if (!resp.ok) {
     throw new Error(`PingHR auth/status ${resp.status} — make sure PingHR is open and signed in at ${base}`);
   }
@@ -18,6 +22,7 @@ async function fetchActiveKit(origin) {
     await chrome.storage.local.set({
       pinghrOrigin: base,
       pinghrKit: data.kit,
+      pinghrUserId: data.kit.user_id ?? null,
       pinghrStagedAt: Date.now(),
     });
   }
@@ -91,10 +96,28 @@ async function importUrlToPingHR(origin, payload) {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   (async () => {
     try {
+      if (msg.type === 'PINGHR_CLEAR_KIT') {
+        await chrome.storage.local.remove(['pinghrKit', 'pinghrStagedAt', 'pinghrUserId']);
+        sendResponse({ ok: true });
+        return;
+      }
+      if (msg.type === 'PINGHR_SET_USER') {
+        const st = await getStored();
+        const nextUid = msg.userId ?? null;
+        const nextOrigin = (msg.origin || st.pinghrOrigin || DEFAULT_ORIGIN).replace(/\/+$/, '');
+        if (st.pinghrUserId !== nextUid || st.pinghrOrigin !== nextOrigin) {
+          await chrome.storage.local.remove(['pinghrKit', 'pinghrStagedAt']);
+        }
+        await chrome.storage.local.set({ pinghrOrigin: nextOrigin, pinghrUserId: nextUid });
+        sendResponse({ ok: true });
+        return;
+      }
       if (msg.type === 'PINGHR_STORE_KIT') {
+        const st = await getStored();
         await chrome.storage.local.set({
           pinghrOrigin: (msg.origin || DEFAULT_ORIGIN).replace(/\/+$/, ''),
           pinghrKit: msg.kit,
+          pinghrUserId: msg.kit?.user_id ?? st.pinghrUserId ?? null,
           pinghrStagedAt: Date.now(),
         });
         sendResponse({ ok: true });
@@ -102,7 +125,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       if (msg.type === 'PINGHR_GET_KIT') {
         const st = await getStored();
-        if (st.pinghrKit && Date.now() - (st.pinghrStagedAt || 0) < 120000) {
+        const sameUser = st.pinghrUserId == null || !st.pinghrKit || st.pinghrKit.user_id === st.pinghrUserId;
+        if (sameUser && st.pinghrKit && Date.now() - (st.pinghrStagedAt || 0) < 120000) {
           sendResponse({ ok: true, kit: st.pinghrKit, origin: st.pinghrOrigin || DEFAULT_ORIGIN, stagedAt: st.pinghrStagedAt || 0 });
           return;
         }
@@ -110,7 +134,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           const fresh = await fetchActiveKit(st.pinghrOrigin || DEFAULT_ORIGIN);
           sendResponse({ ok: true, kit: fresh.kit, origin: st.pinghrOrigin || DEFAULT_ORIGIN, stagedAt: Date.now() });
         } catch {
-          sendResponse({ ok: Boolean(st.pinghrKit), kit: st.pinghrKit || null, origin: st.pinghrOrigin || DEFAULT_ORIGIN, stagedAt: st.pinghrStagedAt || 0 });
+          const safeKit = sameUser ? (st.pinghrKit || null) : null;
+          sendResponse({ ok: Boolean(safeKit), kit: safeKit, origin: st.pinghrOrigin || DEFAULT_ORIGIN, stagedAt: safeKit ? (st.pinghrStagedAt || 0) : 0 });
         }
         return;
       }

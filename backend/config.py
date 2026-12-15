@@ -81,3 +81,18 @@ FRONTEND_ORIGINS = [
     ).split(",")
     if o.strip()
 ]
+
+GOOGLE_CLIENT_ID = os.environ.get("GOOGLE_CLIENT_ID", "").strip()
+GOOGLE_CLIENT_SECRET = os.environ.get("GOOGLE_CLIENT_SECRET", "").strip()
+GOOGLE_OAUTH_REDIRECT_URI = os.environ.get("GOOGLE_OAUTH_REDIRECT_URI", "").strip()
+GOOGLE_OAUTH_SCOPES = (
+    "openid",
+    "https://www.googleapis.com/auth/userinfo.email",
+    "https://www.googleapis.com/auth/gmail.send",
+    "https://www.googleapis.com/auth/gmail.readonly",
+)
+
+
+def is_google_oauth_configured() -> bool:
+    """Return True when server-side Google OAuth client credentials are present."""
+    return bool(GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET)

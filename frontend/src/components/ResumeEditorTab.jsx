@@ -1059,7 +1059,7 @@ export default function ResumeEditorTab({
                     className="input"
                     value={p.phone || ''}
                     onChange={(e) => updateDraft((c) => ({ ...c, personal: { ...c.personal, phone: e.target.value } }))}
-                    placeholder="+91 98765 43210"
+                    placeholder="+1 (555) 010-2030"
                   />
                 </div>
               </div>
@@ -1069,7 +1069,7 @@ export default function ResumeEditorTab({
                   className="input"
                   value={p.location || ''}
                   onChange={(e) => updateDraft((c) => ({ ...c, personal: { ...c.personal, location: e.target.value } }))}
-                  placeholder="Kochi, India (Open to Remote)"
+                  placeholder="City, Country (or Remote)"
                 />
               </div>
               <div className="field" style={{ marginBottom: 0 }}>
@@ -1259,7 +1259,7 @@ export default function ResumeEditorTab({
                     />
                     <input
                       className="input"
-                      placeholder="Location (e.g. Remote / Bengaluru)"
+                      placeholder="Location (e.g. Remote / City)"
                       value={exp.location || ''}
                       onChange={(e) =>
                         updateDraft((c) => {

@@ -124,6 +124,7 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "gmail_oauth_json": decrypt_secret(getattr(sec, "gmail_oauth_json_enc", "")),
         "gmail_bridge_url": decrypt_secret(getattr(sec, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
@@ -498,7 +499,8 @@ def list_jobs(current_user: User = Depends(get_current_user), db: Session = Depe
         "ai_mode": ai_mode,
         "smtp_ready": bool(
             sec and (
-                getattr(sec, "gmail_bridge_url_enc", "")
+                getattr(sec, "gmail_oauth_json_enc", "")
+                or getattr(sec, "gmail_bridge_url_enc", "")
                 or (
                     prof and (prof.smtp_user or prof.contact_email) and (
                         sec.smtp_password_enc

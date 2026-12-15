@@ -91,13 +91,15 @@ def init_db():
                 )
     if "job_listings" in inspector.get_table_names():
         lcols = {c["name"] for c in inspector.get_columns("job_listings")}
-        if "apply_url" not in lcols:
-            with engine.begin() as conn:
+        with engine.begin() as conn:
+            if "apply_url" not in lcols:
                 conn.execute(text("ALTER TABLE job_listings ADD COLUMN apply_url TEXT NOT NULL DEFAULT ''"))
+            if "owner_user_id" not in lcols:
+                conn.execute(text("ALTER TABLE job_listings ADD COLUMN owner_user_id INTEGER NULL"))
     if "user_secrets" in inspector.get_table_names():
         scols = {c["name"] for c in inspector.get_columns("user_secrets")}
         with engine.begin() as conn:
-            for col in ("jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc", "resend_api_key_enc", "gmail_bridge_url_enc"):
+            for col in ("jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc", "resend_api_key_enc", "gmail_bridge_url_enc", "gmail_oauth_json_enc"):
                 if col not in scols:
                     conn.execute(text(f"ALTER TABLE user_secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))
     if "users" in inspector.get_table_names():

@@ -131,10 +131,12 @@
       return { key: 'location', val: kit.location || '' };
     }
     if (/\b(years? of experience|experience \(years\)|total experience|how many years)\b/i.test(hint)) {
-      return { key: 'experience_years', val: String(defs.experience_years || '1') };
+      const expStr = defs.experience_years == null ? '' : String(defs.experience_years).trim();
+      return expStr ? { key: 'experience_years', val: expStr } : null;
     }
     if (/\b(notice period|how soon|availability|available to start|joining time)\b/i.test(hint)) {
-      return { key: 'notice_period', val: String(defs.notice_period || 'Immediate') };
+      const npStr = String(defs.notice_period || '').trim();
+      return npStr ? { key: 'notice_period', val: npStr } : null;
     }
     if (/\b(salary|ctc|compensation|expected pay)\b/i.test(hint) && defs.expected_salary) {
       return { key: 'expected_salary', val: String(defs.expected_salary) };
@@ -162,8 +164,9 @@
     };
 
     if (/\b(country)\b/i.test(hint)) {
-      const c = ((Array.isArray(defs.work_authorized_countries) && defs.work_authorized_countries[0]) || 'India')
-        .replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const firstCountry = Array.isArray(defs.work_authorized_countries) ? String(defs.work_authorized_countries[0] || '').trim() : '';
+      if (!firstCountry) return '';
+      const c = firstCountry.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return pickOption([new RegExp(`^${c}$`, 'i'), new RegExp(`\\b${c}\\b`, 'i')]) ? 'country' : '';
     }
     if (/\b(authorized|eligible to work|right to work|legally authorized)\b/i.test(hint)) {

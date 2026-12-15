@@ -1929,6 +1929,353 @@ def draft_to_plain_text(draft: dict) -> str:
     return "\n".join(out).strip() + "\n"
 
 
+_GITHUB_USER_URL_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?github\.com/([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)(?:(/[^\s),?#]+))?(?=[?\s),#]|$)",
+    re.I,
+)
+_GITHUB_RESERVED_SEGMENTS = {
+    "topics", "explore", "orgs", "features", "about", "settings", "marketplace",
+    "sponsors", "pulls", "issues", "notifications", "login", "signup", "join",
+    "collections", "events", "trending", "apps", "search", "enterprise", "pricing",
+}
+_LOCATION_HINT_RE = re.compile(
+    r"\b(?:remote|hybrid|india|usa|united states|u\.s\.|uk|united kingdom|canada|germany|"
+    r"netherlands|france|spain|ireland|australia|singapore|uae|dubai|abu dhabi|japan|"
+    r"new york|san francisco|seattle|austin|boston|chicago|los angeles|london|manchester|"
+    r"toronto|vancouver|berlin|munich|amsterdam|sydney|melbourne|bengaluru|bangalore|"
+    r"hyderabad|mumbai|pune|chennai|delhi|ncr|noida|gurgaon|gurugram|kolkata|kochi|trivandrum)\b",
+    re.I,
+)
+_CITY_REGION_RE = re.compile(r"^[A-Za-z .'-]{2,32},\s*[A-Za-z .'-]{2,32}(?:\s+\d{4,6})?$")
+_EXP_EXPLICIT_YEARS_RE = re.compile(
+    r"\b(\d{1,2}(?:\.\d+)?)\+?\s*(?:years?|yrs?)\s+(?:of\s+)?(?:[\w/&+-]+\s+){0,3}experience\b",
+    re.I,
+)
+_MONTH_MAP = {
+    "jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3,
+    "apr": 4, "april": 4, "may": 5, "jun": 6, "june": 6,
+    "jul": 7, "july": 7, "aug": 8, "august": 8, "sep": 9, "sept": 9, "september": 9,
+    "oct": 10, "october": 10, "nov": 11, "november": 11, "dec": 12, "december": 12,
+}
+_YEAR_TOKEN_RE = re.compile(
+    r"(?:(jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|june?|july?|aug(?:ust)?|"
+    r"sep(?:t|tember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\s*[,.'-]?\s*)?"
+    r"(19[89]\d|20[0-4]\d)\b",
+    re.I,
+)
+_SECTION_BREAK_RE = re.compile(
+    r"^(?:summary|profile|objective|about(?:\s+me)?|experience|work\s+experience|"
+    r"professional\s+experience|employment|education|skills|technical\s+skills|"
+    r"projects|certifications|achievements|publications|awards|languages)\s*:?$",
+    re.I,
+)
+_SKILL_ROLE_SIGNALS: tuple[tuple[str, set[str], set[str]], ...] = (
+    ("Full Stack Developer", {"react", "next.js", "vue", "angular"}, {"node.js", "django", "fastapi", "flask", "spring boot", "express", "postgresql", "mongodb"}),
+    ("Python Developer", {"python"}, {"django", "fastapi", "flask", "sqlalchemy", "celery"}),
+    ("Frontend Developer", {"react", "vue", "angular", "next.js", "typescript", "tailwind css"}, set()),
+    ("Backend Engineer", {"node.js", "go", "golang", "java", "spring boot", "fastapi", "django", "c#", ".net", "rust"}, set()),
+    ("Machine Learning Engineer", {"pytorch", "tensorflow", "scikit-learn", "langchain", "llm", "machine learning"}, set()),
+    ("Data Analyst", {"sql", "pandas", "power bi", "tableau", "excel"}, set()),
+    ("DevOps Engineer", {"docker", "kubernetes", "terraform", "aws", "gcp", "azure", "ci/cd"}, set()),
+    ("Mobile Developer", {"flutter", "react native", "swift", "kotlin", "android", "ios"}, set()),
+)
+_SENIORITY_PREFIX_RE = re.compile(r"^(?:senior|sr\.?|lead|principal|staff|junior|jr\.?|associate)\s+", re.I)
+
+
+def _extract_header_meta_from_plain(plain_text: str) -> dict:
+    """Extract candidate personal metadata from the top header block of plain resume text."""
+    lines = [ln.strip() for ln in (plain_text or "").splitlines() if ln.strip()]
+    header_lines: list[str] = []
+    for idx, ln in enumerate(lines[:18]):
+        cleaned_hdr = ln.strip(" :-|_•")
+        if idx >= 1 and _SECTION_BREAK_RE.fullmatch(cleaned_hdr):
+            break
+        header_lines.append(ln)
+
+    header_blob = "\n".join(header_lines)
+    top_blob = "\n".join(lines[:35])
+
+    email = ""
+    em = re.search(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}", top_blob)
+    if em:
+        email = em.group(0).strip()
+
+    phone = ""
+    for ln in header_lines:
+        clean_ln = _LINK_RE.sub(" ", ln)
+        pm = _PHONE_RE.search(clean_ln)
+        if pm:
+            cand = pm.group(0).strip()
+            if len(re.sub(r"\D", "", cand)) >= 7:
+                phone = cand
+                break
+
+    links: list[str] = []
+    seen_links: set[str] = set()
+    for raw_url in _LINK_RE.findall(top_blob):
+        _add_unique_link(links, seen_links, raw_url)
+
+    full_name = ""
+    for ln in header_lines[:6]:
+        if (
+            "@" not in ln
+            and "|" not in ln
+            and "•" not in ln
+            and not _LINK_RE.search(ln)
+            and not re.search(r"\d{4,}", ln)
+            and 1 <= len(ln.split()) <= 5
+            and ln.lower() not in ("resume", "curriculum vitae", "cv")
+        ):
+            full_name = ln
+            break
+
+    headline = ""
+    location = ""
+    for ln in header_lines:
+        if ln == full_name:
+            continue
+        is_contact_line = ("@" in ln) or ("|" in ln) or ("•" in ln) or bool(_PHONE_RE.search(ln)) or bool(_LINK_RE.search(ln))
+        if is_contact_line:
+            segs = [s.strip() for s in re.split(r"\s*[|•]\s*", ln) if s.strip()]
+            for seg in segs:
+                if (
+                    "@" in seg
+                    or _LINK_RE.search(seg)
+                    or _PHONE_RE.search(seg)
+                    or re.search(r"\d{5,}", seg)
+                    or seg.lower() in ("email", "phone", "mobile", "linkedin", "github", "gitlab", "portfolio", "website", "link")
+                ):
+                    continue
+                if not headline and _ROLE_HINT_RE.search(seg) and len(seg) <= 90:
+                    headline = seg
+                    continue
+                if not location and 1 <= len(seg.split()) <= 6 and not _ROLE_HINT_RE.search(seg):
+                    if _CITY_REGION_RE.fullmatch(seg) or _LOCATION_HINT_RE.search(seg) or len(seg.split()) <= 3:
+                        location = seg
+        else:
+            if not headline and _ROLE_HINT_RE.search(ln) and len(ln) <= 100:
+                headline = ln
+            elif not location and len(ln) <= 70 and not _ROLE_HINT_RE.search(ln) and (
+                _CITY_REGION_RE.fullmatch(ln) or _LOCATION_HINT_RE.search(ln)
+            ):
+                location = ln
+
+    return {
+        "full_name": full_name,
+        "headline": headline,
+        "email": email,
+        "phone": phone,
+        "location": location,
+        "links": links,
+    }
+
+
+def _extract_github_username_from_resume(links: list[str], plain_text: str) -> str:
+    """Extract a clean GitHub username only from explicit GitHub profile/repo links in the resume."""
+    profile_hits: list[str] = []
+    repo_hits: list[str] = []
+    scan_sources = list(links or []) + _LINK_RE.findall(plain_text or "")
+    for item in scan_sources:
+        m = _GITHUB_USER_URL_RE.search(item or "")
+        if not m:
+            continue
+        user = m.group(1).strip()
+        if user.lower() in _GITHUB_RESERVED_SEGMENTS:
+            continue
+        if m.group(2):
+            repo_hits.append(user)
+        else:
+            profile_hits.append(user)
+
+    if profile_hits:
+        return profile_hits[0]
+    unique_repo_owners = list(dict.fromkeys(repo_hits))
+    if len(unique_repo_owners) == 1:
+        return unique_repo_owners[0]
+    m_lbl = re.search(r"\bgithub\s*(?:username|handle|:)\s*@?([A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?)\b", plain_text or "", re.I)
+    if m_lbl and m_lbl.group(1).lower() not in _GITHUB_RESERVED_SEGMENTS:
+        return m_lbl.group(1)
+    return ""
+
+
+def _parse_month_year_token(text: str, is_end: bool = False) -> int | None:
+    """Convert a date string into total months since year 0 for duration estimation."""
+    from datetime import datetime
+
+    raw = (text or "").strip().lower()
+    if not raw:
+        return None
+    if is_end and any(k in raw for k in ("present", "current", "now", "till", "ongoing", "today")):
+        now = datetime.utcnow()
+        return now.year * 12 + now.month
+    matches = list(_YEAR_TOKEN_RE.finditer(raw))
+    if not matches:
+        return None
+    m = matches[-1] if is_end else matches[0]
+    mon_tok = (m.group(1) or "").lower()
+    yr = int(m.group(2))
+    mon = _MONTH_MAP.get(mon_tok, 6 if is_end else 1)
+    return yr * 12 + mon
+
+
+def _estimate_experience_years(draft: dict, plain_text: str) -> str:
+    """Estimate total professional experience in years as a clean numeric string."""
+    explicit_vals = [float(m.group(1)) for m in _EXP_EXPLICIT_YEARS_RE.finditer(plain_text or "")]
+    best_explicit = max(explicit_vals) if explicit_vals else 0.0
+
+    intervals: list[tuple[int, int]] = []
+    for exp in draft.get("experience") or []:
+        s_m = _parse_month_year_token(exp.get("start", ""), is_end=False)
+        e_m = _parse_month_year_token(exp.get("end", ""), is_end=True)
+        if s_m and e_m and e_m >= s_m:
+            intervals.append((s_m, max(s_m + 1, e_m)))
+
+    total_months = 0
+    if intervals:
+        intervals.sort()
+        cur_s, cur_e = intervals[0]
+        for s_m, e_m in intervals[1:]:
+            if s_m <= cur_e:
+                cur_e = max(cur_e, e_m)
+            else:
+                total_months += (cur_e - cur_s)
+                cur_s, cur_e = s_m, e_m
+        total_months += (cur_e - cur_s)
+
+    computed_years = total_months / 12.0 if total_months else 0.0
+    best = max(best_explicit, computed_years)
+    if best >= 0.75:
+        return str(max(1, int(round(best))))
+    if intervals or re.search(r"\b(?:intern|internship|trainee|fresher|entry[- ]level|graduate)\b", plain_text or "", re.I):
+        return "0"
+    return ""
+
+
+def _infer_suggested_titles(headline: str, draft: dict, skills: list[str]) -> list[str]:
+    """Infer up to 5 clean target job role titles from headline, experience history, and skills."""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(cand: str) -> None:
+        clean = re.sub(r"\s*\([^)]*\)\s*", " ", cand or "").strip(" |-/•·,")
+        clean = re.sub(r"\s+", " ", clean)
+        if not clean or len(clean) < 3 or len(clean) > 48:
+            return
+        if not _ROLE_HINT_RE.search(clean):
+            return
+        key = clean.lower()
+        if key not in seen:
+            seen.add(key)
+            out.append(clean)
+
+    if headline:
+        for seg in re.split(r"\s*[|/•·—]\s*", headline):
+            _add(seg)
+            base = _SENIORITY_PREFIX_RE.sub("", seg).strip()
+            if base and base.lower() != seg.strip().lower():
+                _add(base)
+
+    for exp in (draft.get("experience") or [])[:3]:
+        role = (exp.get("role") or "").strip()
+        if role:
+            _add(role)
+            base = _SENIORITY_PREFIX_RE.sub("", role).strip()
+            if base and base.lower() != role.lower():
+                _add(base)
+
+    if len(out) < 3 and skills:
+        skill_set = {s.strip().lower() for s in skills if s.strip()}
+        for title, primary, secondary in _SKILL_ROLE_SIGNALS:
+            has_primary = bool(skill_set & primary)
+            has_secondary = True if not secondary else bool(skill_set & secondary)
+            if has_primary and has_secondary:
+                _add(title)
+            if len(out) >= 5:
+                break
+
+    return out[:5]
+
+
+def extract_profile_fields_from_resume(
+    profile: UserProfile | None,
+    raw_bytes: bytes,
+    filename: str,
+    resume_text: str,
+) -> dict:
+    """Parse an uploaded resume and extract clean personal fields, skills, experience, and target roles."""
+    from backend.services.matcher import find_skills
+
+    is_tex = (filename or "").lower().endswith(".tex")
+    raw_source = raw_bytes.decode("utf-8", errors="replace") if (is_tex and raw_bytes) else (resume_text or "")
+    plain_text = latex_to_plain_text(raw_source) if is_tex else (resume_text or "")
+
+    header_cand = _extract_header_meta_from_plain(plain_text)
+    temp_profile = UserProfile(
+        user_id=getattr(profile, "user_id", 0) or 0,
+        full_name=header_cand["full_name"] or (getattr(profile, "full_name", "") or ""),
+        headline=header_cand["headline"] or (getattr(profile, "headline", "") or ""),
+        contact_email=header_cand["email"] or (getattr(profile, "contact_email", "") or ""),
+        phone=header_cand["phone"] or (getattr(profile, "phone", "") or ""),
+        location=header_cand["location"] or (getattr(profile, "location", "") or ""),
+        links_json=json.dumps(header_cand["links"]) if header_cand["links"] else (getattr(profile, "links_json", "[]") or "[]"),
+        github_user=getattr(profile, "github_user", "") or "",
+        github_cache_json=getattr(profile, "github_cache_json", "{}") or "{}",
+        custom_skills_json=getattr(profile, "custom_skills_json", "[]") or "[]",
+        resume_skills_json=getattr(profile, "resume_skills_json", "[]") or "[]",
+        resume_filename=filename or (getattr(profile, "resume_filename", "") or ""),
+        resume_text=raw_source if is_tex else plain_text,
+    )
+
+    draft = parse_latex_to_draft(raw_source, temp_profile) if is_tex else parse_resume_to_draft(temp_profile)
+    personal = draft.get("personal") or {}
+
+    full_name = (personal.get("full_name") or header_cand["full_name"] or "").strip()
+    contact_email = (personal.get("email") or header_cand["email"] or "").strip()
+    phone = (personal.get("phone") or header_cand["phone"] or "").strip()
+    location = (personal.get("location") or header_cand["location"] or "").strip()
+    headline = (personal.get("headline") or header_cand["headline"] or "").strip()
+    if not headline:
+        for exp in draft.get("experience") or []:
+            role = (exp.get("role") or "").strip()
+            if role:
+                headline = role
+                break
+
+    merged_links: list[str] = []
+    seen_links: set[str] = set()
+    for link in (personal.get("links") or []) + header_cand["links"]:
+        _add_unique_link(merged_links, seen_links, link)
+
+    github_user = _extract_github_username_from_resume(merged_links, plain_text)
+    skills = list(dict.fromkeys(find_skills(plain_text)))
+    if not skills:
+        for grp in draft.get("skills") or []:
+            for item in grp.get("items") or []:
+                if item and item not in skills:
+                    skills.append(item)
+
+    experience_years = _estimate_experience_years(draft, plain_text)
+    suggested_titles = _infer_suggested_titles(headline, draft, skills)
+    suggested_locations = [location] if location else []
+    summary = (draft.get("summary") or "").strip()
+
+    return {
+        "full_name": full_name,
+        "headline": headline,
+        "contact_email": contact_email,
+        "phone": phone,
+        "location": location,
+        "github_user": github_user,
+        "links": merged_links,
+        "summary": summary,
+        "skills": skills,
+        "experience_years": experience_years,
+        "suggested_titles": suggested_titles,
+        "suggested_locations": suggested_locations,
+        "draft": draft,
+    }
+
+
 # ---------------------------------------------------------------------------
 # Pure-Python ATS-Friendly PDF 1.4 Writer (zero C/native dependencies)
 # ---------------------------------------------------------------------------

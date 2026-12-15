@@ -20,6 +20,7 @@ export default function DashboardTab({
   const [busy, setBusy] = useState('')
 
   const smtpReady = Boolean(
+    profile?.keys?.gmail_oauth_set ||
     profile?.keys?.gmail_bridge_set ||
     ((profile?.apply?.smtp_user || profile?.contact_email) && (
       profile?.keys?.smtp_password_set ||
@@ -27,6 +28,19 @@ export default function DashboardTab({
       profile?.keys?.resend_key_set
     )) ||
     stats?.smtp_ready
+  )
+  const isCloudHost = typeof window !== 'undefined' && (
+    window.location.hostname.endsWith('.vercel.app') || window.location.hostname.endsWith('.onrender.com')
+  )
+  const hasHttpsEmail = Boolean(
+    profile?.keys?.gmail_oauth_set ||
+    profile?.keys?.gmail_bridge_set ||
+    ((profile?.apply?.smtp_user || profile?.contact_email) && (
+      profile?.keys?.brevo_key_set || profile?.keys?.resend_key_set
+    ))
+  )
+  const smtpOnlyOnCloud = Boolean(
+    isCloudHost && smtpReady && (!hasHttpsEmail || profile?.apply?.email_provider === 'smtp')
   )
   const hasResume = Boolean((profile?.resume_text || '').trim()) || Boolean(stats?.has_resume)
   const hasGithub = Boolean((profile?.github?.projects || []).length > 0)
@@ -52,11 +66,13 @@ export default function DashboardTab({
     },
     {
       id: 'smtp',
-      done: smtpReady,
+      done: smtpReady && !smtpOnlyOnCloud,
       label: 'Connect Email for Auto Apply',
-      detail: smtpReady ? 'Ready to send & check replies' : 'Needed for 1-click email & Autopilot sending',
-      actionLabel: smtpReady ? 'Settings' : 'Configure Email (Step 3)',
-      onClick: () => (smtpReady || !onOpenSetupGuide ? onNavigateTab('settings') : onOpenSetupGuide(3)),
+      detail: smtpOnlyOnCloud
+        ? 'Direct SMTP is blocked on Render Free — connect Gmail (1-click) or add Brevo for HTTPS'
+        : (smtpReady ? 'Ready to send & check replies' : 'Needed for 1-click email & Autopilot sending'),
+      actionLabel: (smtpReady && !smtpOnlyOnCloud) ? 'Settings' : 'Configure Email (Step 3)',
+      onClick: () => ((smtpReady && !smtpOnlyOnCloud) || !onOpenSetupGuide ? onNavigateTab('settings') : onOpenSetupGuide(3)),
     },
     {
       id: 'ai',

@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react'
-import { Copy, ExternalLink, HelpCircle, KeyRound, MailCheck, Save, Sliders, Sparkles } from 'lucide-react'
+import { CheckCircle2, Copy, ExternalLink, HelpCircle, KeyRound, Mail, MailCheck, Save, Sliders, Sparkles } from 'lucide-react'
 import { apiFetch } from '../api'
+import { disconnectGmailOAuth, launchGmailOAuth } from '../gmailOAuth'
 import { APPS_SCRIPT_SNIPPET } from '../setupGuides'
 
 export default function SettingsTab({ profile, isPremium = false, onRequestPremium, onReloadProfile, onReloadJobs, onNotify }) {
@@ -110,10 +111,47 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
     }
   }
 
+  function resolveEffectiveEmailProvider() {
+    const nextProvider = (
+      emailProvider === 'smtp' &&
+      (gmailBridgeUrl.trim() || brevoKey.trim() || resendKey.trim()) &&
+      !smtpPassword.trim()
+    ) ? 'auto' : emailProvider
+    if (nextProvider !== emailProvider) {
+      setEmailProvider(nextProvider)
+    }
+    return nextProvider
+  }
+
+  async function syncEmailApplySettings(effectiveProvider = resolveEffectiveEmailProvider()) {
+    const curApply = profile?.apply || {}
+    const needsApplySync = (
+      effectiveProvider !== (curApply.email_provider || 'auto') ||
+      smtpUser !== (curApply.smtp_user || '') ||
+      (showAdvanced && (
+        smtpHost !== (curApply.smtp_host || 'smtp.gmail.com') ||
+        Number(smtpPort) !== Number(curApply.smtp_port ?? 465)
+      ))
+    )
+    if (!needsApplySync) return false
+    await apiFetch('/api/profile', {
+      method: 'PUT',
+      body: {
+        apply: {
+          email_provider: effectiveProvider,
+          smtp_user: smtpUser,
+          ...(showAdvanced ? { smtp_host: smtpHost, smtp_port: Number(smtpPort) } : {}),
+        },
+      },
+    })
+    return true
+  }
+
   async function saveSecrets(e) {
     e.preventDefault()
     setBusy('secrets')
     try {
+      await syncEmailApplySettings()
       await apiFetch('/api/profile/secrets', {
         method: 'PUT',
         body: {
@@ -151,8 +189,59 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
   async function testSmtp() {
     setBusy('test-smtp')
     try {
+      const syncedApply = await syncEmailApplySettings()
+      const hasPendingEmailKey = Boolean(
+        smtpPassword.trim() || gmailBridgeUrl.trim() || brevoKey.trim() || resendKey.trim()
+      )
+      if (hasPendingEmailKey) {
+        await apiFetch('/api/profile/secrets', {
+          method: 'PUT',
+          body: {
+            smtp_password: smtpPassword || null,
+            gmail_bridge_url: gmailBridgeUrl || null,
+            brevo_key: brevoKey || null,
+            resend_key: resendKey || null,
+          },
+        })
+        setSmtpPassword('')
+        setGmailBridgeUrl('')
+        setBrevoKey('')
+        setResendKey('')
+      }
       const res = await apiFetch('/api/profile/test-smtp', { method: 'POST' })
-      onNotify(`SMTP verified for ${res.user} (${res.host}).`, 'ok')
+      if (syncedApply || hasPendingEmailKey) {
+        await Promise.all([onReloadProfile(), onReloadJobs()])
+      }
+      onNotify(`Email connection verified via ${res.host} (${res.user}).`, 'ok')
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleConnectGmail() {
+    setBusy('gmail-oauth')
+    try {
+      const res = await launchGmailOAuth()
+      if (res?.redirected) return
+      await Promise.all([onReloadProfile(), onReloadJobs()])
+      if (res?.ok) {
+        onNotify(`Gmail connected (${res.email || 'your Google account'})!`, 'ok')
+      }
+    } catch (e) {
+      onNotify(e.message, 'err')
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleDisconnectGmail() {
+    setBusy('gmail-disconnect')
+    try {
+      await disconnectGmailOAuth()
+      await Promise.all([onReloadProfile(), onReloadJobs()])
+      onNotify('Disconnected Gmail OAuth account.', 'ok')
     } catch (e) {
       onNotify(e.message, 'err')
     } finally {
@@ -214,7 +303,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
         )}
         <div className="field">
           <label className="field-label">Allowed Locations (leave blank for all worldwide &amp; local jobs)</label>
-          <input className="input" placeholder="e.g. India, Remote (or blank for anywhere)" value={locations} onChange={(e) => setLocations(e.target.value)} />
+          <input className="input" placeholder="e.g. Remote, United States, UK (or blank for anywhere)" value={locations} onChange={(e) => setLocations(e.target.value)} />
         </div>
 
         <div className={showAdvanced ? 'grid-3' : 'grid-2'}>
@@ -323,10 +412,11 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           <div className="field">
             <label className="field-label">Email Delivery Method <span className="pill high">Required for Auto</span></label>
             <select className="input" value={emailProvider} onChange={(e) => setEmailProvider(e.target.value)}>
-              <option value="auto">Auto (Gmail Bridge / Brevo / Resend → SMTP)</option>
-              <option value="gmail_bridge">Gmail Apps Script (₹0 Forever · Easiest)</option>
+              <option value="auto">Auto (Gmail OAuth / Brevo / Resend → SMTP)</option>
+              <option value="gmail_oauth">Gmail OAuth (1-Click Google · Recommended)</option>
               <option value="brevo">Brevo HTTPS API (Free 300/day)</option>
               <option value="resend">Resend HTTPS API (Free 100/day)</option>
+              <option value="gmail_bridge">Gmail Apps Script (Advanced Legacy)</option>
               <option value="smtp">Direct SMTP (Local / Paid Host)</option>
             </select>
           </div>
@@ -359,21 +449,51 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
 
       <form className="card" onSubmit={saveSecrets}>
         <h3 style={{ margin: '0 0 8px', display: 'flex', alignItems: 'center', gap: 8 }}>
-          <KeyRound size={18} /> {showAdvanced ? 'Encrypted Personal Keys' : '2. Email Connection Key'}
+          <KeyRound size={18} /> {showAdvanced ? 'Encrypted Personal Keys' : '2. Email Connection'}
         </h3>
         <p style={{ margin: '0 0 14px', fontSize: '0.83rem', color: 'var(--muted)' }}>
-          Encrypted with Fernet on the server and isolated to your account. Leave any field blank to keep its existing value.
+          Connect Gmail in one click for HTTPS sending + reply tracking, or use Brevo / Resend / SMTP keys (encrypted with Fernet per account).
         </p>
 
-        {(showAdvanced || emailProvider === 'auto' || emailProvider === 'gmail_bridge') && (
-          <div className="field">
-            <label className="field-label">
-              Google Apps Script Web App URL (₹0 Free Gmail HTTPS) {keys.gmail_bridge_set && <span className="pill high">Configured</span>}
-            </label>
-            <input className="input" type="password" placeholder="https://script.google.com/macros/s/.../exec" value={gmailBridgeUrl} onChange={(e) => setGmailBridgeUrl(e.target.value)} />
-            <div style={{ fontSize: '0.75rem', color: 'var(--muted)', marginTop: 4 }}>
-              <strong>100% Free forever:</strong> sends straight from your own Gmail over HTTPS (no SMTP block). See Guide #1 below.
+        <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 12, marginBottom: 14, display: 'grid', gap: 8 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+            <div>
+              <strong style={{ fontSize: '0.88rem' }}>1-Click Gmail Account Connection (Recommended)</strong>
+              <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 2 }}>
+                Sign in with Google once to send directly from Gmail &amp; track replies over HTTPS (works on Render Free without App Passwords).
+              </div>
             </div>
+            {keys.gmail_oauth_set && (
+              <span className="pill high"><CheckCircle2 size={12} /> {keys.gmail_oauth_email || 'Connected'}</span>
+            )}
+          </div>
+          {!keys.google_oauth_available && (
+            <div className="banner warn" style={{ marginBottom: 0, fontSize: '0.78rem' }}>
+              Google OAuth is not configured on this server yet (missing <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>). Use <strong>Brevo API Key</strong> or <strong>SMTP App Password</strong> below.
+            </div>
+          )}
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={!!busy || !keys.google_oauth_available}
+              onClick={handleConnectGmail}
+            >
+              <Mail size={13} /> {busy === 'gmail-oauth' ? 'Waiting for Google...' : (keys.gmail_oauth_set ? 'Reconnect Gmail' : 'Connect Gmail with Google')}
+            </button>
+            {keys.gmail_oauth_set && (
+              <button type="button" className="btn sm" disabled={!!busy} onClick={handleDisconnectGmail}>
+                Disconnect
+              </button>
+            )}
+          </div>
+        </div>
+
+        {(emailProvider === 'smtp' || (keys.smtp_password_set && !keys.gmail_oauth_set && !keys.gmail_bridge_set && !keys.brevo_key_set && !keys.resend_key_set)) && (
+          <div className="banner warn" style={{ marginBottom: 12, fontSize: '0.8rem' }}>
+            <span>
+              <strong>Cloud Hosting Note (Render Free):</strong> Outbound SMTP ports <code>465/587</code> are blocked on Render Free (<code>Network is unreachable</code>). Use <strong>1-Click Connect Gmail</strong> above or add a free <strong>Brevo API Key</strong> with Delivery Method set to <strong>Auto</strong> to send over HTTPS.
+            </span>
           </div>
         )}
 
@@ -387,7 +507,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
                 <input className="input" type="password" placeholder="xkeysib-..." value={brevoKey} onChange={(e) => setBrevoKey(e.target.value)} />
               </div>
             )}
-            {(showAdvanced || emailProvider === 'resend') && (
+            {(showAdvanced || emailProvider === 'auto' || emailProvider === 'resend') && (
               <div className="field">
                 <label className="field-label">
                   Resend API Key (Optional · 100/day) {keys.resend_key_set && <span className="pill high">Configured</span>}
@@ -405,9 +525,23 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             </label>
             <input className="input" type="password" placeholder="16-char Gmail App Password" value={smtpPassword} onChange={(e) => setSmtpPassword(e.target.value)} />
             <div style={{ fontSize: '0.76rem', color: 'var(--muted)', marginTop: 4 }}>
-              Used for IMAP inbox reply tracking &amp; direct SMTP.
+              Used for IMAP inbox reply tracking &amp; direct SMTP on local/self-hosted servers.
             </div>
           </div>
+        )}
+
+        {(showAdvanced || emailProvider === 'gmail_bridge' || keys.gmail_bridge_set) && (
+          <details open={emailProvider === 'gmail_bridge'} style={{ marginBottom: 12 }}>
+            <summary style={{ cursor: 'pointer', fontSize: '0.8rem', color: 'var(--muted)', marginBottom: 6 }}>
+              Advanced / Legacy Fallback: Google Apps Script Web App {keys.gmail_bridge_set && <span className="pill high">Configured</span>}
+            </summary>
+            <div className="field" style={{ marginBottom: 0 }}>
+              <input className="input" type="password" placeholder="https://script.google.com/macros/s/.../exec" value={gmailBridgeUrl} onChange={(e) => setGmailBridgeUrl(e.target.value)} />
+              <div style={{ fontSize: '0.74rem', color: 'var(--muted)', marginTop: 4 }}>
+                Optional self-deployed HTTPS relay if Google OAuth is unavailable on your server.
+              </div>
+            </div>
+          </details>
         )}
 
         {showAdvanced && (
@@ -474,32 +608,49 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
       <div className="grid-2">
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 6, gap: 6 }}>
-            <strong>1. Free Gmail Apps Script (₹0 Forever · Sends From Your Gmail)</strong>
-            <div style={{ display: 'flex', gap: 6 }}>
-              <button
-                type="button"
-                className="btn sm"
-                onClick={() => {
-                  navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET)
-                  onNotify('Apps Script code copied!', 'ok')
-                }}
-              >
-                <Copy size={12} /> Copy Script
-              </button>
-              <a className="btn sm" href="https://script.google.com/home/start" target="_blank" rel="noreferrer">
-                Apps Script <ExternalLink size={12} />
-              </a>
-            </div>
+            <strong>1. Connect Gmail in 1-Click (Google OAuth · Recommended)</strong>
+            <button
+              type="button"
+              className="btn sm primary"
+              disabled={!!busy || !keys.google_oauth_available}
+              onClick={handleConnectGmail}
+            >
+              <Mail size={12} /> {keys.gmail_oauth_set ? 'Reconnect' : 'Connect Gmail'}
+            </button>
           </div>
           <ol style={{ margin: '6px 0 8px', paddingLeft: 18, fontSize: '0.82rem', color: 'var(--muted)', display: 'grid', gap: 4 }}>
-            <li>Open <strong>script.google.com</strong> → <strong>New project</strong>, delete existing code, and click <strong>Copy Script</strong> to paste the snippet below.</li>
-            <li>Click <strong>Deploy → New deployment</strong> → gear icon → <strong>Web app</strong>.</li>
-            <li>Set <strong>Execute as: Me</strong> and <strong>Who has access: Anyone</strong> → click <strong>Deploy</strong> and authorize Gmail access.</li>
-            <li>Copy the <strong>Web app URL</strong> (<code>https://script.google.com/macros/s/.../exec</code>), paste it above, click <strong>Save Encrypted Keys</strong>, then <strong>Test Email Connection</strong>.</li>
+            <li>Click <strong>Connect Gmail</strong> above and approve sending + reading replies/sent mail in the Google consent popup.</li>
+            <li>PingHR sends applications straight from your Gmail over HTTPS and detects HR replies automatically.</li>
           </ol>
-          <pre style={{ margin: 0, padding: 8, borderRadius: 6, background: 'var(--panel)', border: '1px solid var(--border)', fontSize: '0.7rem', overflowX: 'auto' }}>
-            {APPS_SCRIPT_SNIPPET}
-          </pre>
+          <details style={{ marginTop: 6 }}>
+            <summary style={{ cursor: 'pointer', fontSize: '0.78rem', color: 'var(--muted)' }}>
+              Advanced Legacy Alternative: Deploy Google Apps Script
+            </summary>
+            <div style={{ marginTop: 8, display: 'grid', gap: 6 }}>
+              <div style={{ display: 'flex', gap: 6 }}>
+                <button
+                  type="button"
+                  className="btn sm"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET)
+                    onNotify('Apps Script code copied!', 'ok')
+                  }}
+                >
+                  <Copy size={12} /> Copy Script
+                </button>
+                <a className="btn sm" href="https://script.google.com/home/start" target="_blank" rel="noreferrer">
+                  Apps Script <ExternalLink size={12} />
+                </a>
+              </div>
+              <ol style={{ margin: 0, paddingLeft: 18, fontSize: '0.78rem', color: 'var(--muted)', display: 'grid', gap: 3 }}>
+                <li>Open <strong>script.google.com</strong> → <strong>New project</strong> and paste the copied script.</li>
+                <li>Deploy as <strong>Web app</strong> (Execute as: <strong>Me</strong>, Who has access: <strong>Anyone</strong>) and paste the <code>/exec</code> URL into the Advanced fallback field above.</li>
+              </ol>
+              <pre style={{ margin: 0, padding: 8, borderRadius: 6, background: 'var(--panel)', border: '1px solid var(--border)', fontSize: '0.7rem', overflowX: 'auto' }}>
+                {APPS_SCRIPT_SNIPPET}
+              </pre>
+            </div>
+          </details>
         </div>
 
         <div style={{ background: 'var(--input-bg)', border: '1px solid var(--border)', borderRadius: 10, padding: 14 }}>
@@ -529,7 +680,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             <li>Open <strong>App passwords</strong>, enter an app name like <code>PingHR</code>, and click <strong>Create</strong>.</li>
             <li>Copy the 16-letter password and paste it into <strong>SMTP / Gmail App Password</strong> above.</li>
             <li>Make sure <strong>SMTP / Gmail Sender Address</strong> matches your Gmail address (Host: <code>smtp.gmail.com</code>, Port: <code>465</code>).</li>
-            <li>Click <strong>Save Encrypted Keys</strong>, then <strong>Test SMTP Connection</strong>.</li>
+            <li>Click <strong>Save Encrypted Keys</strong>, then <strong>Test Email Connection</strong>.</li>
           </ol>
         </div>
 
@@ -572,7 +723,7 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
             <li><strong>JSearch (LinkedIn, Indeed, Glassdoor, ZipRecruiter)</strong>: Subscribe to the free tier on RapidAPI and paste your <code>X-RapidAPI-Key</code> above.</li>
             <li><strong>Jooble (60+ Countries)</strong>: Request a free API key at <a href="https://jooble.org/api/about" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-2)' }}>jooble.org/api/about</a>.</li>
             <li><strong>Adzuna</strong>: Register at <a href="https://developer.adzuna.com/" target="_blank" rel="noreferrer" style={{ color: 'var(--accent-2)' }}>developer.adzuna.com</a> for App ID &amp; Key.</li>
-            <li><strong>MNC Career Portals &amp; Global Boards</strong> (Workday, SmartRecruiters, Greenhouse, Lever, Ashby, Remotive, RemoteOK, Arbeitnow, Jobicy, WeWorkRemotely, Himalayas, WorkingNomads, HN, Infopark, Technopark, CyberPark) work with <strong>zero API keys</strong>.</li>
+            <li><strong>MNC Career Portals &amp; Global Boards</strong> (Workday, SmartRecruiters, Greenhouse, Lever, Ashby, Remotive, RemoteOK, Arbeitnow, Jobicy, WeWorkRemotely, Himalayas, WorkingNomads, HN) work with <strong>zero API keys</strong>.</li>
           </ol>
         </div>
       </div>

@@ -54,10 +54,16 @@ export const STARTER_ROLE_PRESETS = [
     titles: ['full stack developer', 'software engineer', 'react developer', 'web developer', 'frontend developer'],
   },
   {
-    id: 'odoo_erp',
-    label: 'Odoo / ERP Developer',
-    headline: 'Odoo & Python ERP Developer',
-    titles: ['odoo developer', 'erp developer', 'python developer', 'backend developer', 'software engineer'],
+    id: 'devops_cloud',
+    label: 'Cloud / DevOps Engineer',
+    headline: 'DevOps & Cloud Infrastructure Engineer',
+    titles: ['devops engineer', 'cloud engineer', 'site reliability engineer', 'platform engineer'],
+  },
+  {
+    id: 'data_analyst',
+    label: 'Data Analyst / BI',
+    headline: 'Data Analyst (SQL & Python)',
+    titles: ['data analyst', 'business intelligence analyst', 'analytics engineer', 'data engineer'],
   },
   {
     id: 'java_spring',

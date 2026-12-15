@@ -16,6 +16,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from email.header import decode_header
 from email.message import EmailMessage
@@ -25,8 +26,10 @@ from pathlib import Path
 from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
+from backend.config import GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET
 from backend.database import safe_commit
-from backend.models import BouncedEmail, JobListing, SentHash, SentRecipient, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, utcnow
+from backend.models import BouncedEmail, JobListing, SentHash, SentRecipient, UserAutopilotState, UserDismissedJob, UserJob, UserProfile, UserSecrets, utcnow
+from backend.security import encrypt_secret
 from backend.services.matcher import generate_cover_letter, strip_html
 from backend.services.storage import compact_user_job_row, prune_compact_storage, unpack_resume_blob
 
@@ -1479,7 +1482,7 @@ def get_region_schedule_info(
 
 def get_radar_hubs(now_utc: datetime | None = None) -> list[dict]:
     hubs = [
-        ("India", "Kochi, India"),
+        ("India", "Bengaluru, India"),
         ("UAE / Dubai", "Dubai, UAE"),
         ("Saudi / Qatar / Kuwait", "Riyadh, Saudi Arabia"),
         ("Oman (Muscat)", "Muscat, Oman"),
@@ -1518,18 +1521,136 @@ def _smtp_connect_and_login(profile: UserProfile, secrets_dict: dict):
     except Exception as e:
         raise RuntimeError(
             f"SMTP connection failed ({host}:{port}): {e}. "
-            "If hosted on Render Free, outbound SMTP ports 465/587 are blocked — add a free Brevo or Resend API key in Settings & Keys to send over HTTPS."
+            "If hosted on Render Free, outbound SMTP ports 465/587 are blocked — use 1-Click Connect Gmail, or a Brevo/Resend API key in Settings & Keys."
         ) from e
+
+
+def _parse_gmail_oauth_dict(raw) -> dict:
+    if isinstance(raw, dict):
+        data = dict(raw)
+    elif isinstance(raw, str) and raw.strip():
+        try:
+            data = json.loads(raw)
+        except Exception:
+            return {}
+    else:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    if not (data.get("refresh_token") or data.get("access_token")):
+        return {}
+    return data
+
+
+def has_gmail_oauth_credentials(secrets_dict: dict | None) -> bool:
+    tok = _parse_gmail_oauth_dict((secrets_dict or {}).get("gmail_oauth_json"))
+    return bool((tok.get("refresh_token") or "").strip() or (tok.get("access_token") or "").strip())
+
+
+def has_inbox_monitoring_configured(profile: UserProfile | None, secrets_dict: dict | None) -> bool:
+    if has_gmail_oauth_credentials(secrets_dict):
+        return True
+    if not profile or not secrets_dict:
+        return False
+    return bool((profile.smtp_user or profile.contact_email or "").strip() and (secrets_dict.get("smtp_password") or "").strip())
+
+
+def _refresh_gmail_access_token(refresh_token: str) -> dict:
+    if not (GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET):
+        raise RuntimeError("Google OAuth is not configured on this server (missing GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET).")
+    form_data = urllib.parse.urlencode({
+        "client_id": GOOGLE_CLIENT_ID,
+        "client_secret": GOOGLE_CLIENT_SECRET,
+        "refresh_token": refresh_token,
+        "grant_type": "refresh_token",
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        "https://oauth2.googleapis.com/token",
+        data=form_data,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json", "User-Agent": "PingHR/2.0"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read().decode("utf-8", "replace"))
+    except urllib.error.HTTPError as he:
+        err_txt = he.read().decode("utf-8", "replace")
+        if "invalid_grant" in err_txt.lower():
+            raise RuntimeError("Gmail authorization expired or was revoked. Click 'Connect Gmail' again to reconnect.") from he
+        raise RuntimeError(f"Google OAuth refresh failed (HTTP {he.code}): {err_txt[:200]}") from he
+    if not res.get("access_token"):
+        raise RuntimeError("Google OAuth token refresh response missing access_token.")
+    return res
+
+
+def _ensure_gmail_oauth_access_token(
+    db: Session | None,
+    user_id: int | None,
+    secrets_dict: dict,
+    force_refresh: bool = False,
+) -> tuple[str, dict]:
+    tok = _parse_gmail_oauth_dict(secrets_dict.get("gmail_oauth_json"))
+    if not tok:
+        raise RuntimeError("Gmail is not connected yet. Click 'Connect Gmail' in Onboarding or Settings.")
+    now_ts = time.time()
+    access_token = (tok.get("access_token") or "").strip()
+    expires_at = float(tok.get("expires_at") or 0)
+    if access_token and not force_refresh and (now_ts + 90) < expires_at:
+        return access_token, tok
+    refresh_token = (tok.get("refresh_token") or "").strip()
+    if not refresh_token:
+        if access_token and not force_refresh:
+            return access_token, tok
+        raise RuntimeError("Gmail refresh token missing. Click 'Connect Gmail' to re-authorize.")
+    refreshed = _refresh_gmail_access_token(refresh_token)
+    tok["access_token"] = refreshed["access_token"]
+    tok["expires_at"] = now_ts + int(refreshed.get("expires_in", 3600))
+    if refreshed.get("scope"):
+        tok["scope"] = refreshed["scope"]
+    tok_json = json.dumps(tok)
+    secrets_dict["gmail_oauth_json"] = tok_json
+    if db is not None and user_id is not None:
+        sec_row = db.query(UserSecrets).filter(UserSecrets.user_id == user_id).first()
+        if sec_row is not None:
+            sec_row.gmail_oauth_json_enc = encrypt_secret(tok_json)
+            safe_commit(db)
+    return tok["access_token"], tok
+
+
+def _gmail_api_http(access_token: str, path: str, payload: dict | None = None, method: str = "GET") -> dict:
+    url = f"https://gmail.googleapis.com/gmail/v1/users/me/{path.lstrip('/')}"
+    return _https_email_request(url, {"Authorization": f"Bearer {access_token}"}, payload=payload, method=method)
+
+
+def _gmail_api_request(
+    db: Session | None,
+    user_id: int | None,
+    secrets_dict: dict,
+    path: str,
+    payload: dict | None = None,
+    method: str = "GET",
+) -> dict:
+    token, _ = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict)
+    try:
+        return _gmail_api_http(token, path, payload=payload, method=method)
+    except RuntimeError as exc:
+        if "HTTP 401" in str(exc):
+            token, _ = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict, force_refresh=True)
+            return _gmail_api_http(token, path, payload=payload, method=method)
+        raise
 
 
 def _resolve_email_transport(profile: UserProfile, secrets_dict: dict) -> str:
     pref = (getattr(profile, "email_provider", "auto") or "auto").strip().lower()
+    has_oauth = has_gmail_oauth_credentials(secrets_dict)
     has_bridge = bool((secrets_dict.get("gmail_bridge_url") or "").strip())
     has_brevo = bool((secrets_dict.get("brevo_api_key") or "").strip())
     has_resend = bool((secrets_dict.get("resend_api_key") or "").strip())
     has_smtp = bool((profile.smtp_user or profile.contact_email) and (secrets_dict.get("smtp_password") or "").strip())
-    if pref in ("gmail_bridge", "brevo", "resend", "smtp"):
+    if pref in ("gmail_oauth", "gmail_bridge", "brevo", "resend", "smtp"):
         return pref
+    if has_oauth:
+        return "gmail_oauth"
     if has_bridge:
         return "gmail_bridge"
     if has_brevo:
@@ -1542,6 +1663,8 @@ def _resolve_email_transport(profile: UserProfile, secrets_dict: dict) -> str:
 
 
 def has_email_delivery_configured(profile: UserProfile, secrets_dict: dict) -> bool:
+    if has_gmail_oauth_credentials(secrets_dict):
+        return True
     if (secrets_dict.get("gmail_bridge_url") or "").strip():
         return True
     sender = (profile.smtp_user or profile.contact_email or "").strip()
@@ -1570,15 +1693,33 @@ def _https_email_request(url: str, headers: dict, payload: dict | None = None, m
     try:
         with urllib.request.urlopen(req, timeout=25) as r:
             raw = r.read().decode("utf-8", "replace")
-            return json.loads(raw) if raw.strip() else {}
+            if not raw.strip():
+                return {}
+            try:
+                return json.loads(raw)
+            except json.JSONDecodeError as je:
+                snippet = raw.lstrip()[:120].lower()
+                if "script.google.com" in url and (snippet.startswith("<") or "accounts.google.com" in snippet):
+                    raise RuntimeError(
+                        "Google Apps Script returned an HTML login/error page instead of JSON. "
+                        "Redeploy the Web App with 'Execute as: Me' and 'Who has access: Anyone'."
+                    ) from je
+                raise RuntimeError(f"Email API returned invalid JSON: {raw[:180]}") from je
     except urllib.error.HTTPError as he:
         err_txt = he.read().decode("utf-8", "replace")
         raise RuntimeError(f"Email API HTTP {he.code}: {err_txt[:240]}") from he
 
 
-def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
+def test_user_smtp(profile: UserProfile, secrets_dict: dict, db: Session | None = None, user_id: int | None = None) -> dict:
     transport = _resolve_email_transport(profile, secrets_dict)
     sender = (profile.smtp_user or profile.contact_email or "").strip()
+    if transport == "gmail_oauth":
+        prof_res = _gmail_api_request(db, user_id, secrets_dict, "profile", method="GET")
+        return {
+            "provider": "gmail_oauth",
+            "user": prof_res.get("emailAddress") or sender or "Connected Gmail",
+            "host": "Gmail OAuth HTTPS API (Free)",
+        }
     if transport == "gmail_bridge":
         bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
         if not bridge_url.startswith("https://"):
@@ -1586,19 +1727,19 @@ def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
         res = _https_email_request(bridge_url, {}, payload={"action": "ping"})
         if not res.get("ok"):
             raise RuntimeError(f"Gmail Apps Script returned error: {res}")
-        return {"user": res.get("email") or sender or "Gmail Apps Script", "host": "Google Apps Script HTTPS (Free)"}
+        return {"provider": "gmail_bridge", "user": res.get("email") or sender or "Gmail Apps Script", "host": "Google Apps Script HTTPS (Free)"}
     if transport == "brevo":
         key = (secrets_dict.get("brevo_api_key") or "").strip()
         if not (sender and key):
             raise RuntimeError("Enter your Sender Email and Brevo API Key in Settings & Keys first.")
         acct = _https_email_request("https://api.brevo.com/v3/account", {"api-key": key}, method="GET")
-        return {"user": sender, "host": f"Brevo HTTPS API ({acct.get('email') or 'verified'})"}
+        return {"provider": "brevo", "user": sender, "host": f"Brevo HTTPS API ({acct.get('email') or 'verified'})"}
     if transport == "resend":
         key = (secrets_dict.get("resend_api_key") or "").strip()
         if not (sender and key):
             raise RuntimeError("Enter your Sender Email and Resend API Key in Settings & Keys first.")
         _https_email_request("https://api.resend.com/domains", {"Authorization": f"Bearer {key}"}, method="GET")
-        return {"user": sender, "host": "Resend HTTPS API"}
+        return {"provider": "resend", "user": sender, "host": "Resend HTTPS API"}
     s, user = _smtp_connect_and_login(profile, secrets_dict)
     try:
         s.noop()
@@ -1607,7 +1748,7 @@ def test_user_smtp(profile: UserProfile, secrets_dict: dict) -> dict:
             s.quit()
         except Exception:
             pass
-    return {"user": user, "host": profile.smtp_host or "smtp.gmail.com"}
+    return {"provider": "smtp", "user": user, "host": profile.smtp_host or "smtp.gmail.com"}
 
 
 def _record_sent_hash(
@@ -1715,6 +1856,34 @@ def resolve_job_resume_attachment(
     return raw, name, ext, ""
 
 
+def _build_email_message(
+    sender_name: str,
+    sender_email: str,
+    recipient: str,
+    final_subj: str,
+    outgoing_body: str,
+    attachments: list[tuple[bytes, str, str]],
+    clean_ref: str = "",
+    in_reply_to: str = "",
+) -> tuple[EmailMessage, str]:
+    msg = EmailMessage()
+    msg_id = make_msgid()
+    msg["Message-ID"] = msg_id
+    msg["From"] = f"{sender_name or 'Applicant'} <{sender_email}>" if sender_email else (sender_name or "Applicant")
+    msg["To"] = recipient.strip()
+    msg["Subject"] = final_subj
+    if clean_ref:
+        msg["X-PingHR-Job"] = clean_ref
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+        msg["References"] = in_reply_to
+    msg.set_content(outgoing_body)
+    for raw, fn, fext in attachments:
+        maintype, subtype = _mime_for_ext(fext).split("/", 1)
+        msg.add_attachment(raw, maintype=maintype, subtype=subtype, filename=fn)
+    return msg, msg_id
+
+
 def send_user_email(
     db: Session,
     user_id: int,
@@ -1751,6 +1920,18 @@ def send_user_email(
     sender_email = (profile.smtp_user or profile.contact_email or "").strip()
     sender_name = (profile.full_name or "Applicant").strip()
     transport = _resolve_email_transport(profile, secrets_dict)
+
+    if transport == "gmail_oauth":
+        _, tok = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict)
+        from_email = (tok.get("email") or sender_email).strip()
+        msg, msg_id = _build_email_message(
+            sender_name, from_email, recipient, final_subj, outgoing_body, attachments,
+            clean_ref=clean_ref, in_reply_to=in_reply_to,
+        )
+        raw_b64 = base64.urlsafe_b64encode(msg.as_bytes()).decode("ascii")
+        _gmail_api_request(db, user_id, secrets_dict, "messages/send", payload={"raw": raw_b64}, method="POST")
+        _record_sent_hash(db, user_id, final_subj, letter)
+        return msg_id
 
     if transport == "gmail_bridge":
         bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
@@ -1827,21 +2008,16 @@ def send_user_email(
     own_conn = smtp_conn is None
     s, smtp_user = _smtp_connect_and_login(profile, secrets_dict) if own_conn else smtp_conn
     try:
-        msg = EmailMessage()
-        msg_id = make_msgid()
-        msg["Message-ID"] = msg_id
-        msg["From"] = f"{profile.full_name or 'Applicant'} <{smtp_user}>"
-        msg["To"] = recipient.strip()
-        msg["Subject"] = final_subj
-        if clean_ref:
-            msg["X-PingHR-Job"] = clean_ref
-        if in_reply_to:
-            msg["In-Reply-To"] = in_reply_to
-            msg["References"] = in_reply_to
-        msg.set_content(outgoing_body)
-        for raw, fn, fext in attachments:
-            maintype, subtype = _mime_for_ext(fext).split("/", 1)
-            msg.add_attachment(raw, maintype=maintype, subtype=subtype, filename=fn)
+        msg, msg_id = _build_email_message(
+            profile.full_name or "Applicant",
+            smtp_user,
+            recipient,
+            final_subj,
+            outgoing_body,
+            attachments,
+            clean_ref=clean_ref,
+            in_reply_to=in_reply_to,
+        )
         s.send_message(msg)
         _record_sent_hash(db, user_id, final_subj, letter)
         return msg_id
@@ -1871,9 +2047,9 @@ def apply_user_jobs_batch(
     gh = json.loads(profile.github_cache_json or "{}")
     sent_hashes = {r[0] for r in db.query(SentHash.hash_val).filter(SentHash.user_id == user_id).all()}
 
-    # Pre-check email credentials (Brevo/Resend HTTPS or SMTP) and resume existence before looping
+    # Pre-check email credentials (Gmail OAuth / Brevo / Resend HTTPS / Apps Script / SMTP) and resume existence before looping
     if not has_email_delivery_configured(profile, secrets_dict):
-        raise RuntimeError("Email sending not configured: save a Brevo/Resend API Key (for Render Free) or Gmail App Password in Settings & Keys.")
+        raise RuntimeError("Email sending not configured: connect Gmail (1-click) or save a Brevo/Resend API Key or App Password in Settings & Keys.")
     _get_resume_attachment(profile)
 
     if dedupe_domain:
@@ -1932,6 +2108,12 @@ def apply_user_jobs_batch(
             if not ignore_limit and applied_today_count(db, user_id) >= max_per_day:
                 errors.append({"id": ujid, "error": f"Daily limit reached ({max_per_day}/day)."})
                 break
+            if transport == "smtp" and smtp_conn is None:
+                try:
+                    smtp_conn = _smtp_connect_and_login(profile, secrets_dict)
+                except Exception as e:
+                    errors.append({"id": ujid, "error": str(e)})
+                    break
 
             matched = json.loads(uj.matched_skills_json or "[]")
             if refresh_content or not uj.cover_letter:
@@ -2657,6 +2839,336 @@ def _header_might_match_tracked(
     return any(comp in hay for comp in tracked_companies)
 
 
+def _gmail_headers_map(payload: dict | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    for h in (payload or {}).get("headers") or []:
+        name = str(h.get("name") or "").strip().lower()
+        if name and name not in out:
+            out[name] = str(h.get("value") or "")
+    return out
+
+
+def _decode_b64url_str(data: str) -> str:
+    raw = (data or "").strip()
+    if not raw:
+        return ""
+    pad = "=" * (-len(raw) % 4)
+    return base64.urlsafe_b64decode(raw + pad).decode("utf-8", errors="replace")
+
+
+def _extract_gmail_api_body(payload: dict | None) -> str:
+    plain_parts: list[str] = []
+    html_parts: list[str] = []
+
+    def _walk(node: dict | None) -> None:
+        if not isinstance(node, dict):
+            return
+        mime = (node.get("mimeType") or "").lower()
+        body_data = (node.get("body") or {}).get("data") or ""
+        if body_data:
+            decoded = _decode_b64url_str(body_data)
+            if mime == "text/html":
+                html_parts.append(decoded)
+            else:
+                plain_parts.append(decoded)
+        for child in node.get("parts") or []:
+            _walk(child)
+
+    _walk(payload)
+    if plain_parts:
+        return "\n".join(p for p in plain_parts if p).strip()[:8000]
+    if html_parts:
+        return strip_html("\n".join(html_parts)).strip()[:8000]
+    return ""
+
+
+def _parse_reply_header_flags(sender_email: str, reply_to_email: str, from_display: str, subject: str, refs: str) -> dict:
+    sender_low = (sender_email or "").lower()
+    reply_low = (reply_to_email or "").lower()
+    sender_dom = sender_low.split("@")[-1] if "@" in sender_low else ""
+    reply_dom = reply_low.split("@")[-1] if "@" in reply_low else ""
+    subj_low = (subject or "").lower()
+    from_low = (from_display or "").lower()
+    refs_low = (refs or "").lower()
+    is_bounce = (
+        any(k in sender_low for k in ("mailer-daemon", "postmaster"))
+        or any(k in subj_low for k in ("delivery status notification", "undeliverable", "failure notice", "mail delivery"))
+    )
+    is_noise = False
+    if not is_bounce:
+        if sender_dom in _NOISE_REPLY_DOMAINS or any(sender_dom.endswith("." + d) for d in _NOISE_REPLY_DOMAINS):
+            is_noise = True
+        elif any(k in sender_low for k in ("newsletter", "jobalerts", "accommodat", "accessib", "recruiting-support")):
+            is_noise = True
+    return {
+        "sender_low": sender_low,
+        "reply_low": reply_low,
+        "sender_dom": sender_dom,
+        "reply_dom": reply_dom,
+        "subj_low": subj_low,
+        "from_low": from_low,
+        "refs_low": refs_low,
+        "is_bounce": is_bounce,
+        "is_noise": is_noise,
+    }
+
+
+def _match_and_record_reply(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    tracked: list,
+    flags: dict,
+    sender_email: str,
+    from_display: str,
+    subject: str,
+    date_hdr: str,
+    body: str,
+) -> tuple[dict | None, bool, bool]:
+    sender_low = flags["sender_low"]
+    reply_low = flags["reply_low"]
+    sender_dom = flags["sender_dom"]
+    reply_dom = flags["reply_dom"]
+    subj_low = flags["subj_low"]
+    refs = flags["refs_low"]
+    is_bounce = flags["is_bounce"]
+
+    try:
+        dt_iso = parsedate_to_datetime(date_hdr).isoformat(timespec="seconds") if date_hdr else ""
+    except Exception:
+        dt_iso = date_hdr
+
+    body_low = (body or "").lower()
+    if not is_bounce and "donotreply" in sender_low and not _FAILURE_REPLY_RE.search(f"{subject}\n{body[:1200]}"):
+        return None, False, False
+
+    best, best_score = None, 0
+    for uj, listing in tracked:
+        sc = 0
+        j_email = (uj.email_override or listing.email or "").strip().lower()
+        j_dom = j_email.split("@")[-1] if "@" in j_email else ""
+        j_mid = (uj.message_id or "").strip().lower()
+        j_title = (listing.title or "").strip().lower()
+        j_comp = (listing.company or "").strip().lower()
+        if j_mid and j_mid in refs:
+            sc += 100
+        if j_email and (sender_low == j_email or reply_low == j_email):
+            sc += 65
+        elif j_dom and j_dom not in _FREEMAIL_DOMAINS and j_dom in (sender_dom, reply_dom):
+            sc += 45
+            if j_title and len(j_title) >= 6 and (j_title in subj_low or j_title in body_low[:800]):
+                sc += 20
+        elif is_bounce and j_email and j_email in body_low:
+            sc += 55
+        elif j_comp and len(j_comp) >= 4:
+            clean_comp = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp)\b\.?", "", j_comp).strip()
+            if clean_comp and len(clean_comp) >= 4 and clean_comp in subj_low:
+                has_title = bool(j_title and len(j_title) >= 6 and j_title in subj_low)
+                has_app_ctx = any(k in subj_low for k in ("application", "interview", "resume", "candidate", "shortlist", "vacancy", "opening"))
+                if has_title or has_app_ctx:
+                    sc += 45
+        if sc >= 40 and sc > best_score:
+            best_score = sc
+            best = (uj, listing)
+
+    if not best:
+        return None, False, False
+
+    uj, listing = best
+    subj_saved = f"[Delivery Notice] {subject}" if is_bounce and not subject.startswith("[Delivery") else subject
+    snippet = (body or "")[:220]
+    was_empty = uj.replied_at is None
+    rkind = classify_reply_kind(subj_saved, body, sender_email=sender_email, is_bounce=is_bounce)
+    is_failure = (rkind == "bounce")
+    inc_reply = False
+    inc_bounce = False
+
+    if is_failure:
+        found_portal = _extract_apply_url_from_reply(body)
+        if found_portal and not getattr(listing, "apply_url", ""):
+            listing.apply_url = found_portal
+        if is_bounce or any(k in body_low for k in ("address not found", "no such user", "user unknown", "no longer with")):
+            quarantine_email(db, user_id, uj.email_override or listing.email, reason=subject or "delivery/inbox failure")
+        uj.reply_kind = "bounce"
+        if uj.status != "bounced":
+            uj.status = "bounced"
+            inc_bounce = True
+    else:
+        uj.reply_kind = rkind
+        next_stage = classify_reply_stage(subj_saved, body)
+        if next_stage is None and rkind == "human":
+            next_stage = _classify_reply_stage_ai(profile, secrets_dict, subj_saved, body)
+        if next_stage == "offer":
+            uj.status = "offer"
+        elif next_stage == "interview" and uj.status in ("applied", "new"):
+            uj.status = "interview"
+        elif next_stage == "rejected" and uj.status in ("applied", "new", "interview"):
+            uj.status = "rejected"
+
+    if (from_display or sender_email or subj_saved or snippet) and (uj.reply_date != dt_iso or uj.reply_subject != subj_saved):
+        uj.reply_from = (from_display or sender_email)[:160]
+        uj.reply_subject = subj_saved[:180]
+        uj.reply_date = dt_iso
+        uj.reply_snippet = snippet
+        uj.replied_at = utcnow()
+        if was_empty and not is_failure and getattr(uj, "reply_kind", "human") == "human":
+            inc_reply = True
+
+    next_step = analyze_reply_next_step(uj, listing, subject=subj_saved, body=body, sender_email=from_display or sender_email)
+    uj.notes = upsert_next_action_note(uj.notes or "", next_step)
+    compact_user_job_row(uj)
+    return (
+        {
+            "job_id": uj.id,
+            "title": listing.title,
+            "company": listing.company,
+            "from": uj.reply_from,
+            "subject": subj_saved,
+            "date": dt_iso,
+            "is_bounce": is_failure,
+            "next_action": next_step,
+            "snippet": snippet[:180],
+        },
+        inc_reply,
+        inc_bounce,
+    )
+
+
+def _check_replies_via_gmail_oauth(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    ap_st: UserAutopilotState,
+    tracked: list,
+    tracked_mids: set[str],
+    tracked_emails: set[str],
+    tracked_domains: set[str],
+    tracked_companies: set[str],
+    since_date: date,
+    incremental: bool,
+    refresh_only_replied: bool,
+) -> dict:
+    access_token, tok = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict)
+    user_em = (tok.get("email") or profile.smtp_user or profile.contact_email or "").strip().lower()
+
+    after_dt = datetime.combine(since_date, datetime.min.time(), tzinfo=timezone.utc)
+    use_delta = False
+    if incremental and (getattr(ap_st, "last_reply_checked_at", "") or "").strip():
+        try:
+            prev_dt = datetime.fromisoformat(ap_st.last_reply_checked_at.strip()).replace(tzinfo=timezone.utc) - timedelta(minutes=15)
+            if prev_dt > after_dt:
+                after_dt = prev_dt
+                use_delta = True
+        except Exception:
+            pass
+    after_ts = max(0, int(after_dt.timestamp()))
+    query = f"in:inbox after:{after_ts}"
+
+    try:
+        listed = _gmail_api_http(
+            access_token,
+            f"messages?q={urllib.parse.quote(query)}&maxResults=120",
+            method="GET",
+        )
+    except RuntimeError as exc:
+        if "HTTP 401" in str(exc):
+            access_token, tok = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict, force_refresh=True)
+            listed = _gmail_api_http(
+                access_token,
+                f"messages?q={urllib.parse.quote(query)}&maxResults=120",
+                method="GET",
+            )
+        else:
+            raise
+
+    msg_ids = [m["id"] for m in (listed.get("messages") or []) if m.get("id")][:120]
+    matches, new_replies, bounces, checked = [], 0, 0, 0
+    if not msg_ids:
+        ap_st.last_reply_checked_at = utcnow().isoformat(timespec="seconds")
+        safe_commit(db)
+        return {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0, "analyzed": 0, "incremental": use_delta, "matches": []}
+
+    hdr_qs = "&".join(f"metadataHeaders={h}" for h in ("From", "Reply-To", "Subject", "Date", "In-Reply-To", "References"))
+
+    def _fetch_meta(mid: str) -> dict | None:
+        try:
+            return _gmail_api_http(access_token, f"messages/{urllib.parse.quote(mid)}?format=metadata&{hdr_qs}", method="GET")
+        except Exception:
+            return None
+
+    with ThreadPoolExecutor(max_workers=min(6, len(msg_ids))) as pool:
+        meta_msgs = list(pool.map(_fetch_meta, msg_ids))
+
+    candidate_meta: list[tuple[str, dict, dict, str, str, str, str]] = []
+    for meta_msg in meta_msgs:
+        if not meta_msg or not meta_msg.get("id"):
+            continue
+        checked += 1
+        hmap = _gmail_headers_map(meta_msg.get("payload"))
+        from_hdr = hmap.get("from", "")
+        _, sender_email = parseaddr(from_hdr)
+        if user_em and sender_email.lower() == user_em:
+            continue
+        _, reply_to_email = parseaddr(hmap.get("reply-to", ""))
+        subject = hmap.get("subject", "")
+        date_hdr = hmap.get("date", "")
+        refs = f"{hmap.get('in-reply-to', '')} {hmap.get('references', '')}"
+        flags = _parse_reply_header_flags(sender_email, reply_to_email, from_hdr, subject, refs)
+        if flags["is_noise"]:
+            continue
+        if not _header_might_match_tracked(
+            flags["sender_low"], flags["sender_dom"], flags["reply_low"], flags["reply_dom"],
+            flags["subj_low"], flags["from_low"], flags["refs_low"], flags["is_bounce"],
+            tracked_mids, tracked_emails, tracked_domains, tracked_companies,
+        ):
+            continue
+        candidate_meta.append((meta_msg["id"], meta_msg, flags, sender_email, from_hdr, subject, date_hdr))
+
+    def _fetch_full(mid: str) -> dict | None:
+        try:
+            return _gmail_api_http(access_token, f"messages/{urllib.parse.quote(mid)}?format=full", method="GET")
+        except Exception:
+            return None
+
+    full_by_id: dict[str, dict] = {}
+    if candidate_meta:
+        with ThreadPoolExecutor(max_workers=min(4, len(candidate_meta))) as pool:
+            full_list = list(pool.map(_fetch_full, [c[0] for c in candidate_meta]))
+        for full_msg in full_list:
+            if full_msg and full_msg.get("id"):
+                full_by_id[full_msg["id"]] = full_msg
+
+    for mid, meta_msg, flags, sender_email, from_hdr, subject, date_hdr in candidate_meta:
+        full_msg = full_by_id.get(mid)
+        body = _extract_gmail_api_body((full_msg or {}).get("payload")) or str(meta_msg.get("snippet") or "")
+        match_item, inc_r, inc_b = _match_and_record_reply(
+            db, user_id, profile, secrets_dict, tracked, flags, sender_email, from_hdr, subject, date_hdr, body
+        )
+        if inc_r:
+            new_replies += 1
+        if inc_b:
+            bounces += 1
+        if match_item:
+            matches.append(match_item)
+
+    ap_st.last_reply_checked_at = utcnow().isoformat(timespec="seconds")
+    safe_commit(db)
+    recovered = analyze_and_recover_bounced_jobs(db, user_id, profile, limit=25, force=False) if bounces > 0 else {"checked": 0, "converted_web_apply": 0, "found_alt_email": 0, "fixed_typo": 0}
+    analyzed = refresh_job_next_step_notes(db, user_id, weekend_policy="smart", only_replied=refresh_only_replied)
+    return {
+        "checked": checked,
+        "matched": len(matches),
+        "new_replies": new_replies,
+        "bounces": bounces,
+        "analyzed": analyzed,
+        "recovered": recovered,
+        "incremental": use_delta,
+        "matches": matches,
+    }
+
+
 def check_user_replies(
     db: Session,
     user_id: int,
@@ -2666,14 +3178,13 @@ def check_user_replies(
     incremental: bool = False,
     refresh_only_replied: bool = False,
 ) -> dict:
-    """Sync inbox replies (incrementally by IMAP UID when possible) matching tracked jobs and analyze next actions."""
+    """Sync inbox replies (Gmail REST API over HTTPS or IMAP) matching tracked jobs and analyze next actions."""
     user = (profile.smtp_user or profile.contact_email or "").strip()
     pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
-    if not (user and pwd):
-        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password in Settings & Keys.")
-    smtp_host = profile.smtp_host or "smtp.gmail.com"
-    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
-    imap_port = int(profile.imap_port or 993)
+    pref = (getattr(profile, "email_provider", "auto") or "auto").strip().lower()
+    use_gmail_oauth = has_gmail_oauth_credentials(secrets_dict) and (pref in ("auto", "gmail_oauth") or not (user and pwd))
+    if not use_gmail_oauth and not (user and pwd):
+        raise RuntimeError("Inbox monitoring not configured: connect Gmail (1-click) or set your Email & App Password in Settings & Keys.")
 
     tracked = (
         db.query(UserJob, JobListing)
@@ -2717,6 +3228,17 @@ def check_user_replies(
 
     dates = [uj.applied_at.date() for uj, _ in tracked if uj.applied_at]
     since_date = (min(dates) - timedelta(days=1)) if dates else (date.today() - timedelta(days=days))
+
+    if use_gmail_oauth:
+        return _check_replies_via_gmail_oauth(
+            db, user_id, profile, secrets_dict, ap_st, tracked,
+            tracked_mids, tracked_emails, tracked_domains, tracked_companies,
+            since_date, incremental, refresh_only_replied,
+        )
+
+    smtp_host = profile.smtp_host or "smtp.gmail.com"
+    imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
+    imap_port = int(profile.imap_port or 993)
     since_str = since_date.strftime("%d-%b-%Y")
 
     matches, new_replies, bounces, checked = [], 0, 0, 0
@@ -2779,27 +3301,14 @@ def check_user_replies(
             subject = _decode_mime(hdr_msg.get("Subject", ""))
             from_display = _decode_mime(hdr_msg.get("From", ""))
             date_hdr = hdr_msg.get("Date", "")
-            sender_low = sender_email.lower()
-            reply_low = reply_to_email.lower()
-            sender_dom = sender_low.split("@")[-1] if "@" in sender_low else ""
-            reply_dom = reply_low.split("@")[-1] if "@" in reply_low else ""
-            subj_low = subject.lower()
-            from_low = from_display.lower()
-            refs = f"{hdr_msg.get('In-Reply-To', '')} {hdr_msg.get('References', '')}".lower()
-            is_bounce = (
-                any(k in sender_low for k in ("mailer-daemon", "postmaster"))
-                or any(k in subj_low for k in ("delivery status notification", "undeliverable", "failure notice", "mail delivery"))
-            )
-
-            if not is_bounce:
-                if sender_dom in _NOISE_REPLY_DOMAINS or any(sender_dom.endswith("." + d) for d in _NOISE_REPLY_DOMAINS):
-                    continue
-                if any(k in sender_low for k in ("newsletter", "jobalerts", "accommodat", "accessib", "recruiting-support")):
-                    continue
-
+            refs = f"{hdr_msg.get('In-Reply-To', '')} {hdr_msg.get('References', '')}"
+            flags = _parse_reply_header_flags(sender_email, reply_to_email, from_display, subject, refs)
+            if flags["is_noise"]:
+                continue
             if not _header_might_match_tracked(
-                sender_low, sender_dom, reply_low, reply_dom, subj_low, from_low, refs,
-                is_bounce, tracked_mids, tracked_emails, tracked_domains, tracked_companies,
+                flags["sender_low"], flags["sender_dom"], flags["reply_low"], flags["reply_dom"],
+                flags["subj_low"], flags["from_low"], flags["refs_low"], flags["is_bounce"],
+                tracked_mids, tracked_emails, tracked_domains, tracked_companies,
             ):
                 continue
 
@@ -2807,89 +3316,16 @@ def check_user_replies(
             if st != "OK" or not msg_data or not isinstance(msg_data[0], tuple):
                 continue
             msg = email_pkg.message_from_bytes(msg_data[0][1])
-            try:
-                dt_iso = parsedate_to_datetime(date_hdr).isoformat(timespec="seconds") if date_hdr else ""
-            except Exception:
-                dt_iso = date_hdr
             body = _extract_email_body(msg)
-            body_low = body.lower()
-
-            if not is_bounce and "donotreply" in sender_low and not _FAILURE_REPLY_RE.search(f"{subject}\n{body[:1200]}"):
-                continue
-
-            best, best_score = None, 0
-            for uj, listing in tracked:
-                sc = 0
-                j_email = (uj.email_override or listing.email or "").strip().lower()
-                j_dom = j_email.split("@")[-1] if "@" in j_email else ""
-                j_mid = (uj.message_id or "").strip().lower()
-                j_title = (listing.title or "").strip().lower()
-                j_comp = (listing.company or "").strip().lower()
-                if j_mid and j_mid in refs:
-                    sc += 100
-                if j_email and (sender_low == j_email or reply_low == j_email):
-                    sc += 65
-                elif j_dom and j_dom not in _FREEMAIL_DOMAINS and j_dom in (sender_dom, reply_dom):
-                    sc += 45
-                    if j_title and len(j_title) >= 6 and (j_title in subj_low or j_title in body_low[:800]):
-                        sc += 20
-                elif is_bounce and j_email and j_email in body_low:
-                    sc += 55
-                elif j_comp and len(j_comp) >= 4:
-                    clean_comp = re.sub(r"\b(pvt|private|ltd|limited|llp|inc|llc|corp)\b\.?", "", j_comp).strip()
-                    if clean_comp and len(clean_comp) >= 4 and clean_comp in subj_low:
-                        has_title = bool(j_title and len(j_title) >= 6 and j_title in subj_low)
-                        has_app_ctx = any(k in subj_low for k in ("application", "interview", "resume", "candidate", "shortlist", "vacancy", "opening"))
-                        if has_title or has_app_ctx:
-                            sc += 45
-                if sc >= 40 and sc > best_score:
-                    best_score = sc
-                    best = (uj, listing)
-            if not best:
-                continue
-            uj, listing = best
-            subj_saved = f"[Delivery Notice] {subject}" if is_bounce and not subject.startswith("[Delivery") else subject
-            snippet = body[:220]
-            was_empty = uj.replied_at is None
-            rkind = classify_reply_kind(subj_saved, body, sender_email=sender_email, is_bounce=is_bounce)
-            is_failure = (rkind == "bounce")
-            if is_failure:
-                found_portal = _extract_apply_url_from_reply(body)
-                if found_portal and not getattr(listing, "apply_url", ""):
-                    listing.apply_url = found_portal
-                if is_bounce or any(k in body_low for k in ("address not found", "no such user", "user unknown", "no longer with")):
-                    quarantine_email(db, user_id, uj.email_override or listing.email, reason=subject or "delivery/inbox failure")
-                uj.reply_kind = "bounce"
-                if uj.status != "bounced":
-                    uj.status = "bounced"
-                    bounces += 1
-            else:
-                uj.reply_kind = rkind
-                next_stage = classify_reply_stage(subj_saved, body)
-                if next_stage is None and rkind == "human":
-                    next_stage = _classify_reply_stage_ai(profile, secrets_dict, subj_saved, body)
-                if next_stage == "offer":
-                    uj.status = "offer"
-                elif next_stage == "interview" and uj.status in ("applied", "new"):
-                    uj.status = "interview"
-                elif next_stage == "rejected" and uj.status in ("applied", "new", "interview"):
-                    uj.status = "rejected"
-            if (from_display or sender_email or subj_saved or snippet) and (uj.reply_date != dt_iso or uj.reply_subject != subj_saved):
-                uj.reply_from = (from_display or sender_email)[:160]
-                uj.reply_subject = subj_saved[:180]
-                uj.reply_date = dt_iso
-                uj.reply_snippet = snippet
-                uj.replied_at = utcnow()
-                if was_empty and not is_failure and getattr(uj, "reply_kind", "human") == "human":
-                    new_replies += 1
-            next_step = analyze_reply_next_step(uj, listing, subject=subj_saved, body=body, sender_email=from_display or sender_email)
-            uj.notes = upsert_next_action_note(uj.notes or "", next_step)
-            compact_user_job_row(uj)
-            matches.append({
-                "job_id": uj.id, "title": listing.title, "company": listing.company,
-                "from": uj.reply_from, "subject": subj_saved, "date": dt_iso,
-                "is_bounce": is_failure, "next_action": next_step, "snippet": snippet[:180],
-            })
+            match_item, inc_r, inc_b = _match_and_record_reply(
+                db, user_id, profile, secrets_dict, tracked, flags, sender_email, from_display, subject, date_hdr, body
+            )
+            if inc_r:
+                new_replies += 1
+            if inc_b:
+                bounces += 1
+            if match_item:
+                matches.append(match_item)
 
     if max_seen_uid > last_uid:
         ap_st.last_reply_uid = max_seen_uid
@@ -3440,7 +3876,7 @@ def _parse_sent_subject_hint(subject: str) -> tuple[str, str]:
     comp = ""
     role = ""
 
-    # Strip leading "<Name> | " (Pattern 1: "Akhil | Python Developer at Acme Corp")
+    # Strip leading "<Name> | " (Pattern 1: "Applicant | Python Developer at Acme Corp")
     m_pipe = re.match(r"^[^|\n]{2,45}\|\s*(.+)$", s_clean)
     body_subj = m_pipe.group(1).strip() if m_pipe else s_clean
 
@@ -3449,13 +3885,13 @@ def _parse_sent_subject_hint(subject: str) -> tuple[str, str]:
         role = m_at.group(1).strip()
         comp = m_at.group(2).strip()
     else:
-        # Pattern 0: "Application for Python Dev — Akhil (Python & React)"
+        # Pattern 0: "Application for Python Dev — Applicant Name (Python & React)"
         m_for = re.search(r"^application(?:\s+for)?\s*[:\-]?\s*([^—|\n]+)", s_clean, re.I)
-        # Pattern 2: "Python & FastAPI Candidate for Python Developer — Akhil"
+        # Pattern 2: "Python & FastAPI Candidate for Python Developer — Applicant Name"
         m_cand = re.search(r"^.+?\bcandidate\s+for\s+([^—|\n]+)", s_clean, re.I)
-        # Pattern 4: "Python Developer Applicant (Python, React) — Akhil"
+        # Pattern 4: "Python Developer Applicant (Python, React) — Applicant Name"
         m_app = re.search(r"^(.+?)\s+applicant(?:\s*\([^)]*\))?(?:\s*[—|\-].*)?$", s_clean, re.I)
-        # Pattern 5: "Akhil — Python Developer (proj)"
+        # Pattern 5: "Applicant Name — Python Developer (proj)"
         m_dash = re.search(r"^[^—\n]{2,40}\s+—\s+([^(—\n]+)", s_clean)
         if m_for:
             role = m_for.group(1).strip()
@@ -3505,22 +3941,55 @@ def _parse_sent_email_hints(subject: str, body: str = "", header_ref: str = "") 
     return comp[:160], _clean_parsed_role(role), job_ref[:255]
 
 
+def _unquote_imap_mailbox(name: str) -> str:
+    s = (name or "").strip()
+    if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+        s = s[1:-1].replace("\\\\", "\\").replace('\\"', '"')
+    return s
+
+
+def _quote_imap_mailbox(name: str) -> str:
+    """Wrap mailbox names in RFC 3501 quotes because imaplib sends raw unquoted strings to EXAMINE/SELECT."""
+    inner = _unquote_imap_mailbox(name)
+    if not inner:
+        return ""
+    escaped = inner.replace("\\", "\\\\").replace('"', '\\"')
+    return f'"{escaped}"'
+
+
 def _find_sent_mailbox(mail) -> str:
     """Locate the user's Sent mailbox cleanly across Gmail, Outlook, Yahoo, and generic IMAP servers."""
+    candidates: list[str] = []
     try:
         st, boxes = mail.list()
         if st == "OK" and boxes:
             for b in boxes:
-                line = b.decode("utf-8", errors="ignore") if isinstance(b, bytes) else str(b)
-                if "\\Sent" in line:
-                    m = re.search(r'"([^"]+)"\s*$', line) or re.search(r"(\S+)\s*$", line)
-                    if m:
-                        return m.group(1)
+                raw_name = ""
+                if isinstance(b, tuple) and len(b) >= 2:
+                    flags_part = b[0].decode("utf-8", errors="ignore") if isinstance(b[0], bytes) else str(b[0])
+                    if re.search(r"\\Sent\b", flags_part, re.I):
+                        raw_name = b[1].decode("utf-8", errors="ignore") if isinstance(b[1], bytes) else str(b[1])
+                else:
+                    line = b.decode("utf-8", errors="ignore") if isinstance(b, bytes) else str(b)
+                    if re.search(r"\\Sent\b", line, re.I):
+                        m = (
+                            re.search(r'\)\s+(?:"[^"]*"|NIL|\S+)\s+(.+?)\s*$', line)
+                            or re.search(r'"([^"]+)"\s*$', line)
+                            or re.search(r"(\S+)\s*$", line)
+                        )
+                        if m:
+                            raw_name = m.group(1)
+                clean = _unquote_imap_mailbox(raw_name)
+                if clean and clean not in candidates:
+                    candidates.append(clean)
     except Exception:
         pass
-    for candidate in ('"[Gmail]/Sent Mail"', '"[Google Mail]/Sent Mail"', '"Sent"', '"Sent Items"', '"Sent Messages"', 'INBOX.Sent'):
+    for fallback in ("[Gmail]/Sent Mail", "[Google Mail]/Sent Mail", "Sent", "Sent Items", "Sent Messages", "INBOX.Sent"):
+        if fallback not in candidates:
+            candidates.append(fallback)
+    for candidate in candidates:
         try:
-            st, _ = mail.select(candidate, readonly=True)
+            st, _ = mail.select(_quote_imap_mailbox(candidate), readonly=True)
             if st == "OK":
                 return candidate
         except Exception:
@@ -3578,11 +4047,13 @@ def _imap_batch_fetch(mail, uid_list: list[bytes], fetch_spec: str, chunk_size: 
         if st != "OK" or not resp:
             continue
         parsed_any = False
-        for item in resp:
+        for idx, item in enumerate(resp):
             if not (isinstance(item, tuple) and len(item) >= 2 and isinstance(item[1], bytes)):
                 continue
             meta = item[0] if isinstance(item[0], bytes) else b""
             m_uid = re.search(rb"\bUID\s+(\d+)\b", meta, re.I)
+            if not m_uid and idx + 1 < len(resp) and isinstance(resp[idx + 1], bytes):
+                m_uid = re.search(rb"\bUID\s+(\d+)\b", resp[idx + 1], re.I)
             if m_uid:
                 out[int(m_uid.group(1))] = item[1]
                 parsed_any = True
@@ -3635,6 +4106,94 @@ def _ingest_sent_message_record(
     return added
 
 
+def _finalize_sent_sync_result(
+    db: Session,
+    user_id: int,
+    mailbox: str,
+    scanned: int,
+    added: int,
+    incremental: bool = False,
+) -> dict:
+    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
+    if ap_st:
+        ap_st.last_sent_synced_at = utcnow().isoformat(timespec="seconds")
+    safe_commit(db)
+    rec = reconcile_queue_with_sent_history(db, user_id)
+    return {
+        "mailbox": mailbox,
+        "scanned_sent": scanned,
+        "new_sent_recipients": added,
+        "queue_marked_applied": rec["marked_applied"],
+        "queue_marked_bounced": rec["marked_bounced"],
+        "queue_restored": rec["restored_to_queue"],
+        "incremental": incremental,
+    }
+
+
+def _sync_sent_via_gmail_oauth(
+    db: Session,
+    user_id: int,
+    profile: UserProfile,
+    secrets_dict: dict,
+    days: int,
+    queued_emails: set[str],
+    existing_keys: set[str],
+    seen_hashes: set[str] | None = None,
+    max_uids: int = 250,
+    time_budget_sec: float = 15.0,
+) -> dict:
+    t_start = time.monotonic()
+    access_token, tok = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict)
+    user_em = (tok.get("email") or profile.smtp_user or profile.contact_email or "").strip().lower()
+    after_ts = max(0, int((datetime.now(timezone.utc) - timedelta(days=days)).timestamp()))
+    query = f"in:sent after:{after_ts}"
+    limit_msgs = max(20, min(250, int(max_uids or 200)))
+
+    try:
+        listed = _gmail_api_http(access_token, f"messages?q={urllib.parse.quote(query)}&maxResults={limit_msgs}", method="GET")
+    except RuntimeError as exc:
+        if "HTTP 401" in str(exc):
+            access_token, tok = _ensure_gmail_oauth_access_token(db, user_id, secrets_dict, force_refresh=True)
+            listed = _gmail_api_http(access_token, f"messages?q={urllib.parse.quote(query)}&maxResults={limit_msgs}", method="GET")
+        else:
+            raise
+
+    msg_ids = [m["id"] for m in (listed.get("messages") or []) if m.get("id")][:limit_msgs]
+    scanned = 0
+    added = 0
+    hdr_qs = "&".join(f"metadataHeaders={h}" for h in ("To", "Cc", "Subject", "Date", "Message-Id"))
+
+    def _fetch_sent_meta(mid: str) -> dict | None:
+        if (time.monotonic() - t_start) > time_budget_sec:
+            return None
+        try:
+            return _gmail_api_http(access_token, f"messages/{urllib.parse.quote(mid)}?format=metadata&{hdr_qs}", method="GET")
+        except Exception:
+            return None
+
+    if msg_ids:
+        with ThreadPoolExecutor(max_workers=min(6, len(msg_ids))) as pool:
+            meta_msgs = list(pool.map(_fetch_sent_meta, msg_ids))
+        for item in meta_msgs:
+            if not item or not isinstance(item, dict):
+                continue
+            scanned += 1
+            hmap = _gmail_headers_map(item.get("payload"))
+            to_raw = f"{hmap.get('to', '')}, {hmap.get('cc', '')}"
+            recips = [addr.strip().lower() for _, addr in email_pkg.utils.getaddresses([to_raw]) if addr and "@" in addr]
+            if not recips:
+                continue
+            subj = str(hmap.get("subject") or "")
+            snippet = str(item.get("snippet") or "")
+            mid_hdr = str(hmap.get("message-id") or "")
+            sent_dt = _parse_sent_dt(str(hmap.get("date") or ""))
+            added += _ingest_sent_message_record(
+                db, user_id, user_em, recips, subj, snippet, mid_hdr, sent_dt, queued_emails, existing_keys, seen_hashes=seen_hashes
+            )
+
+    return _finalize_sent_sync_result(db, user_id, "Gmail OAuth (Sent)", scanned, added, incremental=False)
+
+
 def _sync_sent_via_gmail_bridge(
     db: Session,
     user_id: int,
@@ -3649,7 +4208,7 @@ def _sync_sent_via_gmail_bridge(
     if not res.get("ok") or not isinstance(res.get("messages"), list):
         raise RuntimeError(
             res.get("error")
-            or "Gmail Apps Script bridge does not support 'list_sent' yet — update the script from Setup Guide or add your Gmail App Password."
+            or "Gmail Apps Script bridge does not support 'list_sent' yet — update the script or connect Gmail with OAuth in Settings."
         )
     user_em = (res.get("email") or profile.smtp_user or profile.contact_email or "").strip().lower()
     scanned = 0
@@ -3668,20 +4227,7 @@ def _sync_sent_via_gmail_bridge(
         added += _ingest_sent_message_record(
             db, user_id, user_em, recips, subj, body, "", sent_dt, queued_emails, existing_keys, seen_hashes=seen_hashes
         )
-    ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
-    if ap_st:
-        ap_st.last_sent_synced_at = utcnow().isoformat(timespec="seconds")
-    safe_commit(db)
-    rec = reconcile_queue_with_sent_history(db, user_id)
-    return {
-        "mailbox": "Gmail Apps Script (Sent)",
-        "scanned_sent": scanned,
-        "new_sent_recipients": added,
-        "queue_marked_applied": rec["marked_applied"],
-        "queue_marked_bounced": rec["marked_bounced"],
-        "queue_restored": rec["restored_to_queue"],
-        "incremental": False,
-    }
+    return _finalize_sent_sync_result(db, user_id, "Gmail Apps Script (Sent)", scanned, added, incremental=False)
 
 
 def sync_user_sent_mail(
@@ -3694,11 +4240,13 @@ def sync_user_sent_mail(
     max_uids: int = 450,
     time_budget_sec: float = 15.0,
 ) -> dict:
-    """Scan Sent Mail in fast batched IMAP calls (headers + text snippet) or Gmail Bridge fallback."""
+    """Scan Sent Mail via Gmail OAuth REST API, fast batched IMAP, or Gmail Apps Script fallback."""
     t_start = time.monotonic()
     user = (profile.smtp_user or profile.contact_email or "").strip()
     pwd = (secrets_dict.get("smtp_password") or "").replace(" ", "").strip()
     bridge_url = (secrets_dict.get("gmail_bridge_url") or "").strip()
+    pref = (getattr(profile, "email_provider", "auto") or "auto").strip().lower()
+    use_gmail_oauth = has_gmail_oauth_credentials(secrets_dict) and (pref in ("auto", "gmail_oauth") or not (user and pwd))
 
     existing_keys = {
         r[0] for r in db.query(SentRecipient.dedupe_key).filter(SentRecipient.user_id == user_id).all()
@@ -3712,10 +4260,16 @@ def sync_user_sent_mail(
         if (uj.email_override or l.email or "").strip()
     }
 
+    if use_gmail_oauth:
+        return _sync_sent_via_gmail_oauth(
+            db, user_id, profile, secrets_dict, days, queued_emails, existing_keys,
+            seen_hashes=seen_hashes, max_uids=max_uids, time_budget_sec=time_budget_sec,
+        )
+
     if not (user and pwd):
         if bridge_url.startswith("https://"):
             return _sync_sent_via_gmail_bridge(db, user_id, profile, bridge_url, days, queued_emails, existing_keys, seen_hashes=seen_hashes)
-        raise RuntimeError("SMTP/IMAP credentials missing: set your Email & App Password (or updated Gmail Apps Script) in Settings & Keys.")
+        raise RuntimeError("Sent mail sync not configured: connect Gmail (1-click) or save your Email & App Password in Settings & Keys.")
 
     smtp_host = profile.smtp_host or "smtp.gmail.com"
     imap_host = profile.imap_host or ("imap.gmail.com" if "gmail" in smtp_host else smtp_host.replace("smtp.", "imap.", 1))
@@ -3741,7 +4295,7 @@ def sync_user_sent_mail(
         mailbox_used = _find_sent_mailbox(mail)
         if not mailbox_used:
             raise RuntimeError("Could not locate Sent folder on IMAP server.")
-        st_sel, _ = mail.select(mailbox_used, readonly=True)
+        st_sel, _ = mail.select(_quote_imap_mailbox(mailbox_used), readonly=True)
         if st_sel != "OK":
             raise RuntimeError(f"Could not open Sent folder {mailbox_used}.")
 
@@ -3856,8 +4410,9 @@ def maybe_sync_user_sent_mail(
     if not profile or not secrets_dict:
         return None
     has_imap = bool((profile.smtp_user or profile.contact_email or "").strip() and (secrets_dict.get("smtp_password") or "").strip())
+    has_oauth = has_gmail_oauth_credentials(secrets_dict)
     has_bridge = bool((secrets_dict.get("gmail_bridge_url") or "").strip().startswith("https://"))
-    if not (has_imap or has_bridge):
+    if not (has_oauth or has_imap or has_bridge):
         return None
     ap_st = db.query(UserAutopilotState).filter(UserAutopilotState.user_id == user_id).first()
     if ap_st and (getattr(ap_st, "last_sent_synced_at", "") or "").strip():

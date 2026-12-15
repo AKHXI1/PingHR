@@ -4,7 +4,8 @@ import {
   Github, Kanban, Mail, Play, Rocket, Sparkles, X, Zap,
 } from 'lucide-react'
 import { apiFetch } from '../api'
-import { APPS_SCRIPT_SNIPPET, STARTER_ROLE_PRESETS } from '../setupGuides'
+import { disconnectGmailOAuth, launchGmailOAuth } from '../gmailOAuth'
+import { STARTER_ROLE_PRESETS } from '../setupGuides'
 
 const STEPS = [
   { id: 1, title: '1. Resume' },
@@ -31,14 +32,16 @@ export default function OnboardingModal({
   const [locationsText, setLocationsText] = useState((profile?.search?.locations || []).join(', '))
   const [resumeFile, setResumeFile] = useState('')
   const [skills, setSkills] = useState(profile?.all_skills || [])
+  const [extractedInfo, setExtractedInfo] = useState(null)
+  const [detectedLocs, setDetectedLocs] = useState(() => (profile?.location ? [profile.location] : []))
 
   const [emailChoice, setEmailChoice] = useState(() => {
-    if (profile?.keys?.gmail_bridge_set) return 'gmail_bridge'
+    if (profile?.keys?.gmail_oauth_set) return 'gmail_oauth'
     if (profile?.keys?.brevo_key_set) return 'brevo'
-    return 'gmail_bridge'
+    if (profile?.keys?.google_oauth_available) return 'gmail_oauth'
+    return 'brevo'
   })
   const [senderEmail, setSenderEmail] = useState(profile?.apply?.smtp_user || profile?.contact_email || '')
-  const [gmailBridgeUrl, setGmailBridgeUrl] = useState('')
   const [brevoKey, setBrevoKey] = useState('')
   const [extConnected, setExtConnected] = useState(
     () => typeof document !== 'undefined' && document.documentElement?.dataset?.pinghrExt === '1'
@@ -61,8 +64,9 @@ export default function OnboardingModal({
   }, [])
 
   const keys = profile?.keys || {}
+  const googleOAuthAvailable = Boolean(keys.google_oauth_available)
   const hasAnyEmailConfigured = Boolean(
-    keys.gmail_bridge_set || keys.brevo_key_set || keys.resend_key_set || keys.smtp_password_set
+    keys.gmail_oauth_set || keys.gmail_bridge_set || keys.brevo_key_set || keys.resend_key_set || keys.smtp_password_set
   )
   const hasResume = Boolean(resumeFile || profile?.resume_filename || (profile?.resume_text || '').trim())
 
@@ -77,7 +81,39 @@ export default function OnboardingModal({
       const res = await apiFetch('/api/profile/resume', { method: 'POST', body: fd })
       setSkills(res.all_skills || [])
       setResumeFile(res.resume_filename || file.name)
-      setStepMsg(`Resume parsed cleanly! Detected ${res.resume_skills.length} skills.`)
+      const ext = res.extracted || {}
+      const prof = res.profile || {}
+      setExtractedInfo(ext)
+
+      if (ext.headline) setHeadline(ext.headline)
+      else if (prof.headline) setHeadline((cur) => cur || prof.headline)
+
+      if (ext.location) setLocation(ext.location)
+      else if (prof.location) setLocation((cur) => cur || prof.location)
+
+      if (ext.github_user) setGithubUser(ext.github_user)
+      else if (prof.github_user) setGithubUser((cur) => cur || prof.github_user)
+
+      const nextTitles = (ext.suggested_titles?.length ? ext.suggested_titles : prof.search?.titles) || []
+      if (nextTitles.length) setTitlesText(nextTitles.join(', '))
+
+      if (ext.contact_email || prof.contact_email) {
+        setSenderEmail((cur) => cur || ext.contact_email || prof.contact_email)
+      }
+      if (Array.isArray(ext.suggested_locations) && ext.suggested_locations.length) {
+        setDetectedLocs(ext.suggested_locations)
+      } else if (ext.location || prof.location) {
+        setDetectedLocs([ext.location || prof.location])
+      }
+
+      const roleCount = nextTitles.length
+      const extras = [
+        `${res.resume_skills.length} skills`,
+        roleCount ? `${roleCount} target role${roleCount > 1 ? 's' : ''}` : '',
+        ext.location || '',
+        ext.github_user ? `@${ext.github_user}` : '',
+      ].filter(Boolean).join(' · ')
+      setStepMsg(`Resume parsed cleanly! Auto-filled: ${extras}.`)
       onNotify(`Resume parsed! Detected ${res.resume_skills.length} skills.`, 'ok')
     } catch (e) {
       setErr(e.message)
@@ -166,6 +202,56 @@ export default function OnboardingModal({
     }
   }
 
+  async function handleConnectGmailOAuth() {
+    setBusy('gmail_oauth')
+    setErr('')
+    setStepMsg('')
+    try {
+      const res = await launchGmailOAuth()
+      if (res?.redirected) return
+      await onComplete?.()
+      if (res?.ok) {
+        setStepMsg(`Gmail connected as ${res.email || 'your Google account'}! Ready to send & track replies.`)
+      } else {
+        setStepMsg('Checked Gmail connection status.')
+      }
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleDisconnectGmailOAuth() {
+    setBusy('gmail_disconnect')
+    setErr('')
+    setStepMsg('')
+    try {
+      await disconnectGmailOAuth()
+      await onComplete?.()
+      setStepMsg('Disconnected Gmail account.')
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
+  async function handleTestConnectedGmail() {
+    setBusy('email')
+    setErr('')
+    setStepMsg('')
+    try {
+      const res = await apiFetch('/api/profile/test-smtp', { method: 'POST' })
+      setStepMsg(`Verified! Sending & inbox sync active via ${res.host} (${res.user}).`)
+      onNotify(`Gmail verified (${res.user})!`, 'ok')
+    } catch (e) {
+      setErr(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+
   async function handleSaveAndTestEmail() {
     if (emailChoice === 'manual_only') {
       setStep(4)
@@ -186,9 +272,6 @@ export default function OnboardingModal({
         },
       })
       const secBody = {}
-      if (emailChoice === 'gmail_bridge' && gmailBridgeUrl.trim()) {
-        secBody.gmail_bridge_url = gmailBridgeUrl.trim()
-      }
       if (emailChoice === 'brevo' && brevoKey.trim()) {
         secBody.brevo_key = brevoKey.trim()
       }
@@ -196,7 +279,7 @@ export default function OnboardingModal({
         await apiFetch('/api/profile/secrets', { method: 'PUT', body: secBody })
       }
       const res = await apiFetch('/api/profile/test-smtp', { method: 'POST' })
-      setStepMsg(`Connected! Ready to send via ${res.provider || emailChoice} (${res.user || senderEmail || 'Gmail'}).`)
+      setStepMsg(`Connected! Ready to send via ${res.provider || emailChoice} (${res.user || senderEmail || 'Email'}).`)
       onNotify(`Email verified for ${res.user || senderEmail || 'your account'}!`, 'ok')
     } catch (e) {
       setErr(e.message)
@@ -328,8 +411,20 @@ export default function OnboardingModal({
                   {skills.slice(0, 14).map((s) => <span key={s} className="pill mid">{s}</span>)}
                 </div>
               )}
+              {extractedInfo && (extractedInfo.headline || extractedInfo.location || extractedInfo.experience_years || extractedInfo.github_user || extractedInfo.suggested_titles?.length > 0) && (
+                <div style={{ fontSize: '0.78rem', color: 'var(--text)', marginTop: 10, padding: '8px 10px', borderRadius: 8, background: 'var(--panel)', border: '1px solid var(--border)' }}>
+                  <strong>Fetched from resume:</strong>{' '}
+                  {[
+                    extractedInfo.headline && `Role: ${extractedInfo.headline}`,
+                    extractedInfo.location && `Location: ${extractedInfo.location}`,
+                    extractedInfo.experience_years && `Exp: ${extractedInfo.experience_years} yrs`,
+                    extractedInfo.github_user && `GitHub: @${extractedInfo.github_user}`,
+                    extractedInfo.suggested_titles?.length ? `Target titles: ${extractedInfo.suggested_titles.join(', ')}` : '',
+                  ].filter(Boolean).join(' · ')}
+                </div>
+              )}
               <div style={{ fontSize: '0.78rem', color: 'var(--muted)', marginTop: 8 }}>
-                PingHR automatically adapts your skills order and builds a tailored PDF + Cover Letter for every matching job.
+                PingHR reads your resume to pre-fill your profile, suggest matching job titles, and tailor PDF cover letters.
               </div>
             </div>
 
@@ -338,7 +433,8 @@ export default function OnboardingModal({
                 <label className="field-label">Your Headline / Role</label>
                 <input
                   className="input"
-                  placeholder="e.g. Python & FastAPI Backend Developer"
+                  autoComplete="off"
+                  placeholder="e.g. Full Stack Engineer or Data Analyst"
                   value={headline}
                   onChange={(e) => setHeadline(e.target.value)}
                 />
@@ -348,7 +444,8 @@ export default function OnboardingModal({
                 <div style={{ display: 'flex', gap: 6 }}>
                   <input
                     className="input"
-                    placeholder="e.g. AKHXI1 or github.com/AKHXI1"
+                    autoComplete="off"
+                    placeholder="e.g. your-username or github.com/your-username"
                     value={githubUser}
                     onChange={(e) => setGithubUser(e.target.value)}
                   />
@@ -400,7 +497,7 @@ export default function OnboardingModal({
                 className="input"
                 value={titlesText}
                 onChange={(e) => setTitlesText(e.target.value)}
-                placeholder="e.g. python developer, backend engineer, software engineer"
+                placeholder="e.g. software engineer, backend developer, data analyst"
               />
             </div>
 
@@ -409,7 +506,7 @@ export default function OnboardingModal({
                 <label className="field-label">Your Home Location</label>
                 <input
                   className="input"
-                  placeholder="e.g. Kochi, India or Remote"
+                  placeholder="e.g. Austin, TX or London, UK or Remote"
                   value={location}
                   onChange={(e) => setLocation(e.target.value)}
                 />
@@ -426,8 +523,12 @@ export default function OnboardingModal({
             </div>
             <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
               <button type="button" className="btn sm" onClick={() => setLocationsText('')}>All Worldwide &amp; Local</button>
-              <button type="button" className="btn sm" onClick={() => setLocationsText('India, Remote')}>India + Remote</button>
-              <button type="button" className="btn sm" onClick={() => setLocationsText('Kochi, Bengaluru, Remote')}>Kochi / Bengaluru / Remote</button>
+              <button type="button" className="btn sm" onClick={() => setLocationsText('Remote')}>Remote Only</button>
+              {detectedLocs.map((loc) => (
+                <button key={loc} type="button" className="btn sm" onClick={() => setLocationsText(`${loc}, Remote`)}>
+                  {loc} + Remote
+                </button>
+              ))}
             </div>
 
             <div className="setup-footer">
@@ -450,11 +551,11 @@ export default function OnboardingModal({
             <div className="setup-choice-grid">
               <button
                 type="button"
-                className={`setup-choice-card ${emailChoice === 'gmail_bridge' ? 'active' : ''}`}
-                onClick={() => setEmailChoice('gmail_bridge')}
+                className={`setup-choice-card ${emailChoice === 'gmail_oauth' ? 'active' : ''}`}
+                onClick={() => setEmailChoice('gmail_oauth')}
               >
-                <strong>Gmail Apps Script</strong>
-                <span>₹0 Forever · Sends from your own Gmail</span>
+                <strong>Connect Gmail (1-Click)</strong>
+                <span>Send &amp; sync replies with Google sign-in</span>
               </button>
               <button
                 type="button"
@@ -462,7 +563,7 @@ export default function OnboardingModal({
                 onClick={() => setEmailChoice('brevo')}
               >
                 <strong>Brevo Free API</strong>
-                <span>300 emails/day free · 2-min setup</span>
+                <span>300 emails/day free · Works everywhere</span>
               </button>
               <button
                 type="button"
@@ -474,50 +575,45 @@ export default function OnboardingModal({
               </button>
             </div>
 
-            {emailChoice === 'gmail_bridge' && (
-              <div className="card" style={{ background: 'var(--input-bg)', margin: 0, display: 'grid', gap: 8 }}>
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}>
-                  <strong style={{ fontSize: '0.86rem' }}>30-Second Gmail Setup</strong>
-                  <div style={{ display: 'flex', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn sm"
-                      onClick={() => {
-                        navigator.clipboard?.writeText(APPS_SCRIPT_SNIPPET)
-                        onNotify('Apps Script code copied!', 'ok')
-                      }}
-                    >
-                      <Copy size={12} /> Copy Script
-                    </button>
-                    <a className="btn sm" href="https://script.google.com/home/start" target="_blank" rel="noreferrer">
-                      Open Apps Script <ExternalLink size={12} />
-                    </a>
+            {emailChoice === 'gmail_oauth' && (
+              <div className="card" style={{ background: 'var(--input-bg)', margin: 0, display: 'grid', gap: 10 }}>
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
+                  <div>
+                    <strong style={{ fontSize: '0.88rem' }}>1-Click Google Account Connection</strong>
+                    <div style={{ fontSize: '0.79rem', color: 'var(--muted)', marginTop: 2 }}>
+                      Emails send straight from your Gmail and replies/bounces sync automatically over HTTPS — no scripts or App Passwords needed.
+                    </div>
                   </div>
+                  {keys.gmail_oauth_set && (
+                    <span className="pill high">Connected: {keys.gmail_oauth_email || 'Gmail'}</span>
+                  )}
                 </div>
-                <ol style={{ margin: 0, paddingLeft: 18, fontSize: '0.79rem', color: 'var(--muted)', display: 'grid', gap: 3 }}>
-                  <li>Click <strong>Open Apps Script</strong> → <strong>New project</strong>, delete existing lines, paste <strong>Copy Script</strong>.</li>
-                  <li>Click <strong>Deploy → New deployment → Web app</strong> (Execute as: <strong>Me</strong>, Access: <strong>Anyone</strong>).</li>
-                  <li>Authorize Gmail access and paste the <code>https://script.google.com/macros/s/.../exec</code> URL below.</li>
-                </ol>
-                <div className="grid-2">
-                  <input
-                    className="input"
-                    placeholder="Your Gmail (you@gmail.com)"
-                    value={senderEmail}
-                    onChange={(e) => setSenderEmail(e.target.value)}
-                  />
-                  <input
-                    className="input"
-                    type="password"
-                    placeholder={keys.gmail_bridge_set ? 'Saved ✓ (paste only to replace)' : 'Paste Web App URL (/exec)'}
-                    value={gmailBridgeUrl}
-                    onChange={(e) => setGmailBridgeUrl(e.target.value)}
-                  />
-                </div>
-                <div>
-                  <button type="button" className="btn sm green" disabled={!!busy} onClick={handleSaveAndTestEmail}>
-                    <Mail size={13} /> {busy === 'email' ? 'Testing...' : 'Save & Test Gmail Connection'}
+
+                {!googleOAuthAvailable && (
+                  <div className="banner warn" style={{ marginBottom: 0, fontSize: '0.8rem' }}>
+                    1-Click Google OAuth is not configured on this server yet (requires <code>GOOGLE_CLIENT_ID</code> &amp; <code>GOOGLE_CLIENT_SECRET</code>). Select <strong>Brevo Free API</strong> above or add an App Password in <strong>Settings &amp; Keys</strong>.
+                  </div>
+                )}
+
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn sm primary"
+                    disabled={!!busy || !googleOAuthAvailable}
+                    onClick={handleConnectGmailOAuth}
+                  >
+                    <Mail size={13} /> {busy === 'gmail_oauth' ? 'Waiting for Google...' : (keys.gmail_oauth_set ? 'Reconnect Gmail' : 'Connect Gmail with Google')}
                   </button>
+                  {keys.gmail_oauth_set && (
+                    <>
+                      <button type="button" className="btn sm green" disabled={!!busy} onClick={handleTestConnectedGmail}>
+                        <CheckCircle2 size={13} /> {busy === 'email' ? 'Testing...' : 'Test Connection'}
+                      </button>
+                      <button type="button" className="btn sm" disabled={!!busy} onClick={handleDisconnectGmailOAuth}>
+                        Disconnect
+                      </button>
+                    </>
+                  )}
                 </div>
               </div>
             )}

@@ -11,11 +11,12 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 from datetime import date, datetime
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from backend.config import PREMIUM_SOURCES, ROOT_DIR
 from backend.database import db_write_lock, safe_commit
-from backend.models import JobListing, SentHash, UserDismissedJob, UserJob, UserProfile, utcnow
+from backend.models import DEFAULT_ENABLED_SOURCES, JobListing, SentHash, UserDismissedJob, UserJob, UserProfile, utcnow
 from backend.services.matcher import (
     REGION_DEFS,
     extract_experience,
@@ -53,43 +54,33 @@ ALL_SOURCES = (
     "company_careers",
 )
 
-DEFAULT_CAREER_SITES = [
-    {
-        "url": "https://www.citrusinformatics.com/jobs/",
-        "company": "Citrus Informatics",
-        "location": "Kochi, Kerala, India",
-    },
-]
+DEFAULT_CAREER_SITES: list[dict] = []
 
 ROLE_PRESETS = {
     "python": ["python developer", "django developer", "fastapi developer"],
-    "odoo": ["odoo developer", "odoo erp"],
-    "fullstack": ["full stack developer", "python full stack", "node.js developer"],
-    "backend": ["backend developer", "software engineer", "api developer"],
-    "frontend": ["frontend developer", "react developer", "angular developer"],
+    "fullstack": ["full stack developer", "software engineer", "node.js developer"],
+    "backend": ["backend developer", "backend engineer", "api developer"],
+    "frontend": ["frontend developer", "react developer", "typescript developer"],
     "ai": ["ai engineer", "ml engineer", "machine learning", "data scientist"],
+    "data": ["data analyst", "data engineer", "analytics engineer"],
+    "devops": ["devops engineer", "cloud engineer", "site reliability engineer"],
     "mobile": ["flutter developer", "mobile developer", "android developer"],
-    "fresher": ["trainee", "intern", "junior developer", "fresher"],
+    "fresher": ["junior developer", "graduate engineer", "software engineer intern"],
 }
 
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
 VERIFIED_PARTNER_DIRECTORY = [
-    {"company": "Cybrosys Technologies", "location": "Kozhikode (Calicut) / Kochi, Kerala, India", "url": "https://www.cybrosys.com", "email": "career@cybrosys.com", "title": "Odoo / Python Developer", "desc": "Leading Odoo Gold Partner in Calicut & Kochi building Odoo ERP modules, Python backends, and PostgreSQL integrations."},
-    {"company": "Steigend IT Solutions", "location": "Kochi, Kerala, India", "url": "https://www.steigendit.com", "email": "info@steigendit.com", "title": "Odoo & Python Developer", "desc": "Odoo partner in Kochi implementing custom ERP modules, FastAPI/Django APIs, and frontend dashboards."},
-    {"company": "Banibro IT Solutions", "location": "Coimbatore / Bengaluru, India", "url": "https://www.banibro.com", "email": "info@banibro.com", "title": "Odoo ERP Developer", "desc": "Odoo Gold Partner in South India delivering Python, Odoo, and PostgreSQL ERP implementations."},
-    {"company": "Silent Infotech", "location": "Surat / Ahmedabad, India", "url": "https://www.silentinfotech.com", "email": "info@silentinfotech.com", "title": "Odoo Python Developer", "desc": "Odoo Gold Partner building Python, XML, QWeb, and REST API integrations."},
-    {"company": "Entrivis Tech", "location": "Surat, Gujarat, India", "url": "https://www.entrivistech.com", "email": "career@entrivistech.com", "title": "Python / Odoo Developer", "desc": "Odoo partner developing Python ERP modules and web integrations."},
-    {"company": "Apagen Solutions", "location": "New Delhi / Gurgaon, India", "url": "https://www.apagen.com", "email": "hr@apagen.com", "title": "Odoo / Python Software Engineer", "desc": "Enterprise Odoo implementation partner working with Python, PostgreSQL, and JavaScript."},
-    {"company": "Bista Solutions UAE", "location": "Dubai, United Arab Emirates", "url": "https://www.bistasolutions.com", "email": "career@bistasolutions.com", "title": "Odoo Developer / Functional Consultant", "desc": "Odoo Gold Partner in Dubai delivering multi-module ERP rollouts, Python integrations, and POS."},
-    {"company": "Azkatech Odoo Experts", "location": "Dubai, United Arab Emirates", "url": "https://www.azkatech.com", "email": "careers@azkatech.com", "title": "Odoo Python Engineer", "desc": "Odoo partner in UAE building custom Odoo apps, Python APIs, and React portals."},
-    {"company": "Plennix Technologies", "location": "Dubai, United Arab Emirates", "url": "https://www.plennix.com", "email": "hr@plennix.com", "title": "Odoo Developer", "desc": "Odoo Gold Partner in Dubai specializing in ERP, Python, and PostgreSQL."},
-    {"company": "Camptocamp", "location": "Lausanne, Switzerland", "url": "https://www.camptocamp.com", "email": "jobs@camptocamp.com", "title": "Odoo / Python Software Engineer", "desc": "European Odoo Gold Partner developing open-source Python, Odoo, and cloud integrations."},
-    {"company": "Braintec AG", "location": "Zurich / Bern, Switzerland", "url": "https://www.braintec.com", "email": "info@braintec.com", "title": "Odoo Developer", "desc": "Swiss Odoo Gold Partner implementing enterprise Python and Odoo systems."},
-    {"company": "OBS Solutions GmbH", "location": "Cologne, Germany", "url": "https://www.obs-solutions.com", "email": "jobs@obs-solutions.com", "title": "Odoo Python Developer", "desc": "German Odoo Gold Partner building custom ERP applications."},
-    {"company": "Acuity Solutions", "location": "London, United Kingdom", "url": "https://www.acuitysolutions.co.uk", "email": "info@acuitysolutions.co.uk", "title": "ERP / Python Developer", "desc": "UK Odoo Gold Partner delivering Python ERP customizations and integrations."},
-    {"company": "Novobi LLC", "location": "Austin, TX, United States", "url": "https://www.novobi.com", "email": "careers@novobi.com", "title": "Odoo / Python Developer", "desc": "US Odoo Gold Partner building Python, PostgreSQL, and web integrations."},
-    {"company": "Port Cities Global", "location": "Singapore", "url": "https://www.portcities.net", "email": "careers@portcities.net", "title": "Odoo Python Developer", "desc": "APAC Odoo Gold Partner hiring Python/Odoo engineers across Singapore and Asia."},
+    {"company": "GitLab", "location": "Remote - Worldwide", "url": "https://about.gitlab.com/jobs/all-jobs/", "email": "", "title": "Backend / Full Stack Engineer", "desc": "All-remote DevSecOps platform hiring Python, Go, Ruby, React, TypeScript, and PostgreSQL engineers worldwide."},
+    {"company": "Canonical", "location": "Remote - Global", "url": "https://canonical.com/careers", "email": "", "title": "Python / Cloud Software Engineer", "desc": "Distributed open-source infrastructure team hiring Python, Go, Kubernetes, Linux, and DevOps engineers globally."},
+    {"company": "Automattic", "location": "Remote - Worldwide", "url": "https://automattic.com/work-with-us/", "email": "", "title": "JavaScript / Full Stack Developer", "desc": "Distributed product engineering company building web platforms with React, TypeScript, Node.js, PHP, and MySQL."},
+    {"company": "Grafana Labs", "location": "Remote - North America & Europe", "url": "https://grafana.com/about/careers/open-positions/", "email": "", "title": "Frontend / Go / DevOps Engineer", "desc": "Remote-first observability company hiring React, TypeScript, Go, Kubernetes, and cloud engineers."},
+    {"company": "Stripe", "location": "United States / UK / Ireland / Singapore / Remote", "url": "https://stripe.com/jobs/search", "email": "", "title": "Software Engineer (Backend / Full Stack)", "desc": "Global payments infrastructure engineering across Python, Java, Go, Ruby, React, TypeScript, and distributed systems."},
+    {"company": "Cloudflare", "location": "United States / UK / Germany / Singapore / Remote", "url": "https://www.cloudflare.com/careers/jobs/", "email": "", "title": "Systems / Backend / Security Engineer", "desc": "Edge network and cloud security engineering using Go, Rust, Python, TypeScript, Kubernetes, and Linux."},
+    {"company": "Databricks", "location": "United States / Netherlands / India / Remote", "url": "https://www.databricks.com/company/careers/open-positions", "email": "", "title": "Data / ML / Backend Engineer", "desc": "Data & AI platform teams hiring Python, SQL, Spark, Scala, Kubernetes, and machine learning engineers."},
+    {"company": "Postman", "location": "Bengaluru, India / San Francisco, US / Remote", "url": "https://www.postman.com/company/careers/", "email": "", "title": "Full Stack / Node.js / React Engineer", "desc": "API platform engineering teams building Node.js, TypeScript, React, microservices, and cloud tooling."},
+    {"company": "BrowserStack", "location": "Mumbai / Remote, India / Global", "url": "https://www.browserstack.com/careers", "email": "", "title": "Software / QA Automation / DevOps Engineer", "desc": "Developer testing cloud hiring JavaScript, Node.js, Python, Java, Docker, and cloud infrastructure engineers."},
+    {"company": "Careem", "location": "Dubai, United Arab Emirates / Remote", "url": "https://www.careem.com/en-ae/careers/", "email": "", "title": "Software / Data / Mobile Engineer", "desc": "MENA super-app engineering teams hiring Python, Java, Go, Kotlin, Swift, React, and AWS engineers."},
 ]
 
 _INFOPARK_IT_WORDS = {
@@ -131,7 +122,7 @@ def _src_remotive(queries: list[str], **_):
             return []
 
     seen = {}
-    qs = queries[:3]
+    qs = (queries or ["software developer"])[:3]
     with ThreadPoolExecutor(max_workers=max(1, len(qs))) as pool:
         for batch in pool.map(_one, qs):
             for j in batch:
@@ -227,8 +218,9 @@ def _src_adzuna(queries: list[str], adzuna_cfg: dict | None = None, **_):
         return []
 
     def _one(q: str):
+        country = (a.get("country") or "").strip().lower() or "us"
         url = (
-            f"https://api.adzuna.com/v1/api/jobs/{a.get('country', 'in')}/search/1"
+            f"https://api.adzuna.com/v1/api/jobs/{country}/search/1"
             f"?app_id={urllib.parse.quote(a['app_id'])}&app_key={urllib.parse.quote(a['app_key'])}"
             f"&results_per_page=50&what={urllib.parse.quote(q)}"
             + (f"&where={urllib.parse.quote(a['where'])}" if a.get("where") else "")
@@ -239,7 +231,7 @@ def _src_adzuna(queries: list[str], adzuna_cfg: dict | None = None, **_):
             return []
 
     seen = {}
-    qs = queries[:4]
+    qs = (queries or ["software developer"])[:4]
     with ThreadPoolExecutor(max_workers=max(1, len(qs))) as pool:
         for batch in pool.map(_one, qs):
             for j in batch:
@@ -811,7 +803,8 @@ def _src_workday(ats_boards: dict | None = None, queries: list[str] | None = Non
         "https://mastercard.wd1.myworkdayjobs.com/CorporateCareers",
     ]
     q_words = {w.lower() for q in (queries or []) for w in q.split() if len(w) > 2}
-    search_term = (queries or [""])[0].split()[0] if queries else ""
+    first_q = next((q.strip() for q in (queries or []) if (q or "").strip()), "")
+    search_term = first_q.split()[0] if first_q else ""
     known = known_ext_ids or set()
 
     def _fetch_site(u: str):
@@ -879,7 +872,7 @@ def _src_jsearch(queries: list[str], secrets_dict: dict | None = None, locations
         return []
     loc_hint = f" {locations[0]}" if locations else ""
     seen = {}
-    for q in queries[:4]:
+    for q in (queries or ["software developer"])[:4]:
         url = f"https://jsearch.p.rapidapi.com/search?query={urllib.parse.quote(q + loc_hint)}&page=1&num_pages=1"
         try:
             data = http_json(url, headers={
@@ -912,7 +905,7 @@ def _src_jooble(queries: list[str], secrets_dict: dict | None = None, locations:
         return []
     loc = locations[0] if locations else ""
     seen = {}
-    for q in queries[:4]:
+    for q in (queries or ["software developer"])[:4]:
         try:
             data = _http_post_json(f"https://jooble.org/api/{urllib.parse.quote(api_key)}", {"keywords": q, "location": loc})
         except Exception:
@@ -944,7 +937,7 @@ def _src_demo(**_):
 def _src_linkedin(queries=None, locations=None, known_ext_ids: set[str] | None = None, **_):
     """Fetch public LinkedIn Easy Apply (f_AL=true) job listings & job descriptions concurrently."""
     q_list = list(queries or ["software engineer"])[:2]
-    loc_list = list(locations or ["India", "Remote"])[:2]
+    loc_list = list(locations or ["Remote"])[:2]
     pairs = [(q, loc) for q in q_list for loc in loc_list]
     known = known_ext_ids or set()
 
@@ -1063,39 +1056,46 @@ def _clean_str(val, max_len: int | None = None) -> str:
     return s[:max_len] if max_len is not None else s
 
 
-def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, seen_keys: set[tuple[str, str]]) -> list[JobListing]:
+def _upsert_listings_batch(
+    db: Session,
+    items: list[dict],
+    default_source: str,
+    seen_keys: set[tuple[str, str]],
+    owner_user_id: int | None = None,
+) -> list[JobListing]:
     """Batch upsert scraped listings using a single IN query instead of N+1 SELECT+flush loops."""
-    prepared: list[tuple[str, str, dict]] = []
-    by_src: dict[str, list[str]] = {}
+    prepared: list[tuple[str, str, int | None, dict]] = []
+    by_bucket: dict[tuple[str, int | None], list[str]] = {}
     for item in items:
         raw_src = _clean_str(item.get("source") or default_source or "unknown", 50)
         raw_ext = _clean_str(item.get("ext_id"), 255)
+        row_owner = owner_user_id if raw_src == "company_careers" else None
         if not raw_ext or (raw_src, raw_ext) in seen_keys:
             continue
         seen_keys.add((raw_src, raw_ext))
-        prepared.append((raw_src, raw_ext, item))
-        by_src.setdefault(raw_src, []).append(raw_ext)
+        prepared.append((raw_src, raw_ext, row_owner, item))
+        by_bucket.setdefault((raw_src, row_owner), []).append(raw_ext)
 
     if not prepared:
         return []
 
-    existing_map: dict[tuple[str, str], JobListing] = {}
-    for src, ext_ids in by_src.items():
+    existing_map: dict[tuple[str, str, int | None], JobListing] = {}
+    for (src, row_owner), ext_ids in by_bucket.items():
         # Chunk to stay well within SQLite variable limits
         for i in range(0, len(ext_ids), 400):
             chunk = ext_ids[i : i + 400]
-            rows = (
-                db.query(JobListing)
-                .filter(JobListing.source == src, JobListing.ext_id.in_(chunk))
-                .all()
-            )
-            for row in rows:
-                existing_map[(row.source, row.ext_id)] = row
+            q = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id.in_(chunk))
+            if row_owner is None:
+                q = q.filter(JobListing.owner_user_id.is_(None))
+            else:
+                q = q.filter(JobListing.owner_user_id == row_owner)
+            for row in q.all():
+                existing_map[(row.source, row.ext_id, row.owner_user_id)] = row
 
     now = utcnow()
     out: list[JobListing] = []
     new_objs: list[JobListing] = []
-    for raw_src, raw_ext, item in prepared:
+    for raw_src, raw_ext, row_owner, item in prepared:
         raw_desc_full = str(item.get("description") or "")
         desc_clean = _clean_str(raw_desc_full, 3000)
         raw_email = _clean_str(item.get("email") or find_email_in_text(raw_desc_full), 255)
@@ -1106,7 +1106,7 @@ def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, 
         apply_url_val = _clean_str(item.get("apply_url"))
         posted_val = _clean_str(item.get("posted"), 100)
 
-        existing = existing_map.get((raw_src, raw_ext))
+        existing = existing_map.get((raw_src, raw_ext, row_owner))
         if existing:
             if title_val:
                 existing.title = title_val
@@ -1128,6 +1128,7 @@ def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, 
             out.append(existing)
         else:
             listing = JobListing(
+                owner_user_id=row_owner,
                 source=raw_src,
                 ext_id=raw_ext,
                 title=title_val,
@@ -1147,16 +1148,20 @@ def _upsert_listings_batch(db: Session, items: list[dict], default_source: str, 
     return out
 
 
-def _upsert_listing(db: Session, item: dict) -> JobListing:
+def _upsert_listing(db: Session, item: dict, owner_user_id: int | None = None) -> JobListing:
     src = _clean_str(item.get("source") or "unknown", 50)
     ext_id = _clean_str(item.get("ext_id"), 255)
-    existing = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id).first()
+    row_owner = owner_user_id if src == "company_careers" else None
+    q = db.query(JobListing).filter(JobListing.source == src, JobListing.ext_id == ext_id)
+    q = q.filter(JobListing.owner_user_id.is_(None) if row_owner is None else JobListing.owner_user_id == row_owner)
+    existing = q.first()
     desc_clean = _clean_str(item.get("description"), 3000)
     raw_email = _clean_str(item.get("email") or find_email_in_text(desc_clean), 255)
     title_val = _clean_str(item.get("title"), 300)
     company_val = _clean_str(item.get("company"), 200)
     loc_val = _clean_str(item.get("location"), 250)
     url_val = _clean_str(item.get("url"))
+    apply_url_val = _clean_str(item.get("apply_url"))
     posted_val = _clean_str(item.get("posted"), 100)
     if existing:
         if title_val:
@@ -1167,6 +1172,8 @@ def _upsert_listing(db: Session, item: dict) -> JobListing:
             existing.location = loc_val
         if url_val:
             existing.url = url_val
+        if apply_url_val and not existing.apply_url:
+            existing.apply_url = apply_url_val
         if desc_clean:
             existing.description = desc_clean
         if raw_email and not existing.email:
@@ -1176,12 +1183,14 @@ def _upsert_listing(db: Session, item: dict) -> JobListing:
         existing.fetched_at = utcnow()
         return existing
     listing = JobListing(
+        owner_user_id=row_owner,
         source=src,
         ext_id=ext_id,
         title=title_val,
         company=company_val,
         location=loc_val,
         url=url_val,
+        apply_url=apply_url_val,
         description=desc_clean,
         posted=posted_val,
         email=raw_email,
@@ -1233,10 +1242,10 @@ def fetch_and_score_for_user(
     if not skills:
         raise RuntimeError("No skills detected yet. Upload your resume or add custom skills in your Profile first.")
 
-    titles = _loads_list(profile.search_titles_json) or ["software engineer", "developer"]
+    titles = _loads_list(profile.search_titles_json)
     exclude = _loads_list(profile.search_exclude_json)
     locations = _loads_list(profile.search_locations_json)
-    configured_enabled = _loads_list(profile.enabled_sources_json) or ["remotive", "remoteok", "arbeitnow", "jobicy"]
+    configured_enabled = _loads_list(profile.enabled_sources_json) or list(DEFAULT_ENABLED_SOURCES)
 
     clean_role = (role or "").strip()
     if clean_role:
@@ -1272,7 +1281,7 @@ def fetch_and_score_for_user(
     gh = _loads_dict(profile.github_cache_json)
     min_score = profile.min_score or 20
     max_exp = profile.max_experience_years or 3
-    adzuna_country = profile.adzuna_country or "in"
+    adzuna_country = (profile.adzuna_country or "").strip().lower()
     adzuna_where = profile.adzuna_where or ""
     ats_boards = _loads_dict(getattr(profile, "ats_boards_json", "{}") or "{}")
     # Close any open read transaction before network scraping so SQLite never holds a shared lock
@@ -1282,7 +1291,7 @@ def fetch_and_score_for_user(
         adzuna_cfg = {
             "app_id": secrets_dict.get("adzuna_app_id", ""),
             "app_key": secrets_dict.get("adzuna_app_key", ""),
-            "country": adzuna_country,
+            "country": adzuna_country or "us",
             "where": adzuna_where,
         }
         if sel_regions:
@@ -1296,12 +1305,21 @@ def fetch_and_score_for_user(
         known_by_source: dict[str, set[str]] = {}
         detail_sources = [s for s in valid_sources if s in ("infopark", "technopark", "cyberpark", "company_careers", "workday", "smartrecruiters", "linkedin")]
         if detail_sources:
-            for src_val, ext_val in (
-                db.query(JobListing.source, JobListing.ext_id)
-                .filter(JobListing.source.in_(detail_sources))
-                .all()
-            ):
-                known_by_source.setdefault(src_val, set()).add(ext_val)
+            public_detail = [s for s in detail_sources if s != "company_careers"]
+            if public_detail:
+                for src_val, ext_val in (
+                    db.query(JobListing.source, JobListing.ext_id)
+                    .filter(JobListing.source.in_(public_detail), JobListing.owner_user_id.is_(None))
+                    .all()
+                ):
+                    known_by_source.setdefault(src_val, set()).add(ext_val)
+            if "company_careers" in detail_sources:
+                for src_val, ext_val in (
+                    db.query(JobListing.source, JobListing.ext_id)
+                    .filter(JobListing.source == "company_careers", JobListing.owner_user_id == user_id)
+                    .all()
+                ):
+                    known_by_source.setdefault(src_val, set()).add(ext_val)
 
         # Close read txn before network scraping
         db.commit()
@@ -1320,7 +1338,7 @@ def fetch_and_score_for_user(
                         if isinstance(s, (str, dict))
                     )
                 )
-                return (name, c_urls)
+                return (name, user_id, c_urls)
             return (name,)
 
         def _fetch_one(name):
@@ -1340,6 +1358,7 @@ def fetch_and_score_for_user(
                     secrets_dict=secrets_dict,
                     locations=region_locs,
                     known_ext_ids=known_by_source.get(name),
+                    owner_user_id=user_id,
                 )
                 if name != "demo":
                     with _SOURCE_CACHE_LOCK:
@@ -1359,7 +1378,13 @@ def fetch_and_score_for_user(
                     continue
                 with db_write_lock:
                     try:
-                        upserted = _upsert_listings_batch(db, raw_items, name, fetched_seen_keys)
+                        upserted = _upsert_listings_batch(
+                            db,
+                            raw_items,
+                            name,
+                            fetched_seen_keys,
+                            owner_user_id=(user_id if name == "company_careers" else None),
+                        )
                         safe_commit(db)
                         catalog_listings.extend(upserted)
                         source_stats[name] = f"{len(upserted)} (cached)" if was_cached else len(upserted)
@@ -1373,14 +1398,25 @@ def fetch_and_score_for_user(
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
 
-    # Also include existing shared catalog items matching enabled sources so new users get instant matches
+    # Include shared public catalog items plus only this user's own company_careers listings
+    target_sources = enabled if not demo else ["demo"]
+    public_sources = [s for s in target_sources if s != "company_careers"]
+    ownership_filters = []
+    if public_sources:
+        ownership_filters.append(
+            and_(JobListing.source.in_(public_sources), JobListing.owner_user_id.is_(None))
+        )
+    if not demo and "company_careers" in target_sources:
+        ownership_filters.append(
+            and_(JobListing.source == "company_careers", JobListing.owner_user_id == user_id)
+        )
     all_listings = (
         db.query(JobListing)
-        .filter(JobListing.source.in_(enabled if not demo else ["demo"]))
+        .filter(or_(*ownership_filters))
         .order_by(JobListing.id.desc())
         .limit(5000)
         .all()
-    )
+    ) if ownership_filters else []
     by_id = {l.id: l for l in catalog_listings}
     for l in all_listings:
         by_id.setdefault(l.id, l)
@@ -1574,10 +1610,12 @@ def seed_partners_for_user(db: Session, user_id: int, profile: UserProfile, secr
     for p in VERIFIED_PARTNER_DIRECTORY:
         if reg_kws and not any(kw in p["location"].lower() for kw in reg_kws):
             continue
-        ok, _ = verify_email_deliverability(db, user_id, p["email"], excluded_domains=excluded_domains, check_mx=bool(profile.verify_mx))
-        if not ok:
-            skipped += 1
-            continue
+        p_email = (p.get("email") or "").strip()
+        if p_email:
+            ok, _ = verify_email_deliverability(db, user_id, p_email, excluded_domains=excluded_domains, check_mx=bool(profile.verify_mx))
+            if not ok:
+                skipped += 1
+                continue
         ext_id = f"partner-{re.sub(r'[^a-z0-9]+', '-', p['company'].lower()).strip('-')}"
         listing = _upsert_listing(db, {
             "source": "partners",
@@ -1586,23 +1624,24 @@ def seed_partners_for_user(db: Session, user_id: int, profile: UserProfile, secr
             "company": p["company"],
             "location": p["location"],
             "url": p["url"],
+            "apply_url": p.get("apply_url") or p["url"],
             "description": p["desc"],
             "posted": date.today().isoformat(),
-            "email": p["email"],
+            "email": p_email,
         })
         existing_uj = db.query(UserJob).filter(UserJob.user_id == user_id, UserJob.job_id == listing.id).first()
         if existing_uj:
             continue
-        sc, matched, _ = score_job(
+        sc, matched, exp_lbl = score_job(
             {"title": p["title"], "description": p["desc"], "location": p["location"]},
             skills, titles, [], [], max_exp=profile.max_experience_years or 3,
         )
         uj = UserJob(
             user_id=user_id,
             job_id=listing.id,
-            score=max(sc or 0.0, 75.0),
+            score=round(float(sc or 0.0), 1),
             matched_skills_json=json.dumps(matched),
-            exp_label="0-2 yrs (Partner)",
+            exp_label=exp_lbl or "All Levels",
             status="new",
         )
         letter, subject, fit_reason = generate_cover_letter(
@@ -1767,9 +1806,11 @@ def _company_from_host(url: str) -> str:
     return " ".join(w.capitalize() for w in words.split()) or "Company"
 
 
-def _career_ext_id(url: str) -> str:
+def _career_ext_id(url: str, owner_user_id: int | None = None) -> str:
     norm = url.split("#")[0].rstrip("/")
     digest = hashlib.sha1(norm.encode("utf-8", errors="ignore")).hexdigest()[:16]
+    if owner_user_id is not None:
+        return f"u{owner_user_id}-career-{digest}"
     return f"career-{digest}"
 
 
@@ -1836,6 +1877,7 @@ def _parse_career_page_single(
     title_hint: str = "",
     company_hint: str = "",
     location_hint: str = "",
+    owner_user_id: int | None = None,
 ) -> tuple[dict | None, list[tuple[str, str]]]:
     parser = _CareerHTMLParser(page_url)
     try:
@@ -1931,7 +1973,7 @@ def _parse_career_page_single(
     posted = str(jp.get("datePosted") or "")[:32] or date.today().isoformat()
     item = {
         "source": "company_careers",
-        "ext_id": _career_ext_id(page_url),
+        "ext_id": _career_ext_id(page_url, owner_user_id=owner_user_id),
         "title": title[:250],
         "company": company[:200],
         "location": location[:180],
@@ -1985,6 +2027,7 @@ def scrape_career_page_items(
     exclude: list[str] | None = None,
     known_ext_ids: set[str] | None = None,
     max_siblings: int = 18,
+    owner_user_id: int | None = None,
 ) -> list[dict]:
     """Scrape a direct company career/job URL and optionally crawl sibling job links on the same domain."""
     clean_url = (url or "").strip()
@@ -2003,6 +2046,7 @@ def scrape_career_page_items(
         title_hint=title_hint,
         company_hint=company_hint,
         location_hint=location_hint,
+        owner_user_id=owner_user_id,
     )
 
     known = known_ext_ids or set()
@@ -2017,7 +2061,7 @@ def scrape_career_page_items(
     if scan_directory and sibling_links:
         candidates = []
         for sub_url, sub_title in sibling_links:
-            eid = _career_ext_id(sub_url)
+            eid = _career_ext_id(sub_url, owner_user_id=owner_user_id)
             if eid in seen_ext or eid in known:
                 continue
             if ex_low and any(ex in sub_title.lower() for ex in ex_low):
@@ -2048,6 +2092,7 @@ def scrape_career_page_items(
                     title_hint=s_title,
                     company_hint=inferred_company,
                     location_hint=inferred_loc,
+                    owner_user_id=owner_user_id,
                 )
                 return sub_item
             except Exception:
@@ -2068,7 +2113,7 @@ def _get_user_career_sites(profile: UserProfile | None) -> list[dict]:
     raw_sites = ats_cfg.get("career_sites") or []
     out: list[dict] = []
     seen_urls: set[str] = set()
-    for entry in [*raw_sites, *DEFAULT_CAREER_SITES]:
+    for entry in raw_sites:
         if isinstance(entry, str):
             u = entry.strip()
             meta = {"url": u, "company": _company_from_host(u), "location": ""}
@@ -2115,11 +2160,17 @@ def _save_user_career_site(db: Session, profile: UserProfile, url: str, company:
     return True
 
 
-def _src_company_careers(ats_boards: dict | None = None, exclude: list[str] | None = None, known_ext_ids: set[str] | None = None, **_):
+def _src_company_careers(
+    ats_boards: dict | None = None,
+    exclude: list[str] | None = None,
+    known_ext_ids: set[str] | None = None,
+    owner_user_id: int | None = None,
+    **_,
+):
     raw_sites = (ats_boards or {}).get("career_sites") or []
     merged: list[dict] = []
     seen_urls: set[str] = set()
-    for entry in [*raw_sites, *DEFAULT_CAREER_SITES]:
+    for entry in raw_sites:
         if isinstance(entry, str):
             u, comp, loc = entry.strip(), _company_from_host(entry), ""
         elif isinstance(entry, dict):
@@ -2150,6 +2201,7 @@ def _src_company_careers(ats_boards: dict | None = None, exclude: list[str] | No
                 exclude=exclude,
                 known_ext_ids=known_ext_ids,
                 max_siblings=12,
+                owner_user_id=owner_user_id,
             )
         except Exception:
             return []
@@ -2189,7 +2241,7 @@ def import_and_match_job_url(
         raise ValueError("Please enter a valid http:// or https:// job or careers URL.")
 
     skills = get_profile_skills(profile)
-    titles = _loads_list(profile.search_titles_json) or ["software engineer", "developer"]
+    titles = _loads_list(profile.search_titles_json)
     exclude = _loads_list(profile.search_exclude_json)
     locations = _loads_list(profile.search_locations_json)
     max_exp = profile.max_experience_years if profile.max_experience_years is not None else 3
@@ -2203,6 +2255,7 @@ def import_and_match_job_url(
         scan_directory=scan_directory,
         exclude=None,
         max_siblings=18,
+        owner_user_id=user_id,
     )
     if not items:
         raise ValueError("No readable job postings found at that URL. Try opening the page in Chrome and using the PingHR extension button.")
@@ -2214,7 +2267,7 @@ def import_and_match_job_url(
     summary_items: list[dict] = []
 
     for item in items:
-        listing = _upsert_listing(db, item)
+        listing = _upsert_listing(db, item, owner_user_id=user_id)
         if not listing.email and item.get("email"):
             listing.email = _clean_str(item["email"], 255)
 

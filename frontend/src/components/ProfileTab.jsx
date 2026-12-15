@@ -15,10 +15,10 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
   const [customSkills, setCustomSkills] = useState([])
   const [newSkill, setNewSkill] = useState('')
   const [resumeText, setResumeText] = useState('')
-  const [authCountries, setAuthCountries] = useState('India')
-  const [reqSponsorship, setReqSponsorship] = useState(true)
-  const [expYears, setExpYears] = useState('1')
-  const [noticePeriod, setNoticePeriod] = useState('Immediate')
+  const [authCountries, setAuthCountries] = useState('')
+  const [reqSponsorship, setReqSponsorship] = useState(false)
+  const [expYears, setExpYears] = useState('')
+  const [noticePeriod, setNoticePeriod] = useState('')
   const [expectedSalary, setExpectedSalary] = useState('')
   const [willingRelocate, setWillingRelocate] = useState(true)
   const [declineEeo, setDeclineEeo] = useState(true)
@@ -53,10 +53,10 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
     setCustomSkills(profile.custom_skills || [])
     setResumeText(profile.resume_text || '')
     const ad = profile.ats_defaults || {}
-    setAuthCountries((ad.work_authorized_countries || ['India']).join(', '))
-    setReqSponsorship(ad.requires_sponsorship ?? true)
-    setExpYears(String(ad.experience_years ?? '1'))
-    setNoticePeriod(ad.notice_period ?? 'Immediate')
+    setAuthCountries((ad.work_authorized_countries || []).join(', '))
+    setReqSponsorship(ad.requires_sponsorship ?? false)
+    setExpYears(String(ad.experience_years ?? ''))
+    setNoticePeriod(ad.notice_period ?? '')
     setExpectedSalary(ad.expected_salary ?? '')
     setWillingRelocate(ad.willing_to_relocate ?? true)
     setDeclineEeo(ad.decline_eeo ?? true)
@@ -311,21 +311,21 @@ export default function ProfileTab({ profile, onReloadProfile, onReloadJobs, onN
         <div className="grid-3">
           <div className="field">
             <label className="field-label">Authorized Work Countries</label>
-            <input className="input" value={authCountries} onChange={(e) => setAuthCountries(e.target.value)} placeholder="India" />
+            <input className="input" value={authCountries} onChange={(e) => setAuthCountries(e.target.value)} placeholder="e.g. United States, UK, India" />
           </div>
           <div className="field">
             <label className="field-label">Years of Experience</label>
-            <input className="input" value={expYears} onChange={(e) => setExpYears(e.target.value)} placeholder="1" />
+            <input className="input" value={expYears} onChange={(e) => setExpYears(e.target.value)} placeholder="e.g. 2" />
           </div>
           <div className="field">
             <label className="field-label">Notice Period / Availability</label>
-            <input className="input" value={noticePeriod} onChange={(e) => setNoticePeriod(e.target.value)} placeholder="Immediate" />
+            <input className="input" value={noticePeriod} onChange={(e) => setNoticePeriod(e.target.value)} placeholder="e.g. Immediate or 2 weeks" />
           </div>
         </div>
         <div className="grid-2" style={{ alignItems: 'center' }}>
           <div className="field">
             <label className="field-label">Expected Salary (optional, leave blank to skip)</label>
-            <input className="input" value={expectedSalary} onChange={(e) => setExpectedSalary(e.target.value)} placeholder="e.g. 6 LPA or leave blank" />
+            <input className="input" value={expectedSalary} onChange={(e) => setExpectedSalary(e.target.value)} placeholder="e.g. $85,000 or leave blank" />
           </div>
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 14, paddingTop: 10, fontSize: '0.84rem' }}>
             <label style={{ display: 'flex', gap: 6, alignItems: 'center' }}>

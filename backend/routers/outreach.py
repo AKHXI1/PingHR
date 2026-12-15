@@ -10,6 +10,7 @@ from backend.services.outreach import (
     apply_user_jobs_batch,
     check_user_replies,
     get_radar_hubs,
+    has_inbox_monitoring_configured,
     recheck_skipped_and_failed_jobs,
     refresh_job_next_step_notes,
     send_follow_ups_batch,
@@ -24,6 +25,7 @@ def _secrets_dict(sec: UserSecrets | None) -> dict:
         return {}
     return {
         "smtp_password": decrypt_secret(sec.smtp_password_enc),
+        "gmail_oauth_json": decrypt_secret(getattr(sec, "gmail_oauth_json_enc", "")),
         "gmail_bridge_url": decrypt_secret(getattr(sec, "gmail_bridge_url_enc", "")),
         "brevo_api_key": decrypt_secret(getattr(sec, "brevo_api_key_enc", "")),
         "resend_api_key": decrypt_secret(getattr(sec, "resend_api_key_enc", "")),
@@ -116,7 +118,7 @@ def analyze_jobs_next_steps(current_user: User = Depends(get_current_user), db: 
     secrets_dict = _secrets_dict(sec)
     inbox_res = {"checked": 0, "matched": 0, "new_replies": 0, "bounces": 0}
     imap_err = ""
-    if prof and (prof.smtp_user or prof.contact_email) and secrets_dict.get("smtp_password"):
+    if has_inbox_monitoring_configured(prof, secrets_dict):
         try:
             inbox_res = check_user_replies(db, current_user.id, prof, secrets_dict)
         except Exception as e:
