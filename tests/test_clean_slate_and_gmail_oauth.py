@@ -391,8 +391,8 @@ def _test_e2e_api_onboarding_and_oauth(tmp_dir: Path):
     env_no_oauth["APP_SECRET_KEY"] = "test_clean_slate_secret"
     env_no_oauth["PYTHONUNBUFFERED"] = "1"
     env_no_oauth.pop("DATABASE_URL", None)
-    env_no_oauth.pop("GOOGLE_CLIENT_ID", None)
-    env_no_oauth.pop("GOOGLE_CLIENT_SECRET", None)
+    env_no_oauth["GOOGLE_CLIENT_ID"] = ""
+    env_no_oauth["GOOGLE_CLIENT_SECRET"] = ""
 
     log_file = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen(

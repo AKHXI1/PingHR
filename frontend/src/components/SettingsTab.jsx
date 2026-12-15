@@ -469,7 +469,9 @@ export default function SettingsTab({ profile, isPremium = false, onRequestPremi
           </div>
           {!keys.google_oauth_available && (
             <div className="banner warn" style={{ marginBottom: 0, fontSize: '0.78rem' }}>
-              Google OAuth is not configured on this server yet (missing <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>). Use <strong>Brevo API Key</strong> or <strong>SMTP App Password</strong> below.
+              <span>
+                Google OAuth is not configured on this server yet (missing <code>GOOGLE_CLIENT_ID</code> / <code>GOOGLE_CLIENT_SECRET</code>). Use <strong>Brevo API Key</strong> or <strong>SMTP App Password</strong> below.
+              </span>
             </div>
           )}
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>

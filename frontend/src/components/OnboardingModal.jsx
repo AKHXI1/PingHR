@@ -591,7 +591,9 @@ export default function OnboardingModal({
 
                 {!googleOAuthAvailable && (
                   <div className="banner warn" style={{ marginBottom: 0, fontSize: '0.8rem' }}>
-                    1-Click Google OAuth is not configured on this server yet (requires <code>GOOGLE_CLIENT_ID</code> &amp; <code>GOOGLE_CLIENT_SECRET</code>). Select <strong>Brevo Free API</strong> above or add an App Password in <strong>Settings &amp; Keys</strong>.
+                    <span>
+                      1-Click Google OAuth is not configured on this server yet (requires <code>GOOGLE_CLIENT_ID</code> &amp; <code>GOOGLE_CLIENT_SECRET</code>). Select <strong>Brevo Free API</strong> above or add an App Password in <strong>Settings &amp; Keys</strong>.
+                    </span>
                   </div>
                 )}
 

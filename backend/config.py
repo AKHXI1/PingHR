@@ -6,6 +6,12 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT_DIR / ".env", override=False)
+except Exception:
+    pass
 DATA_DIR = Path(os.environ.get("JOBPILOT_DATA_DIR", ROOT_DIR / "data"))
 UPLOADS_DIR = DATA_DIR / "uploads"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
