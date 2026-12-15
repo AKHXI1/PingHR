@@ -1,4 +1,4 @@
-const RENDER_HEALTH_URL = 'https://pinghr.onrender.com/api/health'
+const RENDER_HEALTH_URL = 'https://pinghr.onrender.com/api/health?db=1'
 
 let _wakePromise = null
 
@@ -30,7 +30,10 @@ export function wakeRenderBackend(maxWaitMs = 35000) {
 
 function isProxyColdStartFailure(status, text) {
   if (status === 502 || status === 503 || status === 504) return true
-  const low = String(text || '').toLowerCase()
+  const low = String(text || '').trim().toLowerCase()
+  if (status === 500 && (low === 'internal server error' || low.includes('waking up') || low.includes('reconnecting'))) {
+    return true
+  }
   return (
     low.includes('router_external_target_error') ||
     low.includes('function_invocation_timeout') ||
@@ -72,7 +75,10 @@ export async function apiFetch(path, options = {}) {
     if (res.status === 204) return null
     text = await res.text()
     if (isProxyColdStartFailure(res.status, text) && attempt < maxAttempts) {
-      await wakeRenderBackend(30000)
+      const woke = await wakeRenderBackend(30000)
+      if (!woke) {
+        await new Promise((r) => setTimeout(r, 2000 * attempt))
+      }
       continue
     }
     break
@@ -92,6 +98,8 @@ export async function apiFetch(path, options = {}) {
       msg = 'Backend server is waking up or busy (Render timeout). Wait 15–20 seconds and retry — or use Start 24/7 Autopilot for heavy syncing.'
     } else if (res.status === 503 && (!data?.detail || rawLow.startsWith('<!doctype') || rawLow.includes('service unavailable'))) {
       msg = 'Backend server is waking up or finishing a deploy (503). Wait 15–20 seconds and retry.'
+    } else if (res.status === 500 && rawLow === 'internal server error') {
+      msg = 'Backend or database is waking up from idle sleep. Wait 10–15 seconds and click Sign In again.'
     } else if (rawLow.startsWith('<!doctype')) {
       msg = res.status === 502 || res.status === 504
         ? `Server busy or timed out (${res.status}). Wait a moment and retry, or filter by 1–2 Regions in Jobs.`

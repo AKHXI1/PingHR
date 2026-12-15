@@ -1,9 +1,10 @@
 from fastapi import APIRouter, Cookie, Depends, HTTPException, Response, status
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from backend.config import COOKIE_SECURE, FREE_DAILY_CAP, PREMIUM_DAILY_CAP, SESSION_COOKIE_NAME, SESSION_TTL_DAYS
-from backend.database import get_db, safe_commit
+from backend.database import engine, get_db, safe_commit
 from backend.models import User, UserAutopilotState, UserProfile, UserSecrets
 from backend.security import (
     create_session,
@@ -57,50 +58,74 @@ def _user_payload(user: User) -> dict:
     }
 
 
+def _run_auth_with_reconnect(db: Session, fn):
+    for attempt in range(2):
+        try:
+            return fn()
+        except OperationalError:
+            try:
+                db.rollback()
+                engine.dispose()
+            except Exception:
+                pass
+            if attempt >= 1:
+                raise
+
+
 @router.post("/register")
 def register(payload: RegisterIn, response: Response, db: Session = Depends(get_db)):
     clean_email = payload.email.strip().lower()
     if "@" not in clean_email or "." not in clean_email.split("@")[-1]:
         raise HTTPException(status_code=400, detail="Please enter a valid email address.")
-    if db.query(User).filter(User.email == clean_email).first():
-        raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
-    user = User(
-        email=clean_email,
-        full_name=payload.full_name.strip(),
-        password_hash=hash_password(payload.password),
-    )
-    db.add(user)
-    db.flush()
+    def _do_register():
+        if db.query(User).filter(User.email == clean_email).first():
+            raise HTTPException(status_code=409, detail="An account with this email already exists.")
 
-    db.add(UserProfile(
-        user_id=user.id,
-        full_name=user.full_name,
-        contact_email=clean_email,
-        smtp_user=clean_email,
-    ))
-    db.add(UserSecrets(user_id=user.id))
-    db.add(UserAutopilotState(user_id=user.id))
-    db.commit()
-    db.refresh(user)
+        user = User(
+            email=clean_email,
+            full_name=payload.full_name.strip(),
+            password_hash=hash_password(payload.password),
+        )
+        db.add(user)
+        db.flush()
 
-    token = create_session(db, user.id)
+        db.add(UserProfile(
+            user_id=user.id,
+            full_name=user.full_name,
+            contact_email=clean_email,
+            smtp_user=clean_email,
+        ))
+        db.add(UserSecrets(user_id=user.id))
+        db.add(UserAutopilotState(user_id=user.id))
+        db.commit()
+        db.refresh(user)
+
+        token = create_session(db, user.id)
+        return token, _user_payload(user)
+
+    token, user_out = _run_auth_with_reconnect(db, _do_register)
     _set_session_cookie(response, token)
-    return {"ok": True, "user": _user_payload(user)}
+    return {"ok": True, "user": user_out}
 
 
 @router.post("/login")
 def login(payload: LoginIn, response: Response, db: Session = Depends(get_db)):
     clean_email = payload.email.strip().lower()
-    user = db.query(User).filter(User.email == clean_email).first()
-    if not user or not verify_password(payload.password, user.password_hash):
-        raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
-    if not getattr(user, "is_active", True):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been suspended. Contact admin.")
 
-    token = create_session(db, user.id)
+    def _do_login():
+        user = db.query(User).filter(User.email == clean_email).first()
+        if not user or not verify_password(payload.password, user.password_hash):
+            raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail="Invalid email or password.")
+        if not getattr(user, "is_active", True):
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Your account has been suspended. Contact admin.")
+
+        token = create_session(db, user.id)
+        return token, _user_payload(user)
+
+    token, user_out = _run_auth_with_reconnect(db, _do_login)
     _set_session_cookie(response, token)
-    return {"ok": True, "user": _user_payload(user)}
+    return {"ok": True, "user": user_out}
 
 
 @router.post("/logout")

@@ -362,6 +362,16 @@ def _test_unit_isolation_and_gmail_oauth(tmp_dir: Path):
 
         disc_res = gmail_oauth_disconnect(current_user=u_oauth, db=db)
         assert disc_res["ok"] is True and disc_res["keys"]["gmail_oauth_set"] is False
+
+        # Health DB check & OperationalError -> clean 503 handler
+        import asyncio
+        from sqlalchemy.exc import OperationalError
+        from backend.main import handle_db_operational_error, health as health_fn
+
+        h_ok = health_fn(db=1)
+        assert h_ok["ok"] is True and h_ok["db"] is True
+        err_resp = asyncio.run(handle_db_operational_error(fake_req, OperationalError("SELECT 1", {}, Exception("lost"))))
+        assert err_resp.status_code == 503
     finally:
         db.close()
         from backend.database import engine as _eng

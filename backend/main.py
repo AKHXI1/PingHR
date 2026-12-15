@@ -1,13 +1,15 @@
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.exc import OperationalError
 
 from backend.config import ADMIN_PASSWORD_GENERATED, ADMIN_USERNAME, DATA_DIR, FRONTEND_ORIGINS, ROOT_DIR
-from backend.database import init_db
+from backend.database import engine, init_db
 from backend.routers import admin, ats, auth, feedback, jobs, outreach, profile, resume
 from backend.services.autopilot import autopilot_manager
 
@@ -23,6 +25,19 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="PingHR Multi-User API", version="2.0.0", lifespan=lifespan)
+
+
+@app.exception_handler(OperationalError)
+async def handle_db_operational_error(request: Request, exc: OperationalError):
+    """Dispose broken DB pool sockets and return HTTP 503 so clients auto-retry cleanly."""
+    try:
+        engine.dispose()
+    except Exception:
+        pass
+    return JSONResponse(
+        status_code=503,
+        content={"detail": "Database is waking up or reconnecting. Wait a few seconds and retry."},
+    )
 
 app.add_middleware(
     CORSMiddleware,
@@ -44,7 +59,11 @@ app.include_router(admin.router)
 
 
 @app.get("/api/health")
-def health():
+def health(db: int = 0):
+    if db:
+        with engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return {"ok": True, "service": "pinghr", "db": True}
     return {"ok": True, "service": "pinghr"}
 
 

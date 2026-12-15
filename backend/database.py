@@ -7,10 +7,15 @@ from sqlalchemy.orm import declarative_base, sessionmaker
 from backend.config import DATABASE_URL
 
 is_sqlite = DATABASE_URL.startswith("sqlite")
-connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {}
+connect_args = {"check_same_thread": False, "timeout": 30} if is_sqlite else {"connect_timeout": 12}
 db_write_lock = threading.RLock()
 
-engine = create_engine(DATABASE_URL, connect_args=connect_args, pool_pre_ping=True)
+engine = create_engine(
+    DATABASE_URL,
+    connect_args=connect_args,
+    pool_pre_ping=True,
+    **({} if is_sqlite else {"pool_recycle": 240}),
+)
 
 if is_sqlite:
     @event.listens_for(engine, "connect")
@@ -51,6 +56,19 @@ def init_db():
     import json
     import backend.models  # noqa: F401
     from sqlalchemy import inspect, text
+
+    for attempt in range(4):
+        try:
+            _run_init_db_once(json, backend.models, inspect, text)
+            return
+        except OperationalError:
+            engine.dispose()
+            if attempt >= 3:
+                raise
+            time.sleep(1.5 * (attempt + 1))
+
+
+def _run_init_db_once(json, models_mod, inspect, text):
     Base.metadata.create_all(bind=engine)
     inspector = inspect(engine)
     dt_col = "DATETIME" if is_sqlite else "TIMESTAMP"
@@ -59,7 +77,7 @@ def init_db():
     if "user_profiles" in inspector.get_table_names():
         cols = {c["name"] for c in inspector.get_columns("user_profiles")}
         if "ats_boards_json" not in cols:
-            default_json = json.dumps(backend.models.DEFAULT_ATS_BOARDS)
+            default_json = json.dumps(models_mod.DEFAULT_ATS_BOARDS)
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN ats_boards_json TEXT NOT NULL DEFAULT '{}'"))
                 conn.execute(
@@ -82,7 +100,7 @@ def init_db():
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN resume_draft_json TEXT NOT NULL DEFAULT ''"))
         if "ats_defaults_json" not in cols:
-            default_ats_json = json.dumps(backend.models.DEFAULT_ATS_DEFAULTS)
+            default_ats_json = json.dumps(models_mod.DEFAULT_ATS_DEFAULTS)
             with engine.begin() as conn:
                 conn.execute(text("ALTER TABLE user_profiles ADD COLUMN ats_defaults_json TEXT NOT NULL DEFAULT '{}'"))
                 conn.execute(
@@ -91,16 +109,25 @@ def init_db():
                 )
     if "job_listings" in inspector.get_table_names():
         lcols = {c["name"] for c in inspector.get_columns("job_listings")}
-        with engine.begin() as conn:
-            if "apply_url" not in lcols:
-                conn.execute(text("ALTER TABLE job_listings ADD COLUMN apply_url TEXT NOT NULL DEFAULT ''"))
-            if "owner_user_id" not in lcols:
-                conn.execute(text("ALTER TABLE job_listings ADD COLUMN owner_user_id INTEGER NULL"))
+        missing_lcols = [c for c in ("apply_url", "owner_user_id") if c not in lcols]
+        if missing_lcols:
+            with engine.begin() as conn:
+                if "apply_url" in missing_lcols:
+                    conn.execute(text("ALTER TABLE job_listings ADD COLUMN apply_url TEXT NOT NULL DEFAULT ''"))
+                if "owner_user_id" in missing_lcols:
+                    conn.execute(text("ALTER TABLE job_listings ADD COLUMN owner_user_id INTEGER NULL"))
     if "user_secrets" in inspector.get_table_names():
         scols = {c["name"] for c in inspector.get_columns("user_secrets")}
-        with engine.begin() as conn:
-            for col in ("jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc", "resend_api_key_enc", "gmail_bridge_url_enc", "gmail_oauth_json_enc"):
-                if col not in scols:
+        missing_scols = [
+            col for col in (
+                "jsearch_api_key_enc", "jooble_api_key_enc", "brevo_api_key_enc",
+                "resend_api_key_enc", "gmail_bridge_url_enc", "gmail_oauth_json_enc",
+            )
+            if col not in scols
+        ]
+        if missing_scols:
+            with engine.begin() as conn:
+                for col in missing_scols:
                     conn.execute(text(f"ALTER TABLE user_secrets ADD COLUMN {col} TEXT NOT NULL DEFAULT ''"))
     if "users" in inspector.get_table_names():
         ucols = {c["name"] for c in inspector.get_columns("users")}
